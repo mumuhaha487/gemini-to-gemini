@@ -1,0 +1,2226 @@
+/**
+ * 全站四大官网个性化工作区视图与 12 类空态复用组件（M12 Frontend-Workspace）。
+ * - Gems 助手：内置助手与自定义助手独立分区，支持自定义新建/编辑模态框、内置只读保护、高危删除二次确认与“使用此助手对话”。
+ * - 已保存的信息（承接“个性化定制”直达）：偏好条目增删改与“已启用/已停用”开关及失败原子回滚。
+ * - 扩展应用：Workspace/YouTube/Maps 等实时开关、单项单飞与失败原子回滚。
+ * - 笔记本：真实笔记本列表、真实新建模态框、来源摘要预览与“挂载到当前对话”一键挂入上下文。
+ * - 全部 12 类空态严格复用 M07 ui-copy.js 中文引导语与直接行动入口。
+ */
+
+import { Icons } from "../icons.js";
+import { UI_COPY } from "../core/ui-copy.js";
+import { appStore as defaultAppStore } from "../core/app-store.js";
+import {
+  OVERLAY_TYPES,
+  overlayManager as defaultOverlayManager,
+} from "../core/overlay-manager.js";
+import {
+  ApiError,
+  apiClient as defaultApiClient,
+  translateError,
+} from "../core/api-client.js";
+
+export const PERSONALIZATION_VIEWS = Object.freeze([
+  "gems",
+  "saved-info",
+  "extensions",
+  "notebooks",
+]);
+
+export const GEM_MODAL_OVERLAY_ID = "gem-personalization-gem-modal";
+export const SAVED_INFO_MODAL_OVERLAY_ID = "gem-personalization-saved-info-modal";
+export const NOTEBOOK_MODAL_OVERLAY_ID = "gem-personalization-notebook-modal";
+
+export const PERSONALIZATION_EXTENDED_COPY = Object.freeze({
+  builtInSection: "内置助手",
+  customSection: "自定义助手",
+  useGemChat: "使用此助手对话",
+  attachToCurrentChat: "挂载到当前对话",
+  attachedToCurrentChat: "已挂载至当前对话",
+  editGem: "编辑 Gem 助手",
+  editSavedInfo: "编辑偏好信息",
+});
+
+export const WORKSPACE_EMPTY_STATE_SPECS = Object.freeze({
+  greeting: Object.freeze({
+    key: "greeting",
+    message: UI_COPY.emptyStates.greeting,
+    icon: "sparkleOutline",
+    actionLabel: UI_COPY.nav.newChat,
+  }),
+  noHistory: Object.freeze({
+    key: "noHistory",
+    message: UI_COPY.emptyStates.noHistory,
+    icon: "newChat",
+    actionLabel: UI_COPY.nav.newChat,
+  }),
+  noSearchMatch: Object.freeze({
+    key: "noSearchMatch",
+    message: UI_COPY.emptyStates.noSearchMatch,
+    icon: "search",
+    actionLabel: "",
+  }),
+  tempChatBanner: Object.freeze({
+    key: "tempChatBanner",
+    message: UI_COPY.emptyStates.tempChatBanner,
+    icon: "tempChat",
+    actionLabel: UI_COPY.workspace.close,
+  }),
+  noImages: Object.freeze({
+    key: "noImages",
+    message: UI_COPY.emptyStates.noImages,
+    icon: "images",
+    actionLabel: UI_COPY.composer.generateImage,
+  }),
+  noCanvas: Object.freeze({
+    key: "noCanvas",
+    message: UI_COPY.emptyStates.noCanvas,
+    icon: "canvas",
+    actionLabel: UI_COPY.composer.canvasCollab,
+  }),
+  noScheduledTasks: Object.freeze({
+    key: "noScheduledTasks",
+    message: UI_COPY.emptyStates.noScheduledTasks,
+    icon: "scheduled",
+    actionLabel: UI_COPY.workspace.newScheduledTask,
+  }),
+  noDailyBrief: Object.freeze({
+    key: "noDailyBrief",
+    message: UI_COPY.emptyStates.noDailyBrief,
+    icon: "dailyBrief",
+    actionLabel: UI_COPY.workspace.refreshNow,
+  }),
+  noGems: Object.freeze({
+    key: "noGems",
+    message: UI_COPY.emptyStates.noGems,
+    icon: "sparkleOutline",
+    actionLabel: UI_COPY.workspace.createGem,
+  }),
+  noSavedInfo: Object.freeze({
+    key: "noSavedInfo",
+    message: UI_COPY.emptyStates.noSavedInfo,
+    icon: "customize",
+    actionLabel: UI_COPY.workspace.addSavedInfo,
+  }),
+  noNotebooks: Object.freeze({
+    key: "noNotebooks",
+    message: UI_COPY.emptyStates.noNotebooks,
+    icon: "notebook",
+    actionLabel: UI_COPY.workspace.newNotebook,
+  }),
+  noLibraryItems: Object.freeze({
+    key: "noLibraryItems",
+    message: UI_COPY.emptyStates.noLibraryItems,
+    icon: "library",
+    actionLabel: UI_COPY.nav.newChat,
+  }),
+});
+
+function normalizeText(value) {
+  return String(value ?? "").trim();
+}
+
+function setIconHtml(el, svg) {
+  if (el && "innerHTML" in el) {
+    el.innerHTML = String(svg || "");
+  }
+}
+
+function cloneList(list) {
+  return Array.isArray(list) ? list.map((item) => ({ ...item })) : [];
+}
+
+function generateLocalId(prefix) {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+    return `${prefix}_${globalThis.crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function normalizePersonalizationView(view) {
+  const key = normalizeText(view).toLowerCase();
+  if (key === "personalization" || key === "saved-info") return "saved-info";
+  if (PERSONALIZATION_VIEWS.includes(key)) return key;
+  return "saved-info";
+}
+
+function normalizeGemItem(raw, builtInFallback = false) {
+  if (!raw || typeof raw !== "object") return null;
+  const isBuiltIn = Boolean(raw.isBuiltIn ?? raw.builtIn ?? raw.system ?? builtInFallback);
+  const id = normalizeText(raw.id ?? raw.gemId);
+  if (!id) return null;
+  const gemId = normalizeText(raw.gemId ?? id) || id;
+  return {
+    ...raw,
+    id,
+    gemId,
+    name: normalizeText(raw.name ?? raw.title) || "未命名助手",
+    description: normalizeText(raw.description ?? raw.subtitle),
+    instructions: normalizeText(raw.instructions ?? raw.systemPrompt),
+    isBuiltIn,
+    editable: !isBuiltIn,
+    deletable: !isBuiltIn,
+  };
+}
+
+export function partitionGems(payloadOrItems) {
+  const builtIn = [];
+  const custom = [];
+  const seen = new Set();
+
+  const pushGem = (raw, fallbackBuiltIn) => {
+    const item = normalizeGemItem(raw, fallbackBuiltIn);
+    if (!item) return;
+    const dedupKey = `${item.id}|${item.gemId}`;
+    if (seen.has(dedupKey) || seen.has(item.id)) return;
+    seen.add(dedupKey);
+    seen.add(item.id);
+    if (item.isBuiltIn) builtIn.push(item);
+    else custom.push(item);
+  };
+
+  if (Array.isArray(payloadOrItems)) {
+    for (const item of payloadOrItems) pushGem(item, false);
+  } else if (payloadOrItems && typeof payloadOrItems === "object") {
+    if (Array.isArray(payloadOrItems.builtIn)) {
+      for (const item of payloadOrItems.builtIn) pushGem(item, true);
+    }
+    if (Array.isArray(payloadOrItems.custom)) {
+      for (const item of payloadOrItems.custom) pushGem(item, false);
+    }
+    if (Array.isArray(payloadOrItems.items)) {
+      for (const item of payloadOrItems.items) pushGem(item, false);
+    }
+  }
+
+  return { builtIn, custom };
+}
+
+function normalizeSavedInfoItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = normalizeText(raw.id);
+  const content = normalizeText(raw.content ?? raw.text ?? raw.value);
+  if (!id || !content) return null;
+  return {
+    ...raw,
+    id,
+    content,
+    enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
+    category: normalizeText(raw.category) || "preference",
+  };
+}
+
+function normalizeExtensionItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = normalizeText(raw.id ?? raw.key ?? raw.slug);
+  if (!id) return null;
+  return {
+    ...raw,
+    id,
+    key: normalizeText(raw.key ?? raw.slug ?? id).toLowerCase(),
+    name: normalizeText(raw.name ?? raw.title) || id,
+    description: normalizeText(raw.description),
+    provider: normalizeText(raw.provider) || "Google",
+    category: normalizeText(raw.category) || "general",
+    enabled: Boolean(raw.enabled),
+  };
+}
+
+function normalizeNotebookItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = normalizeText(raw.id ?? raw.notebookId);
+  if (!id) return null;
+  const notebookId = normalizeText(raw.notebookId ?? id) || id;
+  const rawSources = Array.isArray(raw.sources) ? raw.sources : [];
+  const sources = rawSources
+    .filter((s) => s && typeof s === "object")
+    .map((s, idx) => ({
+      sourceId: normalizeText(s.sourceId ?? s.id) || `src_${idx}`,
+      title: normalizeText(s.title ?? s.name) || `来源 ${idx + 1}`,
+      kind: normalizeText(s.kind ?? s.type) || "document",
+      summary: normalizeText(s.summary ?? s.snippet ?? s.excerpt),
+      url: normalizeText(s.url),
+    }));
+  const count = Number.isInteger(Number(raw.sourceCount))
+    ? Math.max(sources.length, Number(raw.sourceCount))
+    : sources.length;
+  return {
+    ...raw,
+    id,
+    notebookId,
+    title: normalizeText(raw.title ?? raw.name) || "未命名笔记本",
+    description: normalizeText(raw.description ?? raw.summary),
+    sources,
+    sourceCount: count,
+  };
+}
+
+export function renderWorkspaceEmptyState(
+  doc,
+  {
+    emptyKey = "noLibraryItems",
+    iconSvg = "",
+    actionLabel = undefined,
+    onAction = null,
+    className = "",
+  } = {},
+) {
+  if (!doc || typeof doc.createElement !== "function") return null;
+  const spec = WORKSPACE_EMPTY_STATE_SPECS[emptyKey] || WORKSPACE_EMPTY_STATE_SPECS.noLibraryItems;
+  const message = UI_COPY.emptyStates[spec.key] || spec.message;
+  const resolvedIcon = iconSvg || Icons[spec.icon] || Icons.sparkleOutline;
+  const resolvedAction = actionLabel !== undefined ? actionLabel : spec.actionLabel;
+
+  const card = doc.createElement("div");
+  card.className = className ? `gem-ws-empty-card ${className}` : "gem-ws-empty-card";
+  card.setAttribute("data-empty-state", spec.key);
+
+  const iconBox = doc.createElement("div");
+  iconBox.className = "gem-ws-empty-icon";
+  setIconHtml(iconBox, resolvedIcon);
+
+  const msgEl = doc.createElement("p");
+  msgEl.className = "gem-ws-empty-message";
+  msgEl.textContent = message;
+
+  card.appendChild(iconBox);
+  card.appendChild(msgEl);
+
+  if (resolvedAction && typeof onAction === "function") {
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "gem-ws-btn gem-ws-btn--primary gem-ws-empty-action";
+    btn.setAttribute("data-empty-action", spec.key);
+    btn.textContent = resolvedAction;
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      onAction();
+    });
+    card.appendChild(btn);
+  }
+
+  return card;
+}
+
+export function createPersonalizationViews(options = {}) {
+  const {
+    container: initialContainer = null,
+    store = defaultAppStore,
+    overlays = defaultOverlayManager,
+    api = defaultApiClient,
+    doc = globalThis.document ?? null,
+    initialView = "saved-info",
+    autoLoad = true,
+    onStartGemChat = null,
+    onAttachNotebook = null,
+    onBack = null,
+    onStateChange = null,
+  } = options || {};
+
+  let containerEl = initialContainer || null;
+  let activeView = normalizePersonalizationView(initialView);
+  let destroyed = false;
+  let mounted = false;
+
+  const viewSeq = {
+    gems: 0,
+    "saved-info": 0,
+    extensions: 0,
+    notebooks: 0,
+  };
+
+  const gemsState = {
+    builtIn: [],
+    custom: [],
+    loaded: false,
+    loading: false,
+    error: null,
+  };
+
+  const savedInfoState = {
+    items: [],
+    loaded: false,
+    loading: false,
+    error: null,
+  };
+
+  const extensionsState = {
+    items: [],
+    loaded: false,
+    loading: false,
+    error: null,
+  };
+
+  const notebooksState = {
+    items: [],
+    loaded: false,
+    loading: false,
+    error: null,
+    previewNotebookId: "",
+    attachedNotebookIds: new Set(),
+  };
+
+  const pendingGemIds = new Set();
+  const pendingSavedInfoIds = new Set();
+  const pendingExtensionIds = new Set();
+  const pendingNotebookIds = new Set();
+
+  let activeModalBackdropEl = null;
+  let activeModalOverlayId = "";
+  let unsubscribeStore = null;
+
+  function getRole() {
+    return store.getState().user?.role === "admin" ? "admin" : "user";
+  }
+
+  function translateLocalError(err, context = "") {
+    return translateError(err, { role: getRole(), context });
+  }
+
+  function emitStateChange() {
+    if (typeof onStateChange === "function" && !destroyed) {
+      try {
+        onStateChange(getState());
+      } catch {
+        // 忽略状态监听异常
+      }
+    }
+  }
+
+  function closeActiveModal(expectedId = "") {
+    if (expectedId && activeModalOverlayId && activeModalOverlayId !== expectedId) {
+      return;
+    }
+    const idToClose = activeModalOverlayId;
+    activeModalOverlayId = "";
+    if (activeModalBackdropEl) {
+      activeModalBackdropEl.remove?.();
+      activeModalBackdropEl = null;
+    }
+    if (idToClose && overlays?.has?.(idToClose)) {
+      overlays.unregister(idToClose);
+    }
+  }
+
+  function closeGemModal() {
+    closeActiveModal(GEM_MODAL_OVERLAY_ID);
+  }
+
+  function closeSavedInfoModal() {
+    closeActiveModal(SAVED_INFO_MODAL_OVERLAY_ID);
+  }
+
+  function closeNotebookModal() {
+    closeActiveModal(NOTEBOOK_MODAL_OVERLAY_ID);
+  }
+
+  function insertItemAt(list, item, index) {
+    const copy = cloneList(list);
+    const pos = Number.isInteger(index) && index >= 0 ? Math.min(index, copy.length) : 0;
+    copy.splice(pos, 0, { ...item });
+    return copy;
+  }
+
+  // ===== 1. Gems 助手 =====
+  async function loadGems({ force = false } = {}) {
+    if (destroyed) return { ok: false, builtIn: [], custom: [] };
+    if (gemsState.loaded && !force && !gemsState.error) {
+      return {
+        ok: true,
+        builtIn: cloneList(gemsState.builtIn),
+        custom: cloneList(gemsState.custom),
+      };
+    }
+
+    const seq = ++viewSeq.gems;
+    gemsState.loading = true;
+    gemsState.error = null;
+    render();
+
+    try {
+      const res = await api.listGems();
+      if (destroyed || seq !== viewSeq.gems) {
+        return { ok: false, stale: true, builtIn: [], custom: [] };
+      }
+      const partitioned = partitionGems(res);
+      gemsState.builtIn = partitioned.builtIn;
+      gemsState.custom = partitioned.custom;
+      gemsState.loaded = true;
+      gemsState.loading = false;
+      gemsState.error = null;
+      render();
+      emitStateChange();
+      return {
+        ok: true,
+        builtIn: cloneList(gemsState.builtIn),
+        custom: cloneList(gemsState.custom),
+      };
+    } catch (err) {
+      if (destroyed || seq !== viewSeq.gems) {
+        return { ok: false, stale: true, builtIn: [], custom: [] };
+      }
+      const translated = translateLocalError(err, "gems");
+      gemsState.loading = false;
+      gemsState.error = translated;
+      // 保留既有 Gems 列表
+      render();
+      emitStateChange();
+      return {
+        ok: false,
+        builtIn: cloneList(gemsState.builtIn),
+        custom: cloneList(gemsState.custom),
+        error: translated,
+      };
+    }
+  }
+
+  function openGemModal(gemOrNull = null) {
+    if (gemOrNull && gemOrNull.isBuiltIn) {
+      return;
+    }
+    closeActiveModal();
+    const editing = gemOrNull && typeof gemOrNull === "object" ? gemOrNull : null;
+    activeModalOverlayId = GEM_MODAL_OVERLAY_ID;
+
+    let backdropEl = null;
+    if (doc && typeof doc.createElement === "function") {
+      const backdrop = doc.createElement("div");
+      backdrop.className = "gem-ws-modal-backdrop";
+      backdrop.setAttribute("data-overlay-backdrop", GEM_MODAL_OVERLAY_ID);
+      backdrop.setAttribute("data-gem-modal", editing ? "edit" : "create");
+
+      const card = doc.createElement("div");
+      card.className = "gem-ws-modal-card";
+      card.setAttribute("role", "dialog");
+      card.setAttribute("aria-modal", "true");
+
+      const header = doc.createElement("div");
+      header.className = "gem-ws-modal-header";
+      const titleEl = doc.createElement("h3");
+      titleEl.className = "gem-ws-modal-title";
+      titleEl.textContent = editing ? PERSONALIZATION_EXTENDED_COPY.editGem : UI_COPY.workspace.createGem;
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "gem-ws-icon-btn";
+      closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
+      setIconHtml(closeBtn, Icons.close);
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeGemModal();
+      });
+      header.appendChild(titleEl);
+      header.appendChild(closeBtn);
+
+      const form = doc.createElement("form");
+      form.className = "gem-ws-modal-form";
+
+      const nameInput = doc.createElement("input");
+      nameInput.type = "text";
+      nameInput.name = "name";
+      nameInput.className = "gem-ws-input";
+      nameInput.value = editing?.name || "";
+      nameInput.setAttribute("placeholder", "输入助手名称");
+      nameInput.setAttribute("data-gem-name-input", "true");
+
+      const descInput = doc.createElement("input");
+      descInput.type = "text";
+      descInput.name = "description";
+      descInput.className = "gem-ws-input";
+      descInput.value = editing?.description || "";
+      descInput.setAttribute("placeholder", "一句话说明助手用途（可选）");
+
+      const instrTextarea = doc.createElement("textarea");
+      instrTextarea.name = "instructions";
+      instrTextarea.className = "gem-ws-textarea";
+      instrTextarea.value = editing?.instructions || "";
+      instrTextarea.setAttribute("rows", "5");
+      instrTextarea.setAttribute("placeholder", "输入系统指令、角色设定与回复要求");
+      instrTextarea.setAttribute("data-gem-instructions-input", "true");
+
+      const footer = doc.createElement("div");
+      footer.className = "gem-ws-modal-footer";
+
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      cancelBtn.textContent = UI_COPY.confirmToast.cancel;
+      cancelBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeGemModal();
+      });
+
+      const saveBtn = doc.createElement("button");
+      saveBtn.type = "submit";
+      saveBtn.className = "gem-ws-btn gem-ws-btn--primary";
+      saveBtn.textContent = UI_COPY.workspace.save;
+
+      footer.appendChild(cancelBtn);
+      footer.appendChild(saveBtn);
+
+      form.appendChild(nameInput);
+      form.appendChild(descInput);
+      form.appendChild(instrTextarea);
+      form.appendChild(footer);
+
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault?.();
+        void submitGemForm(
+          {
+            name: nameInput.value,
+            description: descInput.value,
+            instructions: instrTextarea.value,
+          },
+          { id: editing?.id || null },
+        );
+      });
+
+      card.appendChild(header);
+      card.appendChild(form);
+      backdrop.appendChild(card);
+      const host = doc.body || containerEl;
+      host?.appendChild?.(backdrop);
+      activeModalBackdropEl = backdrop;
+      backdropEl = backdrop;
+      nameInput.focus?.();
+    }
+
+    overlays?.register?.({
+      id: GEM_MODAL_OVERLAY_ID,
+      type: OVERLAY_TYPES.MODAL,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      onClose: () => {
+        activeModalOverlayId = "";
+        if (activeModalBackdropEl) {
+          activeModalBackdropEl.remove?.();
+          activeModalBackdropEl = null;
+        }
+      },
+    });
+  }
+
+  async function submitGemForm(formData = {}, { id = null } = {}) {
+    const name = normalizeText(formData.name);
+    const description = normalizeText(formData.description);
+    const instructions = normalizeText(formData.instructions);
+    if (!name || !instructions) {
+      return { ok: false, error: { message: "请填写助手名称与系统指令" } };
+    }
+
+    const targetId = normalizeText(id);
+    let customTarget = null;
+    if (targetId) {
+      const builtInHit = gemsState.builtIn.find((g) => g.id === targetId || g.gemId === targetId);
+      if (builtInHit) {
+        return {
+          ok: false,
+          error: new ApiError(UI_COPY.feedback.actionRollback, {
+            status: 403,
+            code: "FORBIDDEN",
+          }),
+        };
+      }
+      customTarget = gemsState.custom.find((g) => g.id === targetId || g.gemId === targetId) || null;
+    }
+
+    const resolvedEditId = customTarget?.id || targetId;
+    const lockKey = resolvedEditId || "__create_gem__";
+    if (pendingGemIds.has(lockKey)) {
+      return { ok: false, busy: true };
+    }
+
+    const prevIndex = resolvedEditId
+      ? gemsState.custom.findIndex((g) => g.id === resolvedEditId || g.gemId === resolvedEditId)
+      : -1;
+    const prevItem = prevIndex >= 0 ? { ...gemsState.custom[prevIndex] } : null;
+    const tempId = resolvedEditId ? "" : generateLocalId("gem_tmp");
+    pendingGemIds.add(lockKey);
+
+    const payload = { name, description, instructions };
+    if (resolvedEditId) {
+      gemsState.custom = gemsState.custom.map((g) =>
+        g.id === resolvedEditId || g.gemId === resolvedEditId ? { ...g, ...payload } : g,
+      );
+    } else {
+      gemsState.custom = [
+        {
+          id: tempId,
+          gemId: tempId,
+          ...payload,
+          isBuiltIn: false,
+          editable: true,
+          deletable: true,
+        },
+        ...gemsState.custom,
+      ];
+    }
+    render();
+
+    try {
+      const res = resolvedEditId
+        ? await api.updateGem(resolvedEditId, payload)
+        : await api.createGem(payload);
+      const savedRaw = res?.gem || res?.item || res;
+      const saved = normalizeGemItem(
+        {
+          id: savedRaw?.id || resolvedEditId || generateLocalId("gem"),
+          gemId: savedRaw?.gemId || savedRaw?.id || resolvedEditId,
+          ...payload,
+          ...(savedRaw && typeof savedRaw === "object" ? savedRaw : {}),
+          isBuiltIn: false,
+        },
+        false,
+      );
+
+      if (resolvedEditId) {
+        const existsNow = gemsState.custom.some(
+          (g) => g.id === resolvedEditId || g.gemId === resolvedEditId,
+        );
+        gemsState.custom = existsNow
+          ? gemsState.custom.map((g) =>
+              g.id === resolvedEditId || g.gemId === resolvedEditId ? saved : g,
+            )
+          : insertItemAt(gemsState.custom, saved, prevIndex);
+      } else {
+        const hasTemp = gemsState.custom.some((g) => g.id === tempId);
+        gemsState.custom = hasTemp
+          ? gemsState.custom.map((g) => (g.id === tempId ? saved : g))
+          : [saved, ...gemsState.custom];
+      }
+
+      closeGemModal();
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      render();
+      emitStateChange();
+      return { ok: true, gem: saved };
+    } catch (err) {
+      // 条目级原子回滚：仅还原当前 Gem，保留并发写成功项
+      if (resolvedEditId) {
+        if (prevItem) {
+          const existsNow = gemsState.custom.some(
+            (g) => g.id === resolvedEditId || g.gemId === resolvedEditId,
+          );
+          gemsState.custom = existsNow
+            ? gemsState.custom.map((g) =>
+                g.id === resolvedEditId || g.gemId === resolvedEditId ? prevItem : g,
+              )
+            : insertItemAt(gemsState.custom, prevItem, prevIndex);
+        }
+      } else {
+        gemsState.custom = gemsState.custom.filter((g) => g.id !== tempId);
+      }
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, rolledBack: true, error: translated };
+    } finally {
+      pendingGemIds.delete(lockKey);
+    }
+  }
+
+  async function deleteGem(id) {
+    const targetId = normalizeText(id);
+    if (!targetId) return { confirmed: false, ok: false };
+
+    const builtInHit = gemsState.builtIn.find((g) => g.id === targetId || g.gemId === targetId);
+    if (builtInHit) {
+      return {
+        confirmed: false,
+        ok: false,
+        error: new ApiError(UI_COPY.feedback.actionRollback, {
+          status: 403,
+          code: "FORBIDDEN",
+        }),
+      };
+    }
+
+    const customTarget = gemsState.custom.find((g) => g.id === targetId || g.gemId === targetId);
+    if (!customTarget) {
+      return { confirmed: false, ok: false };
+    }
+    const lockKey = customTarget.id;
+    if (pendingGemIds.has(lockKey)) {
+      return { confirmed: false, ok: false, busy: true };
+    }
+
+    pendingGemIds.add(lockKey);
+
+    let confirmed = false;
+    try {
+      confirmed = Boolean(await overlays.confirmHighRiskAction("deleteGem"));
+    } catch {
+      confirmed = false;
+    }
+
+    if (!confirmed) {
+      pendingGemIds.delete(lockKey);
+      return { confirmed: false, ok: false };
+    }
+
+    const prevIndex = gemsState.custom.findIndex((g) => g.id === customTarget.id);
+    const prevItem = prevIndex >= 0 ? { ...gemsState.custom[prevIndex] } : { ...customTarget };
+    gemsState.custom = gemsState.custom.filter(
+      (g) => g.id !== customTarget.id && g.gemId !== customTarget.gemId,
+    );
+    render();
+
+    try {
+      await api.deleteGem(customTarget.id);
+      const currentActiveGem = store.getState().activeGemId;
+      if (currentActiveGem === customTarget.id || currentActiveGem === customTarget.gemId) {
+        store.setActiveGem(null);
+      }
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      render();
+      emitStateChange();
+      return { confirmed: true, ok: true };
+    } catch (err) {
+      if (!gemsState.custom.some((g) => g.id === customTarget.id)) {
+        gemsState.custom = insertItemAt(gemsState.custom, prevItem, prevIndex);
+      }
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { confirmed: true, ok: false, rolledBack: true, error: translated };
+    } finally {
+      pendingGemIds.delete(lockKey);
+    }
+  }
+
+  function startChatWithGem(gemId) {
+    const targetId = normalizeText(gemId);
+    if (!targetId) return { ok: false, gemId: "" };
+    const gem =
+      gemsState.custom.find((g) => g.gemId === targetId || g.id === targetId) ||
+      gemsState.builtIn.find((g) => g.gemId === targetId || g.id === targetId) ||
+      null;
+    const resolvedGemId = gem?.gemId || targetId;
+
+    store.startNewConversation({ temporary: false });
+    store.setActiveGem(resolvedGemId);
+    store.setView("chat", { gemId: resolvedGemId });
+
+    try {
+      onStartGemChat?.({ gemId: resolvedGemId, gem });
+    } catch {
+      // 忽略外部回调异常
+    }
+    emitStateChange();
+    return { ok: true, gemId: resolvedGemId };
+  }
+
+  // ===== 2. 已保存的信息 =====
+  async function loadSavedInfo({ force = false } = {}) {
+    if (destroyed) return { ok: false, items: [] };
+    if (savedInfoState.loaded && !force && !savedInfoState.error) {
+      return { ok: true, items: cloneList(savedInfoState.items) };
+    }
+
+    const seq = ++viewSeq["saved-info"];
+    savedInfoState.loading = true;
+    savedInfoState.error = null;
+    render();
+
+    try {
+      const res = await api.listSavedInfo();
+      if (destroyed || seq !== viewSeq["saved-info"]) {
+        return { ok: false, stale: true, items: [] };
+      }
+      const rawItems = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+      savedInfoState.items = rawItems.map(normalizeSavedInfoItem).filter(Boolean);
+      savedInfoState.loaded = true;
+      savedInfoState.loading = false;
+      savedInfoState.error = null;
+      render();
+      emitStateChange();
+      return { ok: true, items: cloneList(savedInfoState.items) };
+    } catch (err) {
+      if (destroyed || seq !== viewSeq["saved-info"]) {
+        return { ok: false, stale: true, items: [] };
+      }
+      const translated = translateLocalError(err, "saved-info");
+      savedInfoState.loading = false;
+      savedInfoState.error = translated;
+      render();
+      emitStateChange();
+      return { ok: false, items: cloneList(savedInfoState.items), error: translated };
+    }
+  }
+
+  function openSavedInfoModal(itemOrNull = null) {
+    closeActiveModal();
+    const editing = itemOrNull && typeof itemOrNull === "object" ? itemOrNull : null;
+    activeModalOverlayId = SAVED_INFO_MODAL_OVERLAY_ID;
+
+    let backdropEl = null;
+    if (doc && typeof doc.createElement === "function") {
+      const backdrop = doc.createElement("div");
+      backdrop.className = "gem-ws-modal-backdrop";
+      backdrop.setAttribute("data-overlay-backdrop", SAVED_INFO_MODAL_OVERLAY_ID);
+      backdrop.setAttribute("data-saved-info-modal", editing ? "edit" : "create");
+
+      const card = doc.createElement("div");
+      card.className = "gem-ws-modal-card";
+      card.setAttribute("role", "dialog");
+      card.setAttribute("aria-modal", "true");
+
+      const header = doc.createElement("div");
+      header.className = "gem-ws-modal-header";
+      const titleEl = doc.createElement("h3");
+      titleEl.className = "gem-ws-modal-title";
+      titleEl.textContent = editing
+        ? PERSONALIZATION_EXTENDED_COPY.editSavedInfo
+        : UI_COPY.workspace.addSavedInfo;
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "gem-ws-icon-btn";
+      closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
+      setIconHtml(closeBtn, Icons.close);
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeSavedInfoModal();
+      });
+      header.appendChild(titleEl);
+      header.appendChild(closeBtn);
+
+      const form = doc.createElement("form");
+      form.className = "gem-ws-modal-form";
+
+      const textarea = doc.createElement("textarea");
+      textarea.name = "content";
+      textarea.className = "gem-ws-textarea";
+      textarea.value = editing?.content || "";
+      textarea.setAttribute("rows", "4");
+      textarea.setAttribute("placeholder", "例如：默认使用简体中文回复，代码示例优先使用 TypeScript");
+      textarea.setAttribute("data-saved-info-input", "true");
+
+      const footer = doc.createElement("div");
+      footer.className = "gem-ws-modal-footer";
+
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      cancelBtn.textContent = UI_COPY.confirmToast.cancel;
+      cancelBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeSavedInfoModal();
+      });
+
+      const saveBtn = doc.createElement("button");
+      saveBtn.type = "submit";
+      saveBtn.className = "gem-ws-btn gem-ws-btn--primary";
+      saveBtn.textContent = UI_COPY.workspace.save;
+
+      footer.appendChild(cancelBtn);
+      footer.appendChild(saveBtn);
+      form.appendChild(textarea);
+      form.appendChild(footer);
+
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault?.();
+        void submitSavedInfo(
+          { content: textarea.value, enabled: editing ? editing.enabled : true },
+          { id: editing?.id || null },
+        );
+      });
+
+      card.appendChild(header);
+      card.appendChild(form);
+      backdrop.appendChild(card);
+      const host = doc.body || containerEl;
+      host?.appendChild?.(backdrop);
+      activeModalBackdropEl = backdrop;
+      backdropEl = backdrop;
+      textarea.focus?.();
+    }
+
+    overlays?.register?.({
+      id: SAVED_INFO_MODAL_OVERLAY_ID,
+      type: OVERLAY_TYPES.MODAL,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      onClose: () => {
+        activeModalOverlayId = "";
+        if (activeModalBackdropEl) {
+          activeModalBackdropEl.remove?.();
+          activeModalBackdropEl = null;
+        }
+      },
+    });
+  }
+
+  async function submitSavedInfo(formData = {}, { id = null } = {}) {
+    const content = normalizeText(formData.content);
+    if (!content) {
+      return { ok: false, error: { message: "请输入偏好信息内容" } };
+    }
+    const targetId = normalizeText(id);
+    const lockKey = targetId || "__create_saved_info__";
+    if (pendingSavedInfoIds.has(lockKey)) return { ok: false, busy: true };
+
+    const prevIndex = targetId
+      ? savedInfoState.items.findIndex((it) => it.id === targetId)
+      : -1;
+    const prevItem = prevIndex >= 0 ? { ...savedInfoState.items[prevIndex] } : null;
+    const tempId = targetId ? "" : generateLocalId("info_tmp");
+    const enabled = formData.enabled === undefined ? true : Boolean(formData.enabled);
+    const payload = { content, enabled, category: normalizeText(formData.category) || "preference" };
+
+    pendingSavedInfoIds.add(lockKey);
+    if (targetId) {
+      savedInfoState.items = savedInfoState.items.map((it) =>
+        it.id === targetId ? { ...it, ...payload } : it,
+      );
+    } else {
+      savedInfoState.items = [{ id: tempId, ...payload }, ...savedInfoState.items];
+    }
+    render();
+
+    try {
+      const res = targetId
+        ? await api.updateSavedInfo(targetId, payload)
+        : await api.createSavedInfo(payload);
+      const raw = res?.item || res?.savedInfo || res;
+      const saved = normalizeSavedInfoItem({
+        id: raw?.id || targetId || generateLocalId("info"),
+        ...payload,
+        ...(raw && typeof raw === "object" ? raw : {}),
+      });
+
+      if (targetId) {
+        const existsNow = savedInfoState.items.some((it) => it.id === targetId);
+        savedInfoState.items = existsNow
+          ? savedInfoState.items.map((it) => (it.id === targetId ? saved : it))
+          : insertItemAt(savedInfoState.items, saved, prevIndex);
+      } else {
+        const hasTemp = savedInfoState.items.some((it) => it.id === tempId);
+        savedInfoState.items = hasTemp
+          ? savedInfoState.items.map((it) => (it.id === tempId ? saved : it))
+          : [saved, ...savedInfoState.items];
+      }
+      closeSavedInfoModal();
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      render();
+      emitStateChange();
+      return { ok: true, item: saved };
+    } catch (err) {
+      if (targetId) {
+        if (prevItem) {
+          const existsNow = savedInfoState.items.some((it) => it.id === targetId);
+          savedInfoState.items = existsNow
+            ? savedInfoState.items.map((it) => (it.id === targetId ? prevItem : it))
+            : insertItemAt(savedInfoState.items, prevItem, prevIndex);
+        }
+      } else {
+        savedInfoState.items = savedInfoState.items.filter((it) => it.id !== tempId);
+      }
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, rolledBack: true, error: translated };
+    } finally {
+      pendingSavedInfoIds.delete(lockKey);
+    }
+  }
+
+  async function toggleSavedInfo(id) {
+    const targetId = normalizeText(id);
+    if (!targetId || pendingSavedInfoIds.has(targetId)) {
+      return { ok: false, busy: pendingSavedInfoIds.has(targetId) };
+    }
+    const existing = savedInfoState.items.find((it) => it.id === targetId);
+    if (!existing) return { ok: false };
+
+    const prevEnabled = existing.enabled;
+    const nextEnabled = !prevEnabled;
+    pendingSavedInfoIds.add(targetId);
+
+    savedInfoState.items = savedInfoState.items.map((it) =>
+      it.id === targetId ? { ...it, enabled: nextEnabled } : it,
+    );
+    render();
+
+    try {
+      const res = await api.updateSavedInfo(targetId, { enabled: nextEnabled });
+      const raw = res?.item || res?.savedInfo || res;
+      const resolvedEnabled = raw && typeof raw.enabled === "boolean" ? raw.enabled : nextEnabled;
+      savedInfoState.items = savedInfoState.items.map((it) =>
+        it.id === targetId ? { ...it, enabled: resolvedEnabled } : it,
+      );
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      render();
+      emitStateChange();
+      return { ok: true, enabled: resolvedEnabled };
+    } catch (err) {
+      savedInfoState.items = savedInfoState.items.map((it) =>
+        it.id === targetId ? { ...it, enabled: prevEnabled } : it,
+      );
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, enabled: prevEnabled, rolledBack: true, error: translated };
+    } finally {
+      pendingSavedInfoIds.delete(targetId);
+    }
+  }
+
+  async function deleteSavedInfo(id) {
+    const targetId = normalizeText(id);
+    if (!targetId || pendingSavedInfoIds.has(targetId)) {
+      return { ok: false, busy: pendingSavedInfoIds.has(targetId) };
+    }
+    const prevIndex = savedInfoState.items.findIndex((it) => it.id === targetId);
+    if (prevIndex < 0) return { ok: false };
+    const prevItem = { ...savedInfoState.items[prevIndex] };
+
+    // 严格遵守全站 6 类高危清单：删除偏好条目不弹高危确认弹窗，写失败原子回滚
+    pendingSavedInfoIds.add(targetId);
+    savedInfoState.items = savedInfoState.items.filter((it) => it.id !== targetId);
+    render();
+
+    try {
+      await api.deleteSavedInfo(targetId);
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      render();
+      emitStateChange();
+      return { ok: true };
+    } catch (err) {
+      if (!savedInfoState.items.some((it) => it.id === targetId)) {
+        savedInfoState.items = insertItemAt(savedInfoState.items, prevItem, prevIndex);
+      }
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, rolledBack: true, error: translated };
+    } finally {
+      pendingSavedInfoIds.delete(targetId);
+    }
+  }
+
+  // ===== 3. 扩展应用 =====
+  async function loadExtensions({ force = false } = {}) {
+    if (destroyed) return { ok: false, items: [] };
+    if (extensionsState.loaded && !force && !extensionsState.error) {
+      return { ok: true, items: cloneList(extensionsState.items) };
+    }
+
+    const seq = ++viewSeq.extensions;
+    extensionsState.loading = true;
+    extensionsState.error = null;
+    render();
+
+    try {
+      const res = await api.listExtensions();
+      if (destroyed || seq !== viewSeq.extensions) {
+        return { ok: false, stale: true, items: [] };
+      }
+      const rawItems = Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res?.extensions)
+          ? res.extensions
+          : Array.isArray(res)
+            ? res
+            : [];
+      extensionsState.items = rawItems.map(normalizeExtensionItem).filter(Boolean);
+      extensionsState.loaded = true;
+      extensionsState.loading = false;
+      extensionsState.error = null;
+      render();
+      emitStateChange();
+      return { ok: true, items: cloneList(extensionsState.items) };
+    } catch (err) {
+      if (destroyed || seq !== viewSeq.extensions) {
+        return { ok: false, stale: true, items: [] };
+      }
+      const translated = translateLocalError(err, "extensions");
+      extensionsState.loading = false;
+      extensionsState.error = translated;
+      render();
+      emitStateChange();
+      return { ok: false, items: cloneList(extensionsState.items), error: translated };
+    }
+  }
+
+  async function toggleExtension(id, nextEnabled) {
+    const targetId = normalizeText(id);
+    if (!targetId) {
+      return { ok: false, busy: false };
+    }
+    const existing = extensionsState.items.find(
+      (it) => it.id === targetId || it.key === targetId.toLowerCase(),
+    );
+    if (!existing) return { ok: false };
+
+    const lockKey = existing.id;
+    if (pendingExtensionIds.has(lockKey)) {
+      return { ok: false, busy: true };
+    }
+
+    const prevEnabled = existing.enabled;
+    const targetEnabled = nextEnabled !== undefined ? Boolean(nextEnabled) : !prevEnabled;
+
+    pendingExtensionIds.add(lockKey);
+    extensionsState.items = extensionsState.items.map((it) =>
+      it.id === lockKey ? { ...it, enabled: targetEnabled } : it,
+    );
+    render();
+
+    try {
+      const res = await api.toggleExtension(lockKey, targetEnabled);
+      const raw = res?.extension || res?.item || res;
+      const resolvedEnabled = raw && typeof raw.enabled === "boolean" ? raw.enabled : targetEnabled;
+      extensionsState.items = extensionsState.items.map((it) =>
+        it.id === lockKey ? { ...it, enabled: resolvedEnabled } : it,
+      );
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      render();
+      emitStateChange();
+      return { ok: true, enabled: resolvedEnabled };
+    } catch (err) {
+      extensionsState.items = extensionsState.items.map((it) =>
+        it.id === lockKey ? { ...it, enabled: prevEnabled } : it,
+      );
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, enabled: prevEnabled, rolledBack: true, error: translated };
+    } finally {
+      pendingExtensionIds.delete(lockKey);
+    }
+  }
+
+  // ===== 4. 笔记本 =====
+  async function loadNotebooks({ force = false } = {}) {
+    if (destroyed) return { ok: false, items: [] };
+    if (notebooksState.loaded && !force && !notebooksState.error) {
+      return { ok: true, items: cloneList(notebooksState.items) };
+    }
+
+    const seq = ++viewSeq.notebooks;
+    notebooksState.loading = true;
+    notebooksState.error = null;
+    render();
+
+    try {
+      const res = await api.listNotebooks();
+      if (destroyed || seq !== viewSeq.notebooks) {
+        return { ok: false, stale: true, items: [] };
+      }
+      const rawItems = Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res?.notebooks)
+          ? res.notebooks
+          : Array.isArray(res)
+            ? res
+            : [];
+      notebooksState.items = rawItems.map(normalizeNotebookItem).filter(Boolean);
+      notebooksState.loaded = true;
+      notebooksState.loading = false;
+      notebooksState.error = null;
+      render();
+      emitStateChange();
+      return { ok: true, items: cloneList(notebooksState.items) };
+    } catch (err) {
+      if (destroyed || seq !== viewSeq.notebooks) {
+        return { ok: false, stale: true, items: [] };
+      }
+      const translated = translateLocalError(err, "notebooks");
+      notebooksState.loading = false;
+      notebooksState.error = translated;
+      render();
+      emitStateChange();
+      return { ok: false, items: cloneList(notebooksState.items), error: translated };
+    }
+  }
+
+  function openNotebookModal() {
+    closeActiveModal();
+    activeModalOverlayId = NOTEBOOK_MODAL_OVERLAY_ID;
+
+    let backdropEl = null;
+    if (doc && typeof doc.createElement === "function") {
+      const backdrop = doc.createElement("div");
+      backdrop.className = "gem-ws-modal-backdrop";
+      backdrop.setAttribute("data-overlay-backdrop", NOTEBOOK_MODAL_OVERLAY_ID);
+      backdrop.setAttribute("data-notebook-modal", "create");
+
+      const card = doc.createElement("div");
+      card.className = "gem-ws-modal-card";
+      card.setAttribute("role", "dialog");
+      card.setAttribute("aria-modal", "true");
+
+      const header = doc.createElement("div");
+      header.className = "gem-ws-modal-header";
+      const titleEl = doc.createElement("h3");
+      titleEl.className = "gem-ws-modal-title";
+      titleEl.textContent = UI_COPY.workspace.newNotebook;
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "gem-ws-icon-btn";
+      closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
+      setIconHtml(closeBtn, Icons.close);
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeNotebookModal();
+      });
+      header.appendChild(titleEl);
+      header.appendChild(closeBtn);
+
+      const form = doc.createElement("form");
+      form.className = "gem-ws-modal-form";
+
+      const titleInput = doc.createElement("input");
+      titleInput.type = "text";
+      titleInput.name = "title";
+      titleInput.className = "gem-ws-input";
+      titleInput.setAttribute("placeholder", "输入笔记本标题");
+      titleInput.setAttribute("data-notebook-title-input", "true");
+
+      const descInput = doc.createElement("textarea");
+      descInput.name = "description";
+      descInput.className = "gem-ws-textarea";
+      descInput.setAttribute("rows", "3");
+      descInput.setAttribute("placeholder", "填写笔记本主题与资料说明（可选）");
+
+      const sourcesInput = doc.createElement("textarea");
+      sourcesInput.name = "sources";
+      sourcesInput.className = "gem-ws-textarea";
+      sourcesInput.setAttribute("rows", "3");
+      sourcesInput.setAttribute("placeholder", "初始参考来源（每行一条标题或链接，可选）");
+
+      const footer = doc.createElement("div");
+      footer.className = "gem-ws-modal-footer";
+
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      cancelBtn.textContent = UI_COPY.confirmToast.cancel;
+      cancelBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeNotebookModal();
+      });
+
+      const saveBtn = doc.createElement("button");
+      saveBtn.type = "submit";
+      saveBtn.className = "gem-ws-btn gem-ws-btn--primary";
+      saveBtn.textContent = UI_COPY.workspace.save;
+
+      footer.appendChild(cancelBtn);
+      footer.appendChild(saveBtn);
+      form.appendChild(titleInput);
+      form.appendChild(descInput);
+      form.appendChild(sourcesInput);
+      form.appendChild(footer);
+
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault?.();
+        const rawLines = String(sourcesInput.value || "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const sources = rawLines.map((line) =>
+          /^https?:\/\//i.test(line) ? { title: line, url: line } : { title: line },
+        );
+        void submitNotebookForm({
+          title: titleInput.value,
+          description: descInput.value,
+          sources,
+        });
+      });
+
+      card.appendChild(header);
+      card.appendChild(form);
+      backdrop.appendChild(card);
+      const host = doc.body || containerEl;
+      host?.appendChild?.(backdrop);
+      activeModalBackdropEl = backdrop;
+      backdropEl = backdrop;
+      titleInput.focus?.();
+    }
+
+    overlays?.register?.({
+      id: NOTEBOOK_MODAL_OVERLAY_ID,
+      type: OVERLAY_TYPES.MODAL,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      onClose: () => {
+        activeModalOverlayId = "";
+        if (activeModalBackdropEl) {
+          activeModalBackdropEl.remove?.();
+          activeModalBackdropEl = null;
+        }
+      },
+    });
+  }
+
+  async function submitNotebookForm(formData = {}) {
+    const title = normalizeText(formData.title);
+    const description = normalizeText(formData.description);
+    const sources = Array.isArray(formData.sources) ? formData.sources : [];
+    if (!title) {
+      return { ok: false, error: { message: "请输入笔记本标题" } };
+    }
+    const lockKey = "__create_notebook__";
+    if (pendingNotebookIds.has(lockKey)) return { ok: false, busy: true };
+
+    const tempId = generateLocalId("nb_tmp");
+    const optimistic = normalizeNotebookItem({
+      id: tempId,
+      notebookId: tempId,
+      title,
+      description,
+      sources,
+    });
+    pendingNotebookIds.add(lockKey);
+    notebooksState.items = [optimistic, ...notebooksState.items];
+    render();
+
+    try {
+      const res = await api.createNotebook({ title, description, sources });
+      const raw = res?.notebook || res?.item || res;
+      const saved = normalizeNotebookItem({
+        id: raw?.id || raw?.notebookId || generateLocalId("nb"),
+        title,
+        description,
+        sources,
+        ...(raw && typeof raw === "object" ? raw : {}),
+      });
+      const hasTemp = notebooksState.items.some((nb) => nb.id === tempId);
+      notebooksState.items = hasTemp
+        ? notebooksState.items.map((nb) => (nb.id === tempId ? saved : nb))
+        : [saved, ...notebooksState.items];
+      notebooksState.previewNotebookId = saved.id;
+      closeNotebookModal();
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      render();
+      emitStateChange();
+      return { ok: true, notebook: saved };
+    } catch (err) {
+      notebooksState.items = notebooksState.items.filter((nb) => nb.id !== tempId);
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, rolledBack: true, error: translated };
+    } finally {
+      pendingNotebookIds.delete(lockKey);
+    }
+  }
+
+  function selectNotebookPreview(notebookId) {
+    const target = normalizeText(notebookId);
+    notebooksState.previewNotebookId =
+      notebooksState.previewNotebookId === target ? "" : target;
+    render();
+    emitStateChange();
+  }
+
+  async function attachNotebookToChat(notebookId, { cid = "", sourceIds = [] } = {}) {
+    const targetId = normalizeText(notebookId);
+    if (!targetId) return { ok: false };
+    const notebook =
+      notebooksState.items.find((nb) => nb.id === targetId || nb.notebookId === targetId) ||
+      null;
+    const resolvedId = notebook?.notebookId || targetId;
+    if (pendingNotebookIds.has(resolvedId)) return { ok: false, busy: true };
+
+    const targetCid = normalizeText(cid || store.getState().cid);
+    const wasAttached = notebooksState.attachedNotebookIds.has(resolvedId);
+
+    pendingNotebookIds.add(resolvedId);
+    render();
+
+    try {
+      const res = await api.attachNotebookSource(resolvedId, {
+        cid: targetCid,
+        sourceIds: Array.isArray(sourceIds) ? sourceIds : [],
+      });
+      notebooksState.attachedNotebookIds.add(resolvedId);
+      const attachedSources = Array.isArray(res?.attachedSources)
+        ? res.attachedSources
+        : notebook?.sources || [];
+      const attachedCount = Number.isFinite(Number(res?.attachedCount))
+        ? Number(res.attachedCount)
+        : attachedSources.length;
+      const contextSummary = String(res?.contextSummary ?? "");
+
+      overlays?.toast?.(PERSONALIZATION_EXTENDED_COPY.attachedToCurrentChat, {
+        type: "success",
+      });
+
+      try {
+        onAttachNotebook?.({
+          notebookId: resolvedId,
+          cid: targetCid,
+          attachedSources,
+          contextSummary,
+          notebook,
+        });
+      } catch {
+        // 忽略外部回调异常
+      }
+
+      store.setView("chat", {
+        notebookId: resolvedId,
+        attachedNotebook: {
+          notebookId: resolvedId,
+          title: notebook?.title || "",
+          attachedCount,
+          contextSummary,
+        },
+      });
+      render();
+      emitStateChange();
+      return {
+        ok: true,
+        attachedCount,
+        contextSummary,
+      };
+    } catch (err) {
+      if (!wasAttached) {
+        notebooksState.attachedNotebookIds.delete(resolvedId);
+      }
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, rolledBack: true, error: translated };
+    } finally {
+      pendingNotebookIds.delete(resolvedId);
+    }
+  }
+
+  function resolveGemAccent(gem, idx = 0) {
+    const rawColor = normalizeText(gem?.color || "").toLowerCase();
+    const id = normalizeText(gem?.gemId || gem?.id || "").toLowerCase();
+    if (rawColor === "blue" || id.includes("chess") || id.includes("code")) {
+      return { tone: "blue", svg: Icons.code || Icons.sparkleOutline };
+    }
+    if (rawColor === "amber" || id.includes("story") || id.includes("book")) {
+      return { tone: "amber", svg: Icons.notebook || Icons.sparkleOutline };
+    }
+    if (rawColor === "pink" || id.includes("brain") || id.includes("idea")) {
+      return { tone: "pink", svg: Icons.bolt || Icons.sparkleOutline };
+    }
+    if (rawColor === "rose" || id.includes("career") || id.includes("coach")) {
+      return { tone: "rose", svg: Icons.learning || Icons.sparkleOutline };
+    }
+    const palette = ["blue", "amber", "pink", "rose"];
+    return { tone: palette[idx % palette.length], svg: Icons.sparkleOutline };
+  }
+
+  function resolveExtensionBadgeSvg(ext) {
+    const k = `${ext?.key || ""} ${ext?.name || ""}`.toLowerCase();
+    if (k.includes("gmail") || k.includes("mail")) return Icons.gmailMini;
+    if (k.includes("calendar")) return Icons.calendarMini;
+    if (k.includes("map") || k.includes("flight") || k.includes("hotel")) return Icons.mapsMini;
+    if (k.includes("youtube") || k.includes("video")) return Icons.video;
+    if (k.includes("music")) return Icons.music;
+    if (k.includes("workspace") || k.includes("drive") || k.includes("google")) return Icons.googleG;
+    if (k.includes("github") || k.includes("code")) return Icons.code;
+    return Icons.hubNodes;
+  }
+
+  // ===== 视图渲染 =====
+  function createHeader(titleText, actionBtnSpec = null, subtitleText = "") {
+    const header = doc.createElement("header");
+    header.className = "gem-ws-view-header";
+
+    const left = doc.createElement("div");
+    left.className = "gem-ws-view-header-left";
+
+    const backBtn = doc.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "gem-ws-btn gem-ws-btn--ghost gem-ws-back-btn";
+    backBtn.setAttribute("data-view-back", "true");
+    backBtn.textContent = UI_COPY.workspace.back;
+    backBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      if (typeof onBack === "function") onBack();
+      else store.setView("chat");
+    });
+
+    const titleStack = doc.createElement("div");
+    titleStack.className = "gem-ws-view-title-stack";
+
+    const heading = doc.createElement("h2");
+    heading.className = "gem-ws-view-title";
+    heading.textContent = titleText;
+    titleStack.appendChild(heading);
+
+    if (subtitleText) {
+      const sub = doc.createElement("p");
+      sub.className = "gem-ws-view-subtitle";
+      sub.textContent = subtitleText;
+      titleStack.appendChild(sub);
+    }
+
+    left.appendChild(backBtn);
+    left.appendChild(titleStack);
+    header.appendChild(left);
+
+    if (actionBtnSpec && actionBtnSpec.label) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = actionBtnSpec.variant === "tonal"
+        ? "gem-ws-btn gem-ws-btn--tonal"
+        : "gem-ws-btn gem-ws-btn--primary";
+      if (actionBtnSpec.attr) btn.setAttribute(actionBtnSpec.attr, "true");
+      btn.textContent = actionBtnSpec.label;
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        actionBtnSpec.onClick?.();
+      });
+      header.appendChild(btn);
+    }
+
+    return header;
+  }
+
+  function createErrorStrip(errObj, onRetry) {
+    if (!errObj) return null;
+    const strip = doc.createElement("div");
+    strip.className = "gem-ws-error-strip";
+    strip.setAttribute("role", "alert");
+    strip.setAttribute("data-view-error", "true");
+
+    const msg = doc.createElement("span");
+    msg.className = "gem-ws-error-text";
+    msg.textContent = errObj.message || UI_COPY.feedback.serviceUnavailable;
+
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "gem-ws-retry-btn";
+    btn.setAttribute("data-view-retry", "true");
+    btn.textContent = UI_COPY.feedback.clickToRetry;
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      onRetry?.();
+    });
+
+    strip.appendChild(msg);
+    strip.appendChild(btn);
+    return strip;
+  }
+
+  function renderGemsView(shell) {
+    shell.appendChild(
+      createHeader(
+        UI_COPY.nav.gems,
+        {
+          label: UI_COPY.workspace.createGem,
+          attr: "data-gems-create",
+          onClick: () => openGemModal(null),
+        },
+        "定制专属 AI 专家指令与知识背景，让重复性任务一键进入角色。",
+      ),
+    );
+
+    const errStrip = createErrorStrip(gemsState.error, () => void loadGems({ force: true }));
+    if (errStrip) shell.appendChild(errStrip);
+
+    // 内置助手分区（仅当存在内置助手时渲染，避免空白网格；严格使用纯 SVG 零 img）
+    if (gemsState.builtIn.length > 0) {
+      const builtInSec = doc.createElement("section");
+      builtInSec.className = "gem-ws-section";
+      builtInSec.setAttribute("data-gems-section", "built-in");
+      const builtInTitle = doc.createElement("h3");
+      builtInTitle.className = "gem-ws-section-heading";
+      builtInTitle.textContent = PERSONALIZATION_EXTENDED_COPY.builtInSection;
+      builtInSec.appendChild(builtInTitle);
+
+      const builtInGrid = doc.createElement("div");
+      builtInGrid.className = "gem-ws-gem-grid gem-ws-gem-grid--builtin";
+      gemsState.builtIn.forEach((gem, idx) => {
+        const accent = resolveGemAccent(gem, idx);
+        const card = doc.createElement("article");
+        card.className = `gem-ws-card gem-ws-gem-card gem-ws-gem-card--${accent.tone}`;
+        card.setAttribute("data-gem-id", gem.gemId);
+        card.setAttribute("data-gem-builtin", "true");
+
+        const iconBadge = doc.createElement("span");
+        iconBadge.className = `gem-ws-gem-badge gem-ws-gem-badge--${accent.tone}`;
+        setIconHtml(iconBadge, accent.svg);
+
+        const h4 = doc.createElement("h4");
+        h4.className = "gem-ws-card-title";
+        h4.textContent = gem.name;
+        const desc = doc.createElement("p");
+        desc.className = "gem-ws-card-desc";
+        desc.textContent = gem.description || gem.instructions;
+
+        const actions = doc.createElement("div");
+        actions.className = "gem-ws-card-actions";
+        const chatBtn = doc.createElement("button");
+        chatBtn.type = "button";
+        chatBtn.className = "gem-ws-btn gem-ws-btn--tonal";
+        chatBtn.setAttribute("data-gem-start-chat", gem.gemId);
+        chatBtn.textContent = PERSONALIZATION_EXTENDED_COPY.useGemChat;
+        chatBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          startChatWithGem(gem.gemId);
+        });
+        actions.appendChild(chatBtn);
+
+        card.appendChild(iconBadge);
+        card.appendChild(h4);
+        card.appendChild(desc);
+        card.appendChild(actions);
+        builtInGrid.appendChild(card);
+      });
+      builtInSec.appendChild(builtInGrid);
+      shell.appendChild(builtInSec);
+    }
+
+    // 自定义助手分区
+    const customSec = doc.createElement("section");
+    customSec.className = "gem-ws-section";
+    customSec.setAttribute("data-gems-section", "custom");
+    const customTitle = doc.createElement("h3");
+    customTitle.className = "gem-ws-section-heading";
+    customTitle.textContent = PERSONALIZATION_EXTENDED_COPY.customSection;
+    customSec.appendChild(customTitle);
+
+    if (gemsState.custom.length === 0 && !gemsState.loading) {
+      const empty = renderWorkspaceEmptyState(doc, {
+        emptyKey: "noGems",
+        actionLabel: UI_COPY.workspace.createGem,
+        onAction: () => openGemModal(null),
+      });
+      if (empty) customSec.appendChild(empty);
+    } else {
+      const customGrid = doc.createElement("div");
+      customGrid.className = "gem-ws-gem-grid";
+      gemsState.custom.forEach((gem, idx) => {
+        const accent = resolveGemAccent(gem, idx);
+        const card = doc.createElement("article");
+        card.className = "gem-ws-card gem-ws-gem-card";
+        card.setAttribute("data-gem-id", gem.gemId);
+        card.setAttribute("data-gem-builtin", "false");
+
+        const iconBadge = doc.createElement("span");
+        iconBadge.className = `gem-ws-gem-badge gem-ws-gem-badge--${accent.tone}`;
+        setIconHtml(iconBadge, accent.svg);
+
+        const h4 = doc.createElement("h4");
+        h4.className = "gem-ws-card-title";
+        h4.textContent = gem.name;
+        const desc = doc.createElement("p");
+        desc.className = "gem-ws-card-desc";
+        desc.textContent = gem.description || gem.instructions;
+
+        const actions = doc.createElement("div");
+        actions.className = "gem-ws-card-actions";
+
+        const chatBtn = doc.createElement("button");
+        chatBtn.type = "button";
+        chatBtn.className = "gem-ws-btn gem-ws-btn--primary";
+        chatBtn.setAttribute("data-gem-start-chat", gem.gemId);
+        chatBtn.textContent = PERSONALIZATION_EXTENDED_COPY.useGemChat;
+        chatBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          startChatWithGem(gem.gemId);
+        });
+
+        const editBtn = doc.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+        editBtn.setAttribute("data-gem-edit", gem.id);
+        editBtn.textContent = UI_COPY.workspace.edit;
+        editBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          openGemModal(gem);
+        });
+
+        const delBtn = doc.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "gem-ws-btn gem-ws-btn--danger";
+        delBtn.setAttribute("data-gem-delete", gem.id);
+        delBtn.setAttribute("aria-label", `删除 ${gem.name}`);
+        delBtn.disabled = pendingGemIds.has(gem.id);
+        setIconHtml(delBtn, Icons.trash);
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          void deleteGem(gem.id);
+        });
+
+        actions.appendChild(chatBtn);
+        actions.appendChild(editBtn);
+        actions.appendChild(delBtn);
+
+        card.appendChild(iconBadge);
+        card.appendChild(h4);
+        card.appendChild(desc);
+        card.appendChild(actions);
+        customGrid.appendChild(card);
+      });
+      customSec.appendChild(customGrid);
+    }
+
+    shell.appendChild(customSec);
+  }
+
+  function renderSavedInfoView(shell) {
+    shell.appendChild(
+      createHeader(
+        UI_COPY.nav.savedInfo,
+        {
+          label: UI_COPY.workspace.addSavedInfo,
+          attr: "data-saved-info-add",
+          onClick: () => openSavedInfoModal(null),
+        },
+        "分享关于你的工作背景与回复偏好，让 Gemini 在每次对话中提供更契合的回答。",
+      ),
+    );
+
+    const errStrip = createErrorStrip(savedInfoState.error, () => void loadSavedInfo({ force: true }));
+    if (errStrip) shell.appendChild(errStrip);
+
+    if (savedInfoState.items.length === 0 && !savedInfoState.loading) {
+      const empty = renderWorkspaceEmptyState(doc, {
+        emptyKey: "noSavedInfo",
+        actionLabel: UI_COPY.workspace.addSavedInfo,
+        onAction: () => openSavedInfoModal(null),
+      });
+      if (empty) shell.appendChild(empty);
+      return;
+    }
+
+    const list = doc.createElement("div");
+    list.className = "gem-ws-saved-list";
+
+    for (const item of savedInfoState.items) {
+      const row = doc.createElement("article");
+      row.className = item.enabled ? "gem-ws-saved-row" : "gem-ws-saved-row is-disabled";
+      row.setAttribute("data-saved-info-id", item.id);
+      row.setAttribute("data-enabled", item.enabled ? "true" : "false");
+
+      const body = doc.createElement("div");
+      body.className = "gem-ws-saved-body";
+      const contentEl = doc.createElement("p");
+      contentEl.className = "gem-ws-saved-text";
+      contentEl.textContent = item.content;
+      const statusEl = doc.createElement("span");
+      statusEl.className = item.enabled ? "gem-ws-badge gem-ws-badge--active" : "gem-ws-badge";
+      statusEl.textContent = item.enabled ? UI_COPY.workspace.enabled : UI_COPY.workspace.disabled;
+      body.appendChild(contentEl);
+      body.appendChild(statusEl);
+
+      const actions = doc.createElement("div");
+      actions.className = "gem-ws-row-actions";
+
+      const toggleBtn = doc.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = item.enabled ? "gem-ws-switch is-on" : "gem-ws-switch";
+      toggleBtn.setAttribute("role", "switch");
+      toggleBtn.setAttribute("aria-checked", item.enabled ? "true" : "false");
+      toggleBtn.setAttribute("data-saved-info-toggle", item.id);
+      toggleBtn.disabled = pendingSavedInfoIds.has(item.id);
+      toggleBtn.textContent = item.enabled ? UI_COPY.workspace.enabled : UI_COPY.workspace.disabled;
+      toggleBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void toggleSavedInfo(item.id);
+      });
+
+      const editBtn = doc.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      editBtn.setAttribute("data-saved-info-edit", item.id);
+      editBtn.textContent = UI_COPY.workspace.edit;
+      editBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        openSavedInfoModal(item);
+      });
+
+      const delBtn = doc.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      delBtn.setAttribute("data-saved-info-delete", item.id);
+      delBtn.setAttribute("aria-label", "移除偏好信息");
+      delBtn.disabled = pendingSavedInfoIds.has(item.id);
+      setIconHtml(delBtn, Icons.trash);
+      delBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void deleteSavedInfo(item.id);
+      });
+
+      actions.appendChild(toggleBtn);
+      actions.appendChild(editBtn);
+      actions.appendChild(delBtn);
+
+      row.appendChild(body);
+      row.appendChild(actions);
+      list.appendChild(row);
+    }
+
+    shell.appendChild(list);
+  }
+
+  function renderExtensionsView(shell) {
+    shell.appendChild(
+      createHeader(
+        UI_COPY.nav.extensions,
+        {
+          label: UI_COPY.workspace.refreshNow,
+          attr: "data-extensions-refresh",
+          variant: "tonal",
+          onClick: () => void loadExtensions({ force: true }),
+        },
+        "连接你常用的 Google 应用与效率工具，让 Gemini 调取实时信息并协同完成任务。",
+      ),
+    );
+
+    const errStrip = createErrorStrip(extensionsState.error, () => void loadExtensions({ force: true }));
+    if (errStrip) shell.appendChild(errStrip);
+
+    if (extensionsState.items.length === 0 && !extensionsState.loading) {
+      const emptyCard = doc.createElement("div");
+      emptyCard.className = "gem-ws-empty-card";
+      emptyCard.setAttribute("data-empty-state", "noExtensions");
+
+      const iconBox = doc.createElement("div");
+      iconBox.className = "gem-ws-empty-icon";
+      setIconHtml(iconBox, Icons.hubNodes);
+
+      const msgEl = doc.createElement("p");
+      msgEl.className = "gem-ws-empty-message";
+      msgEl.textContent = "暂无可配置的扩展应用，点击立即刷新获取列表";
+
+      const actionBtn = doc.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.className = "gem-ws-btn gem-ws-btn--primary gem-ws-empty-action";
+      actionBtn.setAttribute("data-empty-action", "noExtensions");
+      actionBtn.textContent = UI_COPY.workspace.refreshNow;
+      actionBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void loadExtensions({ force: true });
+      });
+
+      emptyCard.appendChild(iconBox);
+      emptyCard.appendChild(msgEl);
+      emptyCard.appendChild(actionBtn);
+      shell.appendChild(emptyCard);
+      return;
+    }
+
+    const grid = doc.createElement("div");
+    grid.className = "gem-ws-ext-grid";
+
+    for (const ext of extensionsState.items) {
+      const card = doc.createElement("article");
+      card.className = "gem-ws-card gem-ws-ext-card";
+      card.setAttribute("data-extension-id", ext.id);
+      card.setAttribute("data-enabled", ext.enabled ? "true" : "false");
+
+      const top = doc.createElement("div");
+      top.className = "gem-ws-ext-head";
+
+      const brandWrap = doc.createElement("div");
+      brandWrap.className = "gem-ws-ext-brand";
+      const brandIcon = doc.createElement("span");
+      brandIcon.className = "gem-ws-ext-icon-box";
+      setIconHtml(brandIcon, resolveExtensionBadgeSvg(ext));
+
+      const meta = doc.createElement("div");
+      meta.className = "gem-ws-ext-meta";
+      const nameEl = doc.createElement("h4");
+      nameEl.className = "gem-ws-card-title";
+      nameEl.textContent = ext.name;
+      const providerEl = doc.createElement("span");
+      providerEl.className = "gem-ws-meta-sub";
+      providerEl.textContent = ext.provider;
+      meta.appendChild(nameEl);
+      meta.appendChild(providerEl);
+      brandWrap.appendChild(brandIcon);
+      brandWrap.appendChild(meta);
+
+      const toggleBtn = doc.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = ext.enabled ? "gem-ws-switch is-on" : "gem-ws-switch";
+      toggleBtn.setAttribute("role", "switch");
+      toggleBtn.setAttribute("aria-checked", ext.enabled ? "true" : "false");
+      toggleBtn.setAttribute("data-extension-toggle", ext.id);
+      toggleBtn.disabled = pendingExtensionIds.has(ext.id);
+      toggleBtn.textContent = ext.enabled ? UI_COPY.workspace.enabled : UI_COPY.workspace.disabled;
+      toggleBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void toggleExtension(ext.id);
+      });
+
+      top.appendChild(brandWrap);
+      top.appendChild(toggleBtn);
+
+      const desc = doc.createElement("p");
+      desc.className = "gem-ws-card-desc";
+      desc.textContent = ext.description;
+
+      card.appendChild(top);
+      card.appendChild(desc);
+      grid.appendChild(card);
+    }
+
+    shell.appendChild(grid);
+  }
+
+  function renderNotebooksView(shell) {
+    shell.appendChild(
+      createHeader(
+        UI_COPY.nav.notebooks,
+        {
+          label: UI_COPY.workspace.newNotebook,
+          attr: "data-notebooks-create",
+          onClick: () => openNotebookModal(),
+        },
+        "将多份研究资料、文档与笔记整理为结构化知识库，一键挂载到对话中进行深度分析。",
+      ),
+    );
+
+    const errStrip = createErrorStrip(notebooksState.error, () => void loadNotebooks({ force: true }));
+    if (errStrip) shell.appendChild(errStrip);
+
+    if (notebooksState.items.length === 0 && !notebooksState.loading) {
+      const empty = renderWorkspaceEmptyState(doc, {
+        emptyKey: "noNotebooks",
+        actionLabel: UI_COPY.workspace.newNotebook,
+        onAction: () => openNotebookModal(),
+      });
+      if (empty) shell.appendChild(empty);
+      return;
+    }
+
+    const grid = doc.createElement("div");
+    grid.className = "gem-ws-notebook-grid";
+
+    for (const nb of notebooksState.items) {
+      const isExpanded = notebooksState.previewNotebookId === nb.id;
+      const isAttached = notebooksState.attachedNotebookIds.has(nb.notebookId);
+
+      const card = doc.createElement("article");
+      card.className = isExpanded ? "gem-ws-card gem-ws-notebook-card is-expanded" : "gem-ws-card gem-ws-notebook-card";
+      card.setAttribute("data-notebook-id", nb.notebookId);
+      card.setAttribute("data-attached", isAttached ? "true" : "false");
+
+      const h4 = doc.createElement("h4");
+      h4.className = "gem-ws-card-title";
+      h4.textContent = nb.title;
+
+      const meta = doc.createElement("p");
+      meta.className = "gem-ws-card-desc";
+      meta.textContent = nb.description || `共 ${nb.sourceCount} 份参考来源`;
+
+      const actions = doc.createElement("div");
+      actions.className = "gem-ws-card-actions";
+
+      const previewBtn = doc.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      previewBtn.setAttribute("data-notebook-preview", nb.id);
+      previewBtn.textContent = isExpanded ? "收起来源摘要" : `查看来源摘要（${nb.sourceCount}）`;
+      previewBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        selectNotebookPreview(nb.id);
+      });
+
+      const attachBtn = doc.createElement("button");
+      attachBtn.type = "button";
+      attachBtn.className = "gem-ws-btn gem-ws-btn--primary";
+      attachBtn.setAttribute("data-notebook-attach", nb.notebookId);
+      attachBtn.disabled = pendingNotebookIds.has(nb.notebookId);
+      attachBtn.textContent = isAttached
+        ? PERSONALIZATION_EXTENDED_COPY.attachedToCurrentChat
+        : PERSONALIZATION_EXTENDED_COPY.attachToCurrentChat;
+      attachBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void attachNotebookToChat(nb.notebookId);
+      });
+
+      actions.appendChild(previewBtn);
+      actions.appendChild(attachBtn);
+
+      card.appendChild(h4);
+      card.appendChild(meta);
+      card.appendChild(actions);
+
+      if (isExpanded) {
+        const previewPanel = doc.createElement("div");
+        previewPanel.className = "gem-ws-notebook-sources";
+        previewPanel.setAttribute("data-notebook-sources", nb.notebookId);
+
+        if (nb.sources.length === 0) {
+          const none = doc.createElement("p");
+          none.className = "gem-ws-meta-sub";
+          none.textContent = "暂未添加来源摘要";
+          previewPanel.appendChild(none);
+        } else {
+          for (const src of nb.sources) {
+            const row = doc.createElement("div");
+            row.className = "gem-ws-source-item";
+            const sTitle = doc.createElement("strong");
+            sTitle.textContent = src.title;
+            const sSum = doc.createElement("p");
+            sSum.textContent = src.summary || src.url || "";
+            row.appendChild(sTitle);
+            if (sSum.textContent) row.appendChild(sSum);
+            previewPanel.appendChild(row);
+          }
+        }
+        card.appendChild(previewPanel);
+      }
+
+      grid.appendChild(card);
+    }
+
+    shell.appendChild(grid);
+  }
+
+  function render() {
+    if (destroyed || !containerEl || !doc || typeof doc.createElement !== "function") return;
+    containerEl.innerHTML = "";
+
+    const shell = doc.createElement("section");
+    shell.className = "gem-ws-view-shell";
+    shell.setAttribute("data-personalization-view", activeView);
+
+    if (activeView === "gems") renderGemsView(shell);
+    else if (activeView === "saved-info") renderSavedInfoView(shell);
+    else if (activeView === "extensions") renderExtensionsView(shell);
+    else if (activeView === "notebooks") renderNotebooksView(shell);
+
+    containerEl.appendChild(shell);
+  }
+
+  async function loadCurrentView({ force = false } = {}) {
+    if (activeView === "gems") return loadGems({ force });
+    if (activeView === "saved-info") return loadSavedInfo({ force });
+    if (activeView === "extensions") return loadExtensions({ force });
+    if (activeView === "notebooks") return loadNotebooks({ force });
+    return { ok: true };
+  }
+
+  async function setView(view) {
+    if (destroyed) return;
+    activeView = normalizePersonalizationView(view);
+    render();
+    emitStateChange();
+    if (autoLoad) {
+      await loadCurrentView({ force: false });
+    }
+  }
+
+  async function mount(nextContainer = null, view = null) {
+    if (destroyed) return;
+    if (nextContainer) containerEl = nextContainer;
+    if (view) activeView = normalizePersonalizationView(view);
+
+    if (!unsubscribeStore) {
+      unsubscribeStore = store.subscribe((nextState) => {
+        if (destroyed) return;
+        const v = nextState.view;
+        if (v === "personalization" || PERSONALIZATION_VIEWS.includes(v)) {
+          const normalized = normalizePersonalizationView(v);
+          const changed = normalized !== activeView;
+          activeView = normalized;
+          render();
+          if (changed && autoLoad) {
+            void loadCurrentView({ force: false });
+          }
+        }
+      });
+    }
+
+    mounted = true;
+    render();
+    if (autoLoad) {
+      await loadCurrentView({ force: false });
+    }
+  }
+
+  function getState() {
+    return Object.freeze({
+      mounted,
+      destroyed,
+      view: activeView,
+      gems: Object.freeze({
+        builtIn: cloneList(gemsState.builtIn),
+        custom: cloneList(gemsState.custom),
+        loading: gemsState.loading,
+        loaded: gemsState.loaded,
+        error: gemsState.error ? { ...gemsState.error } : null,
+      }),
+      savedInfo: Object.freeze({
+        items: cloneList(savedInfoState.items),
+        loading: savedInfoState.loading,
+        loaded: savedInfoState.loaded,
+        error: savedInfoState.error ? { ...savedInfoState.error } : null,
+      }),
+      extensions: Object.freeze({
+        items: cloneList(extensionsState.items),
+        loading: extensionsState.loading,
+        loaded: extensionsState.loaded,
+        error: extensionsState.error ? { ...extensionsState.error } : null,
+      }),
+      notebooks: Object.freeze({
+        items: cloneList(notebooksState.items),
+        loading: notebooksState.loading,
+        loaded: notebooksState.loaded,
+        error: notebooksState.error ? { ...notebooksState.error } : null,
+        previewNotebookId: notebooksState.previewNotebookId,
+        attachedNotebookIds: Array.from(notebooksState.attachedNotebookIds),
+      }),
+    });
+  }
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    viewSeq.gems += 1;
+    viewSeq["saved-info"] += 1;
+    viewSeq.extensions += 1;
+    viewSeq.notebooks += 1;
+    closeActiveModal();
+    if (unsubscribeStore) {
+      unsubscribeStore();
+      unsubscribeStore = null;
+    }
+    if (containerEl) {
+      containerEl.innerHTML = "";
+    }
+  }
+
+  return {
+    mount,
+    setView,
+    render,
+    loadGems,
+    openGemModal,
+    closeGemModal,
+    submitGemForm,
+    deleteGem,
+    startChatWithGem,
+    loadSavedInfo,
+    openSavedInfoModal,
+    closeSavedInfoModal,
+    submitSavedInfo,
+    toggleSavedInfo,
+    deleteSavedInfo,
+    loadExtensions,
+    toggleExtension,
+    loadNotebooks,
+    openNotebookModal,
+    closeNotebookModal,
+    submitNotebookForm,
+    selectNotebookPreview,
+    attachNotebookToChat,
+    getState,
+    destroy,
+  };
+}

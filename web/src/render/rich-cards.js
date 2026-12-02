@@ -1,0 +1,1212 @@
+/**
+ * 内联引用角标、可展开“引用来源（N）”卡片抽屉、四类富卡片（YouTube / Google Maps /
+ * Google Workspace / 网页）与深度研究交互式计划审批卡（M09 Frontend-Render）。
+ *
+ * 严格遵循安全与解耦约束：
+ * - 所有外部链接与缩略图均经协议白名单校验（阻断 javascript:/vbscript:/data:）
+ * - 所有用户/上游文本通过 textContent 写入杜绝 DOM XSS
+ * - 零全局 Escape 监听、零原生 alert/confirm/prompt、零直接 import M10
+ */
+
+import { UI_COPY, formatCitationsCount, formatCopy } from "../core/ui-copy.js";
+import { Icons } from "../icons.js";
+import { isSafeHref, RENDER_EXTENDED_COPY } from "./markdown-katex.js";
+
+export const RICH_CARD_TYPES = Object.freeze(["youtube", "maps", "workspace", "web"]);
+
+export const RESEARCH_PLAN_STATUSES = Object.freeze([
+  "pending_approval",
+  "editing",
+  "running",
+  "completed",
+  "cancelled",
+]);
+
+export const ACTION_CONFIRMATION_STATUSES = Object.freeze([
+  "pending",
+  "executing",
+  "allowed",
+  "denied",
+]);
+
+const YOUTUBE_PLAY_ICON_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7Z"/></svg>`;
+
+const GLOBE_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`;
+
+const STAR_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 2.5 2.9 6.1 6.6.9-4.8 4.6 1.2 6.6L12 17.6 6.1 20.7l1.2-6.6-4.8-4.6 6.6-.9L12 2.5Z"/></svg>`;
+
+function stripControlChars(raw) {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i);
+    if (c <= 31 || c === 127) continue;
+    out += raw[i];
+  }
+  return out;
+}
+
+export function isSafeCardThumbnailUrl(url) {
+  const cleaned = stripControlChars(String(url ?? "").trim());
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  if (
+    lower.startsWith("javascript:") ||
+    lower.startsWith("vbscript:") ||
+    lower.startsWith("data:") ||
+    lower.startsWith("blob:") ||
+    lower.startsWith("//")
+  ) {
+    return false;
+  }
+  if (lower.startsWith("https://") || lower.startsWith("http://")) {
+    return true;
+  }
+  if (cleaned.startsWith("/api/gemini/media/")) {
+    return !cleaned.includes("..");
+  }
+  return false;
+}
+
+function extractDomainFromUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
+}
+
+export function normalizeCitationItem(raw, fallbackIndex = 1) {
+  if (!raw || typeof raw !== "object") return null;
+  const rawUrl = String(raw.url ?? "").trim();
+  const safeUrl = isSafeHref(rawUrl) ? rawUrl : "";
+  const rawTitle = String(raw.title ?? "").trim();
+  const domain =
+    String(raw.domain ?? "").trim() || (safeUrl ? extractDomainFromUrl(safeUrl) : "");
+  const snippet = String(raw.snippet ?? "").trim();
+  if (!safeUrl && !rawTitle && !domain) return null;
+
+  const numIdx = Number(raw.index);
+  const index =
+    Number.isInteger(numIdx) && numIdx > 0
+      ? numIdx
+      : Math.max(1, Math.floor(Number(fallbackIndex) || 1));
+
+  const rawFavicon = String(raw.faviconUrl ?? "").trim();
+  const faviconUrl = isSafeCardThumbnailUrl(rawFavicon) ? rawFavicon : "";
+
+  return {
+    index,
+    title: rawTitle || domain || `来源 ${index}`,
+    url: safeUrl,
+    domain,
+    snippet,
+    faviconUrl,
+  };
+}
+
+export function normalizeCitationsList(rawCitations = []) {
+  if (!Array.isArray(rawCitations) || rawCitations.length === 0) return [];
+  const byIndex = new Map();
+  let autoIdx = 1;
+  for (const raw of rawCitations) {
+    const normalized = normalizeCitationItem(raw, autoIdx);
+    if (!normalized) continue;
+    autoIdx = Math.max(autoIdx + 1, normalized.index + 1);
+    if (!byIndex.has(normalized.index)) {
+      byIndex.set(normalized.index, normalized);
+    }
+  }
+  return Array.from(byIndex.values()).sort((a, b) => a.index - b.index);
+}
+
+export function normalizeRichCardItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const rawType = String(raw.type ?? "web").trim().toLowerCase();
+  const type = RICH_CARD_TYPES.includes(rawType) ? rawType : "web";
+  const title = String(raw.title ?? "").trim();
+  const subtitle = String(raw.subtitle ?? "").trim();
+  const rawUrl = String(raw.url ?? "").trim();
+  const url = isSafeHref(rawUrl) ? rawUrl : "";
+  const rawThumb = String(raw.thumbnailUrl ?? "").trim();
+  const thumbnailUrl = isSafeCardThumbnailUrl(rawThumb) ? rawThumb : "";
+  const rawMeta = raw.meta && typeof raw.meta === "object" ? raw.meta : {};
+
+  if (!title && !subtitle && !url) return null;
+
+  return {
+    type,
+    title: title || extractDomainFromUrl(url) || RENDER_EXTENDED_COPY.webLabel,
+    subtitle,
+    url,
+    thumbnailUrl,
+    meta: {
+      channel: String(rawMeta.channel ?? "").trim(),
+      duration: String(rawMeta.duration ?? "").trim(),
+      rating: rawMeta.rating !== undefined && rawMeta.rating !== null ? String(rawMeta.rating).trim() : "",
+      address: String(rawMeta.address ?? "").trim(),
+      app: String(rawMeta.app ?? "").trim(),
+      owner: String(rawMeta.owner ?? "").trim(),
+      domain: String(rawMeta.domain ?? "").trim() || (url ? extractDomainFromUrl(url) : ""),
+    },
+  };
+}
+
+export function normalizeResearchPlan(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const rawStatus = String(raw.status ?? "pending_approval").trim().toLowerCase();
+  const status = RESEARCH_PLAN_STATUSES.includes(rawStatus)
+    ? rawStatus
+    : "pending_approval";
+  const title = String(raw.title ?? "").trim() || RENDER_EXTENDED_COPY.researchPlanTitle;
+  const steps = Array.isArray(raw.steps)
+    ? raw.steps
+        .map((step) => {
+          if (typeof step === "string") return step.trim();
+          if (step && typeof step === "object") {
+            return String(step.title ?? step.text ?? step.label ?? "").trim();
+          }
+          return "";
+        })
+        .filter(Boolean)
+    : [];
+  const parsedCount = Number(raw.sourcesCount);
+  const sourcesCount =
+    Number.isFinite(parsedCount) && parsedCount >= 0 ? Math.floor(parsedCount) : 0;
+
+  return {
+    status,
+    title,
+    steps,
+    sourcesCount,
+  };
+}
+
+export function normalizeActionConfirmation(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const rawStatus = String(raw.status ?? "pending").trim().toLowerCase();
+  const status = ACTION_CONFIRMATION_STATUSES.includes(rawStatus)
+    ? rawStatus
+    : "pending";
+  const heading = String(raw.heading ?? "Run Command").trim() || "Run Command";
+  const warning = String(
+    raw.warning ?? "This action has been flagged as potentially unsafe.",
+  ).trim();
+  const summary = String(raw.summary ?? "").trim();
+  const command = String(raw.command ?? "").trim();
+  const footnote = String(
+    raw.footnote ?? "Review actions and info you may consider sensitive.",
+  ).trim();
+  const rawRisksUrl = String(raw.risksUrl ?? "").trim();
+  const risksUrl = isSafeHref(rawRisksUrl)
+    ? rawRisksUrl
+    : "https://support.google.com/gemini";
+  const allowLabel = String(raw.allowLabel ?? "Allow").trim() || "Allow";
+  const denyLabel = String(raw.denyLabel ?? "Don't allow").trim() || "Don't allow";
+
+  if (!summary && !command && !raw.heading && !raw.warning) {
+    return null;
+  }
+
+  return {
+    status,
+    heading,
+    warning,
+    summary,
+    command,
+    footnote,
+    risksUrl,
+    allowLabel,
+    denyLabel,
+  };
+}
+
+function setSvgIcon(el, svgMarkup) {
+  if (!el) return;
+  el.innerHTML = svgMarkup;
+}
+
+function clearChildren(el) {
+  if (!el) return;
+  if (typeof el.innerHTML === "string") {
+    el.innerHTML = "";
+  }
+  while (el.children && el.children.length > 0) {
+    el.children[el.children.length - 1].remove?.();
+  }
+}
+
+/**
+ * 构建单个内联引用角标按钮。
+ */
+export function createInlineCitationBadge(
+  citation,
+  { doc = globalThis.document ?? null, onSelect = null } = {},
+) {
+  const normalized = normalizeCitationItem(citation, 1);
+  if (!normalized || !doc || typeof doc.createElement !== "function") return null;
+
+  const btn = doc.createElement("button");
+  btn.type = "button";
+  btn.className = "gem-citation-badge";
+  btn.setAttribute("data-action", "citation");
+  btn.setAttribute("data-citation-index", String(normalized.index));
+  btn.setAttribute("aria-label", normalized.title);
+  btn.setAttribute("title", normalized.title);
+  btn.textContent = String(normalized.index);
+
+  if (typeof onSelect === "function") {
+    btn.addEventListener("click", (ev) => {
+      ev?.stopPropagation?.();
+      onSelect(normalized.index, normalized);
+    });
+  }
+  return btn;
+}
+
+/**
+ * 可展开“引用来源（N）”卡片抽屉（支持正文角标点击展开并定位高亮）。
+ */
+export function createCitationsDrawer({
+  citations = [],
+  expanded = false,
+  doc = globalThis.document ?? null,
+  onToggle = null,
+  onSelectCitation = null,
+} = {}) {
+  let items = normalizeCitationsList(citations);
+  let isExpanded = Boolean(expanded);
+  let highlightedIndex = null;
+  let destroyed = false;
+
+  const cardByIndex = new Map();
+
+  const rootEl =
+    doc && typeof doc.createElement === "function" ? doc.createElement("section") : null;
+  if (rootEl) {
+    rootEl.className = "gem-citations-root";
+    rootEl.setAttribute("data-citations-count", String(items.length));
+  }
+
+  function render() {
+    if (!rootEl || destroyed) return;
+    clearChildren(rootEl);
+    cardByIndex.clear();
+    rootEl.setAttribute("data-citations-count", String(items.length));
+    rootEl.setAttribute("data-expanded", isExpanded ? "true" : "false");
+
+    if (items.length === 0) {
+      rootEl.hidden = true;
+      return;
+    }
+    rootEl.hidden = false;
+
+    const toggleBtn = doc.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "gem-citations-toggle";
+    const toggleActionLabel = isExpanded
+      ? RENDER_EXTENDED_COPY.collapseSources
+      : RENDER_EXTENDED_COPY.expandSources;
+    toggleBtn.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+    toggleBtn.setAttribute("aria-label", toggleActionLabel);
+    toggleBtn.setAttribute("title", toggleActionLabel);
+
+    const iconsRow = doc.createElement("span");
+    iconsRow.className = "gem-citations-favicons";
+    for (const cite of items.slice(0, 3)) {
+      const chip = doc.createElement("span");
+      chip.className = "gem-citation-mini-icon";
+      if (cite.faviconUrl) {
+        const img = doc.createElement("img");
+        img.src = cite.faviconUrl;
+        img.alt = "";
+        img.setAttribute("loading", "lazy");
+        chip.appendChild(img);
+      } else {
+        setSvgIcon(chip, GLOBE_ICON_SVG);
+      }
+      iconsRow.appendChild(chip);
+    }
+    toggleBtn.appendChild(iconsRow);
+
+    const labelEl = doc.createElement("span");
+    labelEl.className = "gem-citations-toggle-label";
+    labelEl.textContent = formatCitationsCount(items.length);
+    toggleBtn.appendChild(labelEl);
+
+    const chevronEl = doc.createElement("span");
+    chevronEl.className = "gem-citations-chevron";
+    setSvgIcon(chevronEl, isExpanded ? Icons.chevronUp : Icons.chevronDown);
+    toggleBtn.appendChild(chevronEl);
+
+    toggleBtn.addEventListener("click", () => {
+      toggle();
+    });
+    rootEl.appendChild(toggleBtn);
+
+    const drawerEl = doc.createElement("div");
+    drawerEl.className = "gem-citations-drawer";
+    drawerEl.hidden = !isExpanded;
+    drawerEl.setAttribute("role", "list");
+
+    for (const cite of items) {
+      const isHighlighted = highlightedIndex === cite.index;
+      const cardEl = cite.url ? doc.createElement("a") : doc.createElement("div");
+      cardEl.className = `gem-citation-card${isHighlighted ? " is-highlighted" : ""}`;
+      cardEl.setAttribute("role", "listitem");
+      cardEl.setAttribute("data-citation-index", String(cite.index));
+
+      if (cite.url) {
+        cardEl.href = cite.url;
+        cardEl.setAttribute("href", cite.url);
+        if (/^https?:\/\//i.test(cite.url)) {
+          cardEl.setAttribute("target", "_blank");
+          cardEl.setAttribute("rel", "noopener noreferrer");
+        }
+      }
+
+      const headRow = doc.createElement("div");
+      headRow.className = "gem-citation-card-head";
+
+      const numBadge = doc.createElement("span");
+      numBadge.className = "gem-citation-card-index";
+      numBadge.textContent = String(cite.index);
+      headRow.appendChild(numBadge);
+
+      if (cite.faviconUrl) {
+        const fav = doc.createElement("img");
+        fav.className = "gem-citation-card-favicon";
+        fav.src = cite.faviconUrl;
+        fav.alt = "";
+        fav.setAttribute("loading", "lazy");
+        headRow.appendChild(fav);
+      } else {
+        const iconSpan = doc.createElement("span");
+        iconSpan.className = "gem-citation-card-favicon-fallback";
+        setSvgIcon(iconSpan, GLOBE_ICON_SVG);
+        headRow.appendChild(iconSpan);
+      }
+
+      const domainSpan = doc.createElement("span");
+      domainSpan.className = "gem-citation-card-domain";
+      domainSpan.textContent = cite.domain || RENDER_EXTENDED_COPY.webLabel;
+      headRow.appendChild(domainSpan);
+
+      cardEl.appendChild(headRow);
+
+      const titleEl = doc.createElement("div");
+      titleEl.className = "gem-citation-card-title";
+      titleEl.textContent = cite.title;
+      cardEl.appendChild(titleEl);
+
+      if (cite.snippet) {
+        const snippetEl = doc.createElement("div");
+        snippetEl.className = "gem-citation-card-snippet";
+        snippetEl.textContent = cite.snippet;
+        cardEl.appendChild(snippetEl);
+      }
+
+      if (typeof onSelectCitation === "function") {
+        cardEl.addEventListener("click", () => {
+          onSelectCitation(cite.index, cite);
+        });
+      }
+
+      cardByIndex.set(cite.index, cardEl);
+      drawerEl.appendChild(cardEl);
+    }
+
+    rootEl.appendChild(drawerEl);
+  }
+
+  function updateCitations(nextList = []) {
+    if (destroyed) return;
+    items = normalizeCitationsList(nextList);
+    if (highlightedIndex !== null && !items.some((c) => c.index === highlightedIndex)) {
+      highlightedIndex = null;
+    }
+    render();
+  }
+
+  function setExpanded(nextExpanded) {
+    if (destroyed) return;
+    const resolved = Boolean(nextExpanded);
+    if (isExpanded === resolved) return;
+    isExpanded = resolved;
+    render();
+    onToggle?.(isExpanded);
+  }
+
+  function toggle() {
+    setExpanded(!isExpanded);
+  }
+
+  function focusCitation(index) {
+    if (destroyed) return false;
+    const num = Number(index);
+    if (!items.some((c) => c.index === num)) return false;
+    highlightedIndex = num;
+    const changedExpand = !isExpanded;
+    isExpanded = true;
+    render();
+    if (changedExpand) {
+      onToggle?.(true);
+    }
+    const targetCard = cardByIndex.get(num);
+    targetCard?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    return true;
+  }
+
+  function getState() {
+    return Object.freeze({
+      count: items.length,
+      expanded: isExpanded,
+      highlightedIndex,
+      citations: items.map((c) => ({ ...c })),
+    });
+  }
+
+  function destroy() {
+    destroyed = true;
+    cardByIndex.clear();
+    clearChildren(rootEl);
+  }
+
+  render();
+
+  return {
+    element: rootEl,
+    updateCitations,
+    setExpanded,
+    toggle,
+    focusCitation,
+    getState,
+    destroy,
+  };
+}
+
+function resolveWorkspaceAppIcon(appName = "") {
+  const lower = String(appName ?? "").trim().toLowerCase();
+  if (lower.includes("gmail") || lower.includes("mail")) return Icons.gmailMini;
+  if (lower.includes("calendar") || lower.includes("日历")) return Icons.calendarMini;
+  if (
+    lower.includes("drive") ||
+    lower.includes("doc") ||
+    lower.includes("sheet") ||
+    lower.includes("slide") ||
+    lower.includes("云端硬盘")
+  ) {
+    return Icons.drive;
+  }
+  return Icons.file;
+}
+
+/**
+ * 渲染 YouTube 视频卡、Google Maps 地点卡、Google Workspace 文档卡与网页富卡片条带。
+ */
+export function createRichCardsStrip({
+  cards = [],
+  doc = globalThis.document ?? null,
+} = {}) {
+  let items = (Array.isArray(cards) ? cards : [])
+    .map(normalizeRichCardItem)
+    .filter(Boolean);
+  let destroyed = false;
+
+  const rootEl =
+    doc && typeof doc.createElement === "function" ? doc.createElement("div") : null;
+  if (rootEl) {
+    rootEl.className = "gem-rc-strip";
+    rootEl.setAttribute("role", "list");
+  }
+
+  function buildCardElement(card) {
+    const isLink = Boolean(card.url);
+    const el = isLink ? doc.createElement("a") : doc.createElement("div");
+    el.className = `gem-rc-card gem-rc-${card.type}${isLink ? "" : " is-static"}`;
+    el.setAttribute("role", "listitem");
+    el.setAttribute("data-card-type", card.type);
+
+    if (isLink) {
+      el.href = card.url;
+      el.setAttribute("href", card.url);
+      if (/^https?:\/\//i.test(card.url)) {
+        el.setAttribute("target", "_blank");
+        el.setAttribute("rel", "noopener noreferrer");
+      }
+    }
+
+    if (card.type === "youtube") {
+      const thumbWrap = doc.createElement("div");
+      thumbWrap.className = "gem-rc-yt-thumb";
+      if (card.thumbnailUrl) {
+        const img = doc.createElement("img");
+        img.src = card.thumbnailUrl;
+        img.alt = card.title;
+        img.setAttribute("loading", "lazy");
+        thumbWrap.appendChild(img);
+      }
+      const playBadge = doc.createElement("span");
+      playBadge.className = "gem-rc-yt-play";
+      setSvgIcon(playBadge, YOUTUBE_PLAY_ICON_SVG);
+      thumbWrap.appendChild(playBadge);
+
+      if (card.meta.duration) {
+        const durEl = doc.createElement("span");
+        durEl.className = "gem-rc-yt-duration";
+        durEl.textContent = card.meta.duration;
+        thumbWrap.appendChild(durEl);
+      }
+      el.appendChild(thumbWrap);
+
+      const body = doc.createElement("div");
+      body.className = "gem-rc-body";
+
+      const badgeRow = doc.createElement("div");
+      badgeRow.className = "gem-rc-kicker";
+      badgeRow.textContent = card.meta.channel || RENDER_EXTENDED_COPY.youtubeLabel;
+      body.appendChild(badgeRow);
+
+      const titleEl = doc.createElement("div");
+      titleEl.className = "gem-rc-title";
+      titleEl.textContent = card.title;
+      body.appendChild(titleEl);
+
+      if (card.subtitle) {
+        const subEl = doc.createElement("div");
+        subEl.className = "gem-rc-subtitle";
+        subEl.textContent = card.subtitle;
+        body.appendChild(subEl);
+      }
+      el.appendChild(body);
+      return el;
+    }
+
+    if (card.type === "maps") {
+      if (card.thumbnailUrl) {
+        const thumb = doc.createElement("div");
+        thumb.className = "gem-rc-maps-thumb";
+        const img = doc.createElement("img");
+        img.src = card.thumbnailUrl;
+        img.alt = card.title;
+        img.setAttribute("loading", "lazy");
+        thumb.appendChild(img);
+        el.appendChild(thumb);
+      }
+
+      const body = doc.createElement("div");
+      body.className = "gem-rc-body";
+
+      const head = doc.createElement("div");
+      head.className = "gem-rc-kicker-row";
+      const pinIcon = doc.createElement("span");
+      pinIcon.className = "gem-rc-icon";
+      setSvgIcon(pinIcon, Icons.mapsMini);
+      head.appendChild(pinIcon);
+
+      const kickerText = doc.createElement("span");
+      kickerText.className = "gem-rc-kicker";
+      kickerText.textContent = RENDER_EXTENDED_COPY.mapsLabel;
+      head.appendChild(kickerText);
+
+      if (card.meta.rating) {
+        const ratingPill = doc.createElement("span");
+        ratingPill.className = "gem-rc-rating";
+        const star = doc.createElement("span");
+        star.className = "gem-rc-star";
+        setSvgIcon(star, STAR_ICON_SVG);
+        ratingPill.appendChild(star);
+        const val = doc.createElement("span");
+        val.textContent = card.meta.rating;
+        ratingPill.appendChild(val);
+        head.appendChild(ratingPill);
+      }
+      body.appendChild(head);
+
+      const titleEl = doc.createElement("div");
+      titleEl.className = "gem-rc-title";
+      titleEl.textContent = card.title;
+      body.appendChild(titleEl);
+
+      const addressText = card.meta.address || card.subtitle;
+      if (addressText) {
+        const addrEl = doc.createElement("div");
+        addrEl.className = "gem-rc-subtitle";
+        addrEl.textContent = addressText;
+        body.appendChild(addrEl);
+      }
+      el.appendChild(body);
+      return el;
+    }
+
+    if (card.type === "workspace") {
+      const iconBox = doc.createElement("div");
+      iconBox.className = "gem-rc-ws-icon";
+      setSvgIcon(iconBox, resolveWorkspaceAppIcon(card.meta.app));
+      el.appendChild(iconBox);
+
+      const body = doc.createElement("div");
+      body.className = "gem-rc-body";
+
+      const kicker = doc.createElement("div");
+      kicker.className = "gem-rc-kicker";
+      kicker.textContent = card.meta.app || RENDER_EXTENDED_COPY.workspaceLabel;
+      body.appendChild(kicker);
+
+      const titleEl = doc.createElement("div");
+      titleEl.className = "gem-rc-title";
+      titleEl.textContent = card.title;
+      body.appendChild(titleEl);
+
+      const subParts = [card.meta.owner, card.subtitle].filter(Boolean);
+      if (subParts.length > 0) {
+        const subEl = doc.createElement("div");
+        subEl.className = "gem-rc-subtitle";
+        subEl.textContent = subParts.join(" · ");
+        body.appendChild(subEl);
+      }
+      el.appendChild(body);
+      return el;
+    }
+
+    // web 富卡片
+    if (card.thumbnailUrl) {
+      const thumb = doc.createElement("div");
+      thumb.className = "gem-rc-web-thumb";
+      const img = doc.createElement("img");
+      img.src = card.thumbnailUrl;
+      img.alt = card.title;
+      img.setAttribute("loading", "lazy");
+      thumb.appendChild(img);
+      el.appendChild(thumb);
+    }
+
+    const body = doc.createElement("div");
+    body.className = "gem-rc-body";
+
+    const kicker = doc.createElement("div");
+    kicker.className = "gem-rc-kicker";
+    kicker.textContent = card.meta.domain || RENDER_EXTENDED_COPY.webLabel;
+    body.appendChild(kicker);
+
+    const titleEl = doc.createElement("div");
+    titleEl.className = "gem-rc-title";
+    titleEl.textContent = card.title;
+    body.appendChild(titleEl);
+
+    if (card.subtitle) {
+      const subEl = doc.createElement("div");
+      subEl.className = "gem-rc-subtitle";
+      subEl.textContent = card.subtitle;
+      body.appendChild(subEl);
+    }
+    el.appendChild(body);
+    return el;
+  }
+
+  function render() {
+    if (!rootEl || destroyed) return;
+    clearChildren(rootEl);
+    rootEl.setAttribute("data-cards-count", String(items.length));
+    if (items.length === 0) {
+      rootEl.hidden = true;
+      return;
+    }
+    rootEl.hidden = false;
+    for (const card of items) {
+      rootEl.appendChild(buildCardElement(card));
+    }
+  }
+
+  function updateCards(nextCards = []) {
+    if (destroyed) return;
+    items = (Array.isArray(nextCards) ? nextCards : [])
+      .map(normalizeRichCardItem)
+      .filter(Boolean);
+    render();
+  }
+
+  function getCards() {
+    return items.map((c) => ({ ...c, meta: { ...c.meta } }));
+  }
+
+  function destroy() {
+    destroyed = true;
+    clearChildren(rootEl);
+  }
+
+  render();
+
+  return {
+    element: rootEl,
+    updateCards,
+    getCards,
+    destroy,
+  };
+}
+
+/**
+ * 深度研究交互式计划审批卡：
+ * 展示步骤列表、来源数及“开始研究”、“调整研究计划”（内联编辑 + 免拦零请求取消）、“取消研究”按钮。
+ */
+export function createResearchPlanCard({
+  plan = null,
+  disabled = false,
+  doc = globalThis.document ?? null,
+  onApproveResearch = null,
+} = {}) {
+  let currentPlan = normalizeResearchPlan(plan);
+  let isBusy = Boolean(disabled);
+  let editing = currentPlan?.status === "editing";
+  let draftText = currentPlan ? currentPlan.steps.join("\n") : "";
+  let destroyed = false;
+  let textareaEl = null;
+
+  const rootEl =
+    doc && typeof doc.createElement === "function" ? doc.createElement("section") : null;
+  if (rootEl) {
+    rootEl.className = "gem-research-card";
+  }
+
+  function render() {
+    if (!rootEl || destroyed) return;
+    clearChildren(rootEl);
+    textareaEl = null;
+
+    if (!currentPlan) {
+      rootEl.hidden = true;
+      return;
+    }
+
+    rootEl.hidden = false;
+    rootEl.setAttribute("data-research-status", currentPlan.status);
+    rootEl.setAttribute("data-busy", isBusy ? "true" : "false");
+
+    const header = doc.createElement("div");
+    header.className = "gem-research-hdr";
+
+    const titleWrap = doc.createElement("div");
+    titleWrap.className = "gem-research-title-wrap";
+    const iconSpan = doc.createElement("span");
+    iconSpan.className = "gem-research-icon";
+    setSvgIcon(iconSpan, Icons.deepResearch);
+    titleWrap.appendChild(iconSpan);
+
+    const titleEl = doc.createElement("div");
+    titleEl.className = "gem-research-title";
+    titleEl.textContent = currentPlan.title;
+    titleWrap.appendChild(titleEl);
+    header.appendChild(titleWrap);
+
+    if (currentPlan.sourcesCount > 0) {
+      const sourcesPill = doc.createElement("span");
+      sourcesPill.className = "gem-research-sources";
+      sourcesPill.textContent = formatCopy(RENDER_EXTENDED_COPY.researchSourcesTemplate, {
+        count: currentPlan.sourcesCount,
+      });
+      header.appendChild(sourcesPill);
+    }
+    rootEl.appendChild(header);
+
+    if (editing && (currentPlan.status === "pending_approval" || currentPlan.status === "editing")) {
+      const editorWrap = doc.createElement("div");
+      editorWrap.className = "gem-research-editor";
+
+      textareaEl = doc.createElement("textarea");
+      textareaEl.className = "gem-research-textarea";
+      textareaEl.value = draftText;
+      textareaEl.setAttribute("rows", String(Math.max(3, currentPlan.steps.length + 1)));
+      textareaEl.disabled = isBusy;
+      textareaEl.addEventListener("input", () => {
+        draftText = String(textareaEl?.value ?? "");
+      });
+      editorWrap.appendChild(textareaEl);
+
+      const editorActions = doc.createElement("div");
+      editorActions.className = "gem-research-actions";
+
+      const saveBtn = doc.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "gem-research-btn is-primary";
+      saveBtn.setAttribute("data-research-action", "save-edit");
+      saveBtn.disabled = isBusy;
+      saveBtn.textContent = UI_COPY.workspace.save;
+      saveBtn.addEventListener("click", () => {
+        submitEditedPlan();
+      });
+      editorActions.appendChild(saveBtn);
+
+      const cancelEditBtn = doc.createElement("button");
+      cancelEditBtn.type = "button";
+      cancelEditBtn.className = "gem-research-btn";
+      cancelEditBtn.setAttribute("data-research-action", "cancel-edit");
+      cancelEditBtn.disabled = isBusy;
+      cancelEditBtn.textContent = UI_COPY.confirmToast.cancel;
+      cancelEditBtn.addEventListener("click", () => {
+        cancelEditMode();
+      });
+      editorActions.appendChild(cancelEditBtn);
+
+      editorWrap.appendChild(editorActions);
+      rootEl.appendChild(editorWrap);
+      return;
+    }
+
+    if (currentPlan.steps.length > 0) {
+      const listEl = doc.createElement("ol");
+      listEl.className = "gem-research-steps";
+      for (const step of currentPlan.steps) {
+        const li = doc.createElement("li");
+        li.className = "gem-research-step";
+        li.textContent = step;
+        listEl.appendChild(li);
+      }
+      rootEl.appendChild(listEl);
+    }
+
+    if (currentPlan.status === "pending_approval" || currentPlan.status === "editing") {
+      const actionsRow = doc.createElement("div");
+      actionsRow.className = "gem-research-actions";
+
+      const startBtn = doc.createElement("button");
+      startBtn.type = "button";
+      startBtn.className = "gem-research-btn is-primary";
+      startBtn.setAttribute("data-research-action", "start");
+      startBtn.disabled = isBusy;
+      startBtn.textContent = UI_COPY.streaming.startResearch;
+      startBtn.addEventListener("click", () => {
+        if (isBusy) return;
+        onApproveResearch?.({ action: "start" });
+      });
+      actionsRow.appendChild(startBtn);
+
+      const editBtn = doc.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "gem-research-btn";
+      editBtn.setAttribute("data-research-action", "edit");
+      editBtn.disabled = isBusy;
+      editBtn.textContent = UI_COPY.streaming.editResearchPlan;
+      editBtn.addEventListener("click", () => {
+        if (isBusy) return;
+        enterEditMode();
+      });
+      actionsRow.appendChild(editBtn);
+
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "gem-research-btn is-ghost";
+      cancelBtn.setAttribute("data-research-action", "cancel");
+      cancelBtn.disabled = isBusy;
+      cancelBtn.textContent = UI_COPY.streaming.cancelResearch;
+      cancelBtn.addEventListener("click", () => {
+        if (isBusy) return;
+        onApproveResearch?.({ action: "cancel" });
+      });
+      actionsRow.appendChild(cancelBtn);
+
+      rootEl.appendChild(actionsRow);
+      return;
+    }
+
+    const statusBar = doc.createElement("div");
+    statusBar.className = `gem-research-status is-${currentPlan.status}`;
+    if (currentPlan.status === "running") {
+      const spin = doc.createElement("span");
+      spin.className = "gem-research-status-icon";
+      setSvgIcon(spin, Icons.spinnerRing);
+      statusBar.appendChild(spin);
+      const txt = doc.createElement("span");
+      txt.textContent = RENDER_EXTENDED_COPY.researchRunning;
+      statusBar.appendChild(txt);
+    } else if (currentPlan.status === "completed") {
+      const ok = doc.createElement("span");
+      ok.className = "gem-research-status-icon";
+      setSvgIcon(ok, Icons.check);
+      statusBar.appendChild(ok);
+      const txt = doc.createElement("span");
+      txt.textContent = RENDER_EXTENDED_COPY.researchCompleted;
+      statusBar.appendChild(txt);
+    } else {
+      const txt = doc.createElement("span");
+      txt.textContent = RENDER_EXTENDED_COPY.researchCancelled;
+      statusBar.appendChild(txt);
+    }
+    rootEl.appendChild(statusBar);
+  }
+
+  function updatePlan(nextPlan) {
+    if (destroyed) return;
+    currentPlan = normalizeResearchPlan(nextPlan);
+    if (!currentPlan || currentPlan.status === "running" || currentPlan.status === "completed" || currentPlan.status === "cancelled") {
+      editing = false;
+    } else if (currentPlan.status === "editing") {
+      editing = true;
+    }
+    if (!editing && currentPlan) {
+      draftText = currentPlan.steps.join("\n");
+    }
+    render();
+  }
+
+  function setBusy(busy) {
+    if (destroyed) return;
+    isBusy = Boolean(busy);
+    render();
+  }
+
+  function enterEditMode() {
+    if (destroyed || !currentPlan || isBusy) return false;
+    editing = true;
+    draftText = currentPlan.steps.join("\n");
+    render();
+    textareaEl?.focus?.();
+    return true;
+  }
+
+  function cancelEditMode() {
+    if (destroyed || !editing) return false;
+    editing = false;
+    draftText = currentPlan ? currentPlan.steps.join("\n") : "";
+    render();
+    return true;
+  }
+
+  function submitEditedPlan(editedTextOrSteps = undefined) {
+    if (destroyed || !currentPlan || isBusy) return false;
+    let steps;
+    if (Array.isArray(editedTextOrSteps)) {
+      steps = editedTextOrSteps.map((s) => String(s ?? "").trim()).filter(Boolean);
+    } else {
+      const rawText =
+        editedTextOrSteps !== undefined
+          ? String(editedTextOrSteps)
+          : String(textareaEl?.value ?? draftText);
+      steps = rawText
+        .split(/\r?\n/)
+        .map((s) => s.replace(/^\s*\d+[.)、]\s*/, "").trim())
+        .filter(Boolean);
+    }
+    if (steps.length === 0) return false;
+    editing = false;
+    draftText = steps.join("\n");
+    render();
+    onApproveResearch?.({
+      action: "edit",
+      editedPlan: {
+        title: currentPlan.title,
+        steps,
+      },
+    });
+    return true;
+  }
+
+  function getState() {
+    return Object.freeze({
+      plan: currentPlan ? { ...currentPlan, steps: [...currentPlan.steps] } : null,
+      busy: isBusy,
+      editing,
+    });
+  }
+
+  function destroy() {
+    destroyed = true;
+    textareaEl = null;
+    clearChildren(rootEl);
+  }
+
+  render();
+
+  return {
+    element: rootEl,
+    updatePlan,
+    setBusy,
+    enterEditMode,
+    cancelEditMode,
+    submitEditedPlan,
+    getState,
+    destroy,
+  };
+}
+
+/**
+ * 安全命令执行确认卡（1:1 复刻官网 remy-confirmation-card-v2）：
+ * 展示 Run Command 标题、高危提醒、可折叠灰色命令摘要框、Review risks 链接及 Don't allow / Allow 按钮。
+ */
+export function createActionConfirmationCard({
+  confirmation = null,
+  disabled = false,
+  doc = globalThis.document ?? null,
+  onConfirmAction = null,
+} = {}) {
+  let current = normalizeActionConfirmation(confirmation);
+  let isBusy = Boolean(disabled);
+  let expanded = false;
+  let destroyed = false;
+
+  const rootEl =
+    doc && typeof doc.createElement === "function" ? doc.createElement("section") : null;
+  if (rootEl) {
+    rootEl.className = "gem-confirm-card";
+  }
+
+  function render() {
+    if (!rootEl || destroyed) return;
+    clearChildren(rootEl);
+
+    if (!current) {
+      rootEl.hidden = true;
+      return;
+    }
+
+    rootEl.hidden = false;
+    rootEl.setAttribute("data-confirm-status", current.status);
+    rootEl.setAttribute("data-busy", isBusy ? "true" : "false");
+
+    const headingEl = doc.createElement("div");
+    headingEl.className = "gem-confirm-heading";
+    headingEl.textContent = current.heading;
+    rootEl.appendChild(headingEl);
+
+    if (current.warning) {
+      const warningEl = doc.createElement("div");
+      warningEl.className = "gem-confirm-warning";
+      warningEl.textContent = current.warning;
+      rootEl.appendChild(warningEl);
+    }
+
+    if (current.summary || current.command) {
+      const cmdBox = doc.createElement("div");
+      cmdBox.className = `gem-confirm-cmd-box${expanded ? " is-expanded" : ""}`;
+      cmdBox.setAttribute("data-expanded", expanded ? "true" : "false");
+
+      const headRow = doc.createElement("div");
+      headRow.className = "gem-confirm-cmd-head";
+
+      const summaryEl = doc.createElement("div");
+      summaryEl.className = "gem-confirm-cmd-summary";
+      summaryEl.textContent = current.summary || current.heading;
+      headRow.appendChild(summaryEl);
+
+      if (current.command) {
+        const chevronBtn = doc.createElement("button");
+        chevronBtn.type = "button";
+        chevronBtn.className = "gem-confirm-cmd-chevron";
+        chevronBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        chevronBtn.setAttribute("aria-label", expanded ? "收起命令详情" : "展开命令详情");
+        setSvgIcon(chevronBtn, expanded ? Icons.chevronUp : Icons.chevronDown);
+        chevronBtn.addEventListener("click", (ev) => {
+          ev?.stopPropagation?.();
+          expanded = !expanded;
+          render();
+        });
+        headRow.appendChild(chevronBtn);
+
+        cmdBox.addEventListener("click", () => {
+          expanded = !expanded;
+          render();
+        });
+      }
+
+      cmdBox.appendChild(headRow);
+
+      if (current.command) {
+        const codeEl = doc.createElement("div");
+        codeEl.className = "gem-confirm-cmd-code";
+        const displayCmd =
+          current.command.startsWith("`") && current.command.endsWith("`")
+            ? current.command
+            : `\`${current.command}\``;
+        codeEl.textContent = displayCmd;
+        cmdBox.appendChild(codeEl);
+      }
+
+      rootEl.appendChild(cmdBox);
+    }
+
+    if (current.footnote || current.risksUrl) {
+      const footEl = doc.createElement("div");
+      footEl.className = "gem-confirm-footnote";
+      if (current.footnote) {
+        const noteSpan = doc.createElement("span");
+        noteSpan.textContent = `${current.footnote} `;
+        footEl.appendChild(noteSpan);
+      }
+      if (current.risksUrl && isSafeHref(current.risksUrl)) {
+        const linkEl = doc.createElement("a");
+        linkEl.className = "gem-confirm-risks-link";
+        linkEl.href = current.risksUrl;
+        linkEl.setAttribute("href", current.risksUrl);
+        linkEl.setAttribute("target", "_blank");
+        linkEl.setAttribute("rel", "noopener noreferrer");
+        linkEl.textContent = "Review risks";
+        footEl.appendChild(linkEl);
+      }
+      rootEl.appendChild(footEl);
+    }
+
+    if (current.status === "pending" || current.status === "executing") {
+      const actionsRow = doc.createElement("div");
+      actionsRow.className = "gem-confirm-actions";
+
+      const buttonsLocked = isBusy || current.status === "executing";
+
+      const denyBtn = doc.createElement("button");
+      denyBtn.type = "button";
+      denyBtn.className = "gem-confirm-btn is-deny";
+      denyBtn.setAttribute("data-confirm-decision", "deny");
+      denyBtn.disabled = buttonsLocked;
+      denyBtn.textContent = current.denyLabel;
+      denyBtn.addEventListener("click", () => {
+        if (buttonsLocked) return;
+        onConfirmAction?.("deny");
+      });
+      actionsRow.appendChild(denyBtn);
+
+      const allowBtn = doc.createElement("button");
+      allowBtn.type = "button";
+      allowBtn.className = "gem-confirm-btn is-allow";
+      allowBtn.setAttribute("data-confirm-decision", "allow");
+      allowBtn.disabled = buttonsLocked;
+      allowBtn.textContent = current.allowLabel;
+      allowBtn.addEventListener("click", () => {
+        if (buttonsLocked) return;
+        onConfirmAction?.("allow");
+      });
+      actionsRow.appendChild(allowBtn);
+
+      rootEl.appendChild(actionsRow);
+    } else {
+      const statusEl = doc.createElement("div");
+      statusEl.className = `gem-confirm-resolved is-${current.status}`;
+      statusEl.textContent =
+        current.status === "allowed" ? current.allowLabel : current.denyLabel;
+      rootEl.appendChild(statusEl);
+    }
+  }
+
+  function updateConfirmation(nextConfirmation) {
+    if (destroyed) return;
+    current = normalizeActionConfirmation(nextConfirmation);
+    render();
+  }
+
+  function setBusy(busy) {
+    if (destroyed) return;
+    isBusy = Boolean(busy);
+    render();
+  }
+
+  function destroy() {
+    destroyed = true;
+    clearChildren(rootEl);
+  }
+
+  render();
+
+  return {
+    element: rootEl,
+    updateConfirmation,
+    setBusy,
+    destroy,
+  };
+}

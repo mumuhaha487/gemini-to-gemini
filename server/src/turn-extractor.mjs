@@ -1,0 +1,3550 @@
+import crypto from "node:crypto";
+import {
+  isAllowedGoogleUrl,
+  sanitizeMediaFilename,
+  sanitizeMimeType,
+  signMediaToken as relaySignMediaToken,
+} from "./relay-provider.mjs";
+
+/**
+ * Rich Turn Extractor & Turn DTO Normalizer (M02):
+ * - Exports self-contained, synchronous browser DOM extraction script (`BROWSER_TURN_EXTRACTOR_SCRIPT`)
+ *   for Playwright `page.evaluate(...)`, preserving:
+ *     * Fenced code blocks (language detection, dynamic backtick fences, zero mutation of `$` / TeX / HTML)
+ *     * Inline code (dynamic multi-backtick fences, zero mutation)
+ *     * Column-aligned GFM tables (`:---`, `:---:`, `---:`, `colspan`, pipe escaping)
+ *     * `<del>` / `<s>` / `<strike>` (`~~...~~`), semantic `<sup>` / `<sub>`, `<details>` / `<summary>`
+ *     * Nested `<ul>` / `<ol>` / task list checkboxes & nested `<blockquote>`
+ *     * Lossless KaTeX / MathJax TeX source restoration (`annotation[encoding="application/x-tex"]`,
+ *       `data-math`, `script[type^="math/tex"]`) without duplicating `.katex-html` / `mjx-assistive-mml`
+ *     * Thinking text, duration seconds, and live thinking state
+ *     * Inline search citation markers (`[N]`) and deduplicated citation source cards
+ *     * Rich cards (YouTube, Google Maps, Google Workspace, Web)
+ *     * Unified model media (generated images, `<video>`, `<audio>`) & historical user-uploaded
+ *       image/media/file attachments (real upstream URLs + parsed byte size, fixing `size: 0` & lost thumbnails)
+ *     * Full interactive GenUI HTML/CSS/JS/Chart/React `iframe[srcdoc]` & Canvas chip metadata
+ *     * Draft counts, upstream feedback state, Deep Research plan approval cards, and turn actions
+ * - Exports Playwright dynamic iframe resolver (`resolveInteractiveGenUiFrames`) with bounded size/timeout
+ *   and guaranteed `ElementHandle.dispose()`.
+ * - Exports Node-side normalizers (`normalizeExtractedTurn`, `normalizeConversationTurns`) strictly
+ *   conforming to the unified Turn DTO contract and issuing M01 `/api/gemini/media/:token` URLs.
+ */
+
+export const MAX_CANVAS_CONTENT_BYTES = 2 * 1024 * 1024; // 2 MiB hard cap per canvas/GenUI payload
+
+export const ALLOWED_CANVAS_KINDS = Object.freeze([
+  "html",
+  "svg",
+  "react",
+  "chart",
+  "code",
+  "document",
+  "chip",
+]);
+
+export const ALLOWED_RICH_CARD_TYPES = Object.freeze([
+  "youtube",
+  "maps",
+  "workspace",
+  "web",
+]);
+
+export const ALLOWED_FEEDBACK_STATES = Object.freeze(["none", "up", "down"]);
+
+export const ALLOWED_RESEARCH_PLAN_STATUSES = Object.freeze([
+  "pending_approval",
+  "editing",
+  "running",
+  "completed",
+  "cancelled",
+]);
+
+const KNOWN_ASPECT_RATIOS = Object.freeze([
+  { label: "1:1", value: 1 },
+  { label: "16:9", value: 16 / 9 },
+  { label: "9:16", value: 9 / 16 },
+  { label: "4:3", value: 4 / 3 },
+  { label: "3:4", value: 3 / 4 },
+  { label: "3:2", value: 3 / 2 },
+  { label: "2:3", value: 2 / 3 },
+  { label: "21:9", value: 21 / 9 },
+]);
+
+const EXT_TO_MIME = Object.freeze({
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
+  svg: "image/svg+xml",
+  bmp: "image/bmp",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  m4v: "video/mp4",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  m4a: "audio/mp4",
+  flac: "audio/flac",
+  aac: "audio/aac",
+  pdf: "application/pdf",
+  txt: "text/plain",
+  md: "text/markdown",
+  json: "application/json",
+  csv: "text/csv",
+  html: "text/html",
+  js: "text/javascript",
+  ts: "text/typescript",
+  py: "text/x-python",
+  zip: "application/zip",
+});
+
+function gcd(a, b) {
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+export function createStableId(prefix, seed) {
+  const safePrefix = String(prefix || "id")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "") || "id";
+  const digest = crypto.createHash("sha256").update(String(seed ?? "")).digest("hex").slice(0, 16);
+  return `${safePrefix}_${digest}`;
+}
+
+export function computeAspectRatio(width, height) {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return "";
+  }
+  const ratio = w / h;
+  for (const preset of KNOWN_ASPECT_RATIOS) {
+    if (Math.abs(ratio - preset.value) / preset.value <= 0.03) {
+      return preset.label;
+    }
+  }
+  const rw = Math.round(w);
+  const rh = Math.round(h);
+  if (rw <= 0 || rh <= 0) return "";
+  const d = gcd(rw, rh);
+  const nw = Math.round(rw / d);
+  const nh = Math.round(rh / d);
+  if (nw <= 32 && nh <= 32) {
+    return `${nw}:${nh}`;
+  }
+  const scale = Math.max(w, h);
+  const aw = Math.max(1, Math.round((w / scale) * 16));
+  const ah = Math.max(1, Math.round((h / scale) * 16));
+  const ad = gcd(aw, ah);
+  return `${aw / ad}:${ah / ad}`;
+}
+
+export function parseHumanByteSize(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0) return null;
+    return Math.round(raw);
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  if (/^\d+$/.test(str)) {
+    const n = Number(str);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  const match = str.match(/(\d+(?:\.\d+)?)\s*(bytes?|b|kib|kb|k|mib|mb|m|gib|gb|g|tib|tb|t)\b/i);
+  if (!match) return null;
+  const val = Number(match[1]);
+  if (!Number.isFinite(val) || val < 0) return null;
+  const unit = match[2].toLowerCase();
+  const multipliers = {
+    b: 1,
+    byte: 1,
+    bytes: 1,
+    k: 1024,
+    kb: 1024,
+    kib: 1024,
+    m: 1024 ** 2,
+    mb: 1024 ** 2,
+    mib: 1024 ** 2,
+    g: 1024 ** 3,
+    gb: 1024 ** 3,
+    gib: 1024 ** 3,
+    t: 1024 ** 4,
+    tb: 1024 ** 4,
+    tib: 1024 ** 4,
+  };
+  const mult = multipliers[unit];
+  if (!mult) return null;
+  const bytes = Math.round(val * mult);
+  return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
+}
+
+export function parseDurationSeconds(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0) return null;
+    return Math.round(raw * 10) / 10;
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    const n = Number(str);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : null;
+  }
+
+  // HH:MM:SS or MM:SS
+  const clockMatch = str.match(/(?:^|\s)(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(?:\s|$)/);
+  if (clockMatch) {
+    if (clockMatch[3] !== undefined) {
+      const total = Number(clockMatch[1]) * 3600 + Number(clockMatch[2]) * 60 + Number(clockMatch[3]);
+      return Number.isFinite(total) ? Math.round(total * 10) / 10 : null;
+    }
+    const total = Number(clockMatch[1]) * 60 + Number(clockMatch[2]);
+    return Number.isFinite(total) ? Math.round(total * 10) / 10 : null;
+  }
+
+  // English / Chinese compound durations: e.g. "1h 2m 8.5s", "Thought for 8.5 seconds", "已思考 1 分 5 秒", "12s"
+  let totalSec = 0;
+  let matchedAny = false;
+
+  const hourRe = /(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|h|小时|时)/gi;
+  const minRe = /(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|m(?!s)|分钟|分)/gi;
+  const secRe = /(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|sec|s|秒钟|秒)/gi;
+  const msRe = /(\d+(?:\.\d+)?)\s*(?:milliseconds?|ms|毫秒)/gi;
+
+  for (const m of str.matchAll(hourRe)) {
+    totalSec += Number(m[1]) * 3600;
+    matchedAny = true;
+  }
+  for (const m of str.matchAll(minRe)) {
+    totalSec += Number(m[1]) * 60;
+    matchedAny = true;
+  }
+  for (const m of str.matchAll(secRe)) {
+    totalSec += Number(m[1]);
+    matchedAny = true;
+  }
+  for (const m of str.matchAll(msRe)) {
+    totalSec += Number(m[1]) / 1000;
+    matchedAny = true;
+  }
+
+  if (!matchedAny || !Number.isFinite(totalSec) || totalSec < 0) return null;
+  return Math.round(totalSec * 10) / 10;
+}
+
+export function extractSafeHttpUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\r\n\t\x00-\x1f\x7f]/.test(trimmed)) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+  if (parsed.username || parsed.password) return "";
+  if (!parsed.hostname) return "";
+  return parsed.toString();
+}
+
+export function classifyCanvasArtifact({
+  content = "",
+  language = "",
+  kindHint = "",
+  title = "",
+  openable = false,
+} = {}) {
+  const text = String(content ?? "");
+  const trimmed = text.trim();
+  const normLang = String(language ?? "").trim().toLowerCase();
+  const normHint = String(kindHint ?? "").trim().toLowerCase();
+  const normTitle = String(title ?? "").trim().toLowerCase();
+
+  // Collapsed / chip-only canvas without inline content
+  if (!trimmed && (normHint === "chip" || openable)) {
+    return {
+      kind: "chip",
+      language: normLang || "",
+      isInteractive: false,
+      openable: true,
+    };
+  }
+
+  // Explicit Markdown document / inline-preview (never misclassify prose mentioning HTML/JSX tags as HTML GenUI)
+  if (
+    (normHint === "document" || normHint === "inline-doc") &&
+    (normLang === "markdown" || normLang === "md" || !normLang) &&
+    !/^\s*(?:<!doctype\s+html|<html\b)/i.test(trimmed)
+  ) {
+    return {
+      kind: "document",
+      language: "markdown",
+      isInteractive: false,
+      openable: true,
+    };
+  }
+
+  const hasScriptTag = /<script\b/i.test(trimmed);
+  const hasInteractiveControls =
+    /<(?:button|input|select|textarea|form|canvas|details)\b/i.test(trimmed) ||
+    /\bon(?:click|change|input|submit|keydown|keyup|pointerdown|mousemove|load)\s*=/i.test(trimmed) ||
+    /\baddEventListener\s*\(/i.test(trimmed);
+
+  const isReact =
+    normHint === "react" ||
+    normLang === "jsx" ||
+    normLang === "tsx" ||
+    normLang === "react" ||
+    /\.(?:jsx|tsx)\b/.test(normTitle) ||
+    /type\s*=\s*["']text\/babel["']/i.test(trimmed) ||
+    /\b(?:ReactDOM\.(?:createRoot|render)|from\s+["']react["']|require\(["']react["']\)|React\.createElement|useState\s*\(|useEffect\s*\()\b/.test(
+      trimmed
+    );
+
+  if (isReact) {
+    return {
+      kind: "react",
+      language: normLang === "tsx" ? "tsx" : normLang === "html" && /<!doctype|<html/i.test(trimmed) ? "html" : "jsx",
+      isInteractive: true,
+      openable: true,
+    };
+  }
+
+  const isChart =
+    normHint === "chart" ||
+    /\b(?:new\s+Chart\s*\(|Chart\.register|echarts\.init|Plotly\.(?:newPlot|react|plot)|vegaEmbed\s*\(|Highcharts\.chart|d3\.(?:select|selectAll|scaleLinear|scaleBand)|from\s+["']recharts["']|<ResponsiveContainer\b)/i.test(
+      trimmed
+    );
+
+  if (isChart) {
+    return {
+      kind: "chart",
+      language: normLang || (/<(?:!doctype|html|div|canvas|svg|script)\b/i.test(trimmed) ? "html" : "javascript"),
+      isInteractive: true,
+      openable: true,
+    };
+  }
+
+  const isPureSvg =
+    /^<\?xml[\s\S]*?<svg\b/i.test(trimmed) ||
+    (/^<svg\b/i.test(trimmed) && /<\/svg>\s*$/i.test(trimmed) && !/<(?:!doctype|html|body)\b/i.test(trimmed));
+
+  if (isPureSvg || (normHint === "svg" && !/<(?:!doctype|html|body)\b/i.test(trimmed))) {
+    const svgInteractive =
+      hasScriptTag ||
+      /<(?:animate|animateTransform|animateMotion|set)\b/i.test(trimmed) ||
+      /\bon(?:click|mouseover|mouseout|mouseenter|mouseleave|pointerdown)\s*=/i.test(trimmed);
+    return {
+      kind: "svg",
+      language: "svg",
+      isInteractive: svgInteractive,
+      openable: true,
+    };
+  }
+
+  const looksLikeHtmlDoc =
+    normHint === "html" ||
+    normHint === "genui" ||
+    normLang === "html" ||
+    normLang === "htm" ||
+    /<!doctype\s+html/i.test(trimmed) ||
+    /<html\b/i.test(trimmed) ||
+    (/<(?:head|body|style|script|div|section|main|canvas)\b/i.test(trimmed) &&
+      (hasScriptTag || hasInteractiveControls || /<style\b/i.test(trimmed)));
+
+  if (looksLikeHtmlDoc) {
+    return {
+      kind: "html",
+      language: "html",
+      isInteractive: hasScriptTag || hasInteractiveControls || normHint === "genui",
+      openable: true,
+    };
+  }
+
+  const looksLikeMarkdownDoc =
+    (!normLang || normLang === "text" || normLang === "plain") &&
+    /^#{1,3}\s+\S/m.test(trimmed) &&
+    (/(?:^|\n)\s*(?:[-*+]|\d+\.)\s+\S/.test(trimmed) || /\*\*[^*\n]+\*\*/.test(trimmed)) &&
+    !/^\s*(?:import\s+|export\s+|function\s+|const\s+|class\s+|def\s+|#include\b|package\s+)/.test(trimmed);
+
+  if (
+    normHint === "document" ||
+    normHint === "inline-doc" ||
+    normLang === "markdown" ||
+    normLang === "md" ||
+    /\.(?:md|markdown)$/i.test(normTitle) ||
+    looksLikeMarkdownDoc
+  ) {
+    return {
+      kind: "document",
+      language: "markdown",
+      isInteractive: false,
+      openable: true,
+    };
+  }
+
+  if (normHint === "code" || normHint === "inline-code" || normLang) {
+    return {
+      kind: "code",
+      language: normLang || "text",
+      isInteractive: false,
+      openable: true,
+    };
+  }
+
+  if (normHint === "chip") {
+    return {
+      kind: "chip",
+      language: "",
+      isInteractive: false,
+      openable: true,
+    };
+  }
+
+  return {
+    kind: "document",
+    language: "markdown",
+    isInteractive: false,
+    openable: Boolean(openable || trimmed.length > 0),
+  };
+}
+
+function truncateUtf8Bytes(str, maxBytes) {
+  const s = String(str ?? "");
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return "";
+  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
+  const buf = Buffer.from(s, "utf8").subarray(0, maxBytes);
+  // Decode cleanly avoiding half-decoded trailing replacement characters where possible
+  let end = buf.length;
+  while (end > 0 && (buf[end - 1] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end > 0 && (buf[end - 1] & 0x80) !== 0) {
+    const lead = buf[end - 1];
+    const expected =
+      (lead & 0xf8) === 0xf0 ? 4 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xe0) === 0xc0 ? 2 : 1;
+    if (buf.length - (end - 1) < expected) {
+      end -= 1;
+    }
+  }
+  return buf.subarray(0, Math.max(0, end)).toString("utf8");
+}
+
+function inferMimeFromFilename(filename, fallback = "application/octet-stream") {
+  const clean = String(filename || "").trim().toLowerCase();
+  const dot = clean.lastIndexOf(".");
+  if (dot >= 0 && dot < clean.length - 1) {
+    const ext = clean.slice(dot + 1);
+    if (EXT_TO_MIME[ext]) return EXT_TO_MIME[ext];
+  }
+  return fallback;
+}
+
+function inferKindFromMimeOrName(kindHint, mimeType, filename) {
+  const k = String(kindHint || "").trim().toLowerCase();
+  if (k === "image" || k === "video" || k === "audio" || k === "file") return k;
+  const m = String(mimeType || "").trim().toLowerCase();
+  if (m.startsWith("image/")) return "image";
+  if (m.startsWith("video/")) return "video";
+  if (m.startsWith("audio/")) return "audio";
+  const inferredMime = inferMimeFromFilename(filename, "");
+  if (inferredMime.startsWith("image/")) return "image";
+  if (inferredMime.startsWith("video/")) return "video";
+  if (inferredMime.startsWith("audio/")) return "audio";
+  return "file";
+}
+
+function invokeMediaTokenSigner(meta, options) {
+  const {
+    userId = "",
+    slotId = "",
+    runtime = null,
+    signMediaToken: customSigner = null,
+    secretHex,
+    store,
+    nowMs,
+    ttlMs,
+  } = options || {};
+
+  const resolvedUserId = String(userId || "").trim();
+  const resolvedSlotId = String(slotId || runtime?.slotId || "").trim();
+  const upstreamUrl = String(meta?.url || "").trim();
+  const kind = String(meta?.kind || "image").trim().toLowerCase();
+
+  if (!isAllowedGoogleUrl(upstreamUrl)) return "";
+  if (kind !== "image" && kind !== "video" && kind !== "audio") return "";
+
+  const filename = sanitizeMediaFilename(
+    meta?.filename,
+    kind === "video" ? "video.mp4" : kind === "audio" ? "audio.mp3" : "image.png"
+  );
+  const mimeType = sanitizeMimeType(
+    meta?.mimeType,
+    kind === "video" ? "video/mp4" : kind === "audio" ? "audio/mpeg" : "image/png"
+  );
+
+  let result = null;
+  try {
+    if (typeof customSigner === "function") {
+      if (customSigner === relaySignMediaToken || customSigner.length <= 1) {
+        if (customSigner === relaySignMediaToken && (!resolvedUserId || !resolvedSlotId)) {
+          return "";
+        }
+        result = customSigner({
+          userId: resolvedUserId,
+          slotId: resolvedSlotId,
+          url: upstreamUrl,
+          kind,
+          filename,
+          mimeType,
+          ttlMs,
+          secretHex,
+          nowMs,
+          store,
+        });
+      } else {
+        result = customSigner(resolvedUserId, {
+          slotId: resolvedSlotId,
+          url: upstreamUrl,
+          kind,
+          filename,
+          mimeType,
+          ttlMs,
+          secretHex,
+          nowMs,
+          store,
+        });
+      }
+    } else if (typeof runtime?.signMediaToken === "function") {
+      result = runtime.signMediaToken(resolvedUserId, {
+        slotId: resolvedSlotId,
+        url: upstreamUrl,
+        kind,
+        filename,
+        mimeType,
+      });
+    } else {
+      if (!resolvedUserId || !resolvedSlotId) return "";
+      result = relaySignMediaToken({
+        userId: resolvedUserId,
+        slotId: resolvedSlotId,
+        url: upstreamUrl,
+        kind,
+        filename,
+        mimeType,
+        ttlMs,
+        secretHex,
+        nowMs,
+        store,
+      });
+    }
+  } catch {
+    return "";
+  }
+
+  if (typeof result === "string") {
+    return result.startsWith("/api/gemini/media/") ? result : "";
+  }
+  if (result && typeof result === "object" && typeof result.streamUrl === "string") {
+    return result.streamUrl.startsWith("/api/gemini/media/") ? result.streamUrl : "";
+  }
+  if (result && typeof result === "object" && typeof result.token === "string" && result.token) {
+    return `/api/gemini/media/${encodeURIComponent(result.token)}`;
+  }
+  return "";
+}
+
+/**
+ * Self-contained browser-context extraction engine.
+ * Serialized into `BROWSER_TURN_EXTRACTOR_SCRIPT` so it has zero Node.js closure dependencies
+ * and is directly syntax-checked by `node --check`.
+ */
+function __createBrowserTurnExtractor() {
+  const HOST_CSS_RE = /<style\b[^>]*\bid\s*=\s*["']genui-host-injected-css["'][^>]*>[\s\S]*?<\/style>/gi;
+  const HOST_BRIDGE_RE = /<script\b[^>]*\bdata-genui-host-bridge\b[^>]*>[\s\S]*?<\/script>/gi;
+  let genUiSeq = 0;
+
+  function assignUniqueGenUiKey(ifr) {
+    if (!ifr || ifr.nodeType !== 1) return "";
+    const existing =
+      ifr.getAttribute("data-gem-genui-key") || ifr.getAttribute("data-gem-svg-key") || "";
+    if (existing && /^[a-zA-Z0-9_-]{3,80}$/.test(existing)) {
+      ifr.setAttribute("data-gem-genui-key", existing);
+      return existing;
+    }
+    const doc = ifr.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (doc && typeof doc.querySelectorAll === "function") {
+      const existingCount = doc.querySelectorAll("iframe[data-gem-genui-key], iframe[data-gem-svg-key]").length;
+      if (existingCount > genUiSeq) {
+        genUiSeq = existingCount;
+      }
+    }
+    let candidate = "";
+    do {
+      genUiSeq += 1;
+      candidate = `gem_genui_${genUiSeq}`;
+    } while (
+      doc &&
+      typeof doc.querySelector === "function" &&
+      doc.querySelector(`iframe[data-gem-genui-key="${candidate}"], iframe[data-gem-svg-key="${candidate}"]`)
+    );
+    ifr.setAttribute("data-gem-genui-key", candidate);
+    return candidate;
+  }
+
+  function pickPositiveDim(...candidates) {
+    for (const c of candidates) {
+      if (c === null || c === undefined || c === "") continue;
+      if (typeof c === "string") {
+        const s = c.trim();
+        if (!s) continue;
+        if (/[%a-zA-Z]/.test(s) && !/^\d+(?:\.\d+)?px$/i.test(s)) continue;
+        const n = Number.parseFloat(s);
+        if (Number.isFinite(n) && n > 0) return Math.round(n);
+      } else {
+        const n = Number(c);
+        if (Number.isFinite(n) && n > 0) return Math.round(n);
+      }
+    }
+    return 0;
+  }
+
+  function extractBgImageUrl(node) {
+    if (!node || node.nodeType !== 1) return "";
+    const targets = [node];
+    if (node.querySelectorAll) {
+      for (const child of node.querySelectorAll("[style*='background']")) {
+        targets.push(child);
+      }
+    }
+    for (const t of targets) {
+      const styleVal = (t.style && t.style.backgroundImage) || t.getAttribute("style") || "";
+      const m = String(styleVal).match(/url\(\s*["']?(https?:\/\/[^"')\s]+)["']?\s*\)/i);
+      if (m && m[1]) return m[1].trim();
+    }
+    return "";
+  }
+
+  function findPrimaryMarkdownRoot(rootEl) {
+    const selectors = [
+      "model-response-content",
+      "structured-content-container",
+      "message-content",
+      ".markdown",
+    ];
+    const excludedSelector =
+      "model-thoughts, spark-thinking-steps, deep-research-plan, research-plan-card, .research-plan-card, .deep-research-plan, immersive-entry-chip, inline-preview";
+    for (const sel of selectors) {
+      const candidates = rootEl.querySelectorAll(sel);
+      for (const el of candidates) {
+        const excludedAncestor = el.closest ? el.closest(excludedSelector) : null;
+        if (excludedAncestor && rootEl.contains(excludedAncestor) && excludedAncestor !== rootEl) {
+          continue;
+        }
+        return el;
+      }
+    }
+    return rootEl;
+  }
+
+  function safeLowerTag(el) {
+    return el && el.tagName ? String(el.tagName).toLowerCase() : "";
+  }
+
+  function safeClassName(el) {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (el.className && typeof el.className.baseVal === "string") return el.className.baseVal;
+    return "";
+  }
+
+  function cleanTextNoIcons(el) {
+    if (!el) return "";
+    const clone = el.cloneNode(true);
+    clone
+      .querySelectorAll("mat-icon, gem-icon, svg, .cdk-visually-hidden, .visually-hidden, .sr-only")
+      .forEach((n) => n.remove());
+    return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  function stripOuterTexDelimiters(raw) {
+    let tex = String(raw || "").trim();
+    if (!tex) return "";
+    if (tex.startsWith("$$") && tex.endsWith("$$") && tex.length >= 4) {
+      tex = tex.slice(2, -2).trim();
+    } else if (tex.startsWith("\\[") && tex.endsWith("\\]") && tex.length >= 4) {
+      tex = tex.slice(2, -2).trim();
+    } else if (tex.startsWith("\\(") && tex.endsWith("\\)") && tex.length >= 4) {
+      tex = tex.slice(2, -2).trim();
+    } else if (tex.startsWith("$") && tex.endsWith("$") && tex.length >= 2 && !tex.slice(1, -1).includes("$")) {
+      tex = tex.slice(1, -1).trim();
+    }
+    return tex;
+  }
+
+  function extractTexFromMathNode(node) {
+    if (!node || node.nodeType !== 1) return "";
+    const ann = node.querySelector('annotation[encoding="application/x-tex"], annotation[encoding="application/x-latex"]');
+    if (ann && ann.textContent && ann.textContent.trim()) {
+      return stripOuterTexDelimiters(ann.textContent);
+    }
+    const directAttr =
+      node.getAttribute("data-math") ||
+      node.getAttribute("data-tex") ||
+      node.getAttribute("data-latex") ||
+      "";
+    if (directAttr.trim()) {
+      return stripOuterTexDelimiters(directAttr);
+    }
+    const nestedAttrEl = node.querySelector("[data-math], [data-tex], [data-latex]");
+    if (nestedAttrEl) {
+      const nestedAttr =
+        nestedAttrEl.getAttribute("data-math") ||
+        nestedAttrEl.getAttribute("data-tex") ||
+        nestedAttrEl.getAttribute("data-latex") ||
+        "";
+      if (nestedAttr.trim()) return stripOuterTexDelimiters(nestedAttr);
+    }
+    const mathScript = node.querySelector('script[type^="math/tex"]');
+    if (mathScript && mathScript.textContent && mathScript.textContent.trim()) {
+      return stripOuterTexDelimiters(mathScript.textContent);
+    }
+    return "";
+  }
+
+  function maxBacktickRun(str) {
+    let maxRun = 0;
+    let cur = 0;
+    for (let i = 0; i < str.length; i++) {
+      if (str.charCodeAt(i) === 96) {
+        cur += 1;
+        if (cur > maxRun) maxRun = cur;
+      } else {
+        cur = 0;
+      }
+    }
+    return maxRun;
+  }
+
+  function extractRawCodeText(codeEl) {
+    if (!codeEl) return "";
+    const clone = codeEl.cloneNode(true);
+    clone
+      .querySelectorAll("button, mat-icon, gem-icon, .copy-button, .code-block-decoration, .line-number, .hljs-ln-numbers")
+      .forEach((n) => n.remove());
+    clone.querySelectorAll("br").forEach((br) => {
+      br.replaceWith(codeEl.ownerDocument ? codeEl.ownerDocument.createTextNode("\n") : "\n");
+    });
+    const raw = clone.textContent != null ? clone.textContent : codeEl.innerText || "";
+    return String(raw).replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "");
+  }
+
+  function findDeep(root, pred) {
+    const stack = [root];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur !== root && cur.nodeType === 1 && pred(cur)) return cur;
+      if (cur.shadowRoot) stack.push(cur.shadowRoot);
+      if (cur.children) {
+        for (let i = cur.children.length - 1; i >= 0; i--) {
+          stack.push(cur.children[i]);
+        }
+      }
+    }
+    return null;
+  }
+
+  function normalizeAlignValue(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (!v) return "";
+    if (v === "left" || v === "start") return "left";
+    if (v === "center" || v === "-webkit-center" || v === "-moz-center") return "center";
+    if (v === "right" || v === "end" || v === "-webkit-right") return "right";
+    return "";
+  }
+
+  function explicitAlignFromElement(el) {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.style && el.style.textAlign) {
+      const norm = normalizeAlignValue(el.style.textAlign);
+      if (norm) return norm;
+    }
+    const attrAlign = el.getAttribute("align") || el.getAttribute("data-align") || "";
+    if (attrAlign) {
+      const norm = normalizeAlignValue(attrAlign);
+      if (norm) return norm;
+    }
+    const cls = safeClassName(el);
+    const clsMatch = cls.match(/(?:^|\s)(?:text|align|col|mat-column|cell)-?(left|center|right)(?:\s|$)/i);
+    if (clsMatch) {
+      return clsMatch[1].toLowerCase();
+    }
+    return "";
+  }
+
+  function computedAlignFromElement(el, isHeaderCell) {
+    if (!el || el.nodeType !== 1) return "";
+    const view = el.ownerDocument && el.ownerDocument.defaultView;
+    if (!view || typeof view.getComputedStyle !== "function") return "";
+    try {
+      const cs = view.getComputedStyle(el);
+      const raw = String(cs && cs.textAlign ? cs.textAlign : "").trim().toLowerCase();
+      if (isHeaderCell) {
+        // Default <th> in Chromium is center/-internal-center, so only trust computed right/end on <th>
+        if (raw === "right" || raw === "end") return "right";
+        return "";
+      }
+      // Default <td> is start/left, so computed center/right/end comes from an intentional stylesheet rule
+      if (raw === "center") return "center";
+      if (raw === "right" || raw === "end") return "right";
+    } catch {}
+    return "";
+  }
+
+  function isLikelyAvatarUrl(url) {
+    const s = String(url || "").toLowerCase();
+    return (
+      !s ||
+      s.includes("avatar") ||
+      s.includes("photo.jpg") ||
+      s.includes("=s32") ||
+      s.includes("=s48") ||
+      s.includes("=s64-c") ||
+      s.includes("googleg") ||
+      s.includes("favicon") ||
+      s.includes("drive-thirdparty.googleusercontent.com") ||
+      s.includes("gstatic.com/lamda/") ||
+      s.includes("ssl.gstatic.com/docs/doclist/images/")
+    );
+  }
+
+  function isUiFileIconImg(imgEl) {
+    if (!imgEl || imgEl.nodeType !== 1) return false;
+    if (imgEl.closest && imgEl.closest("generated-file")) {
+      return true;
+    }
+    const dt = String(imgEl.getAttribute("data-test-id") || "").toLowerCase();
+    const cls = safeClassName(imgEl).toLowerCase();
+    const alt = String(imgEl.getAttribute("alt") || "").trim();
+    if (
+      dt === "luminous-file-icon" ||
+      cls.includes("luminous-file-icon") ||
+      cls.includes("file-type-icon") ||
+      cls.includes("file-icon-lr")
+    ) {
+      return true;
+    }
+    if (/^[a-z0-9_+-]{1,12}\s+icon$/i.test(alt)) {
+      return true;
+    }
+    const rawSrc = String(imgEl.getAttribute("src") || imgEl.src || "").toLowerCase();
+    return rawSrc.includes("drive-thirdparty.googleusercontent.com") || rawSrc.includes("gstatic.com/lamda/");
+  }
+
+  function pickUpstreamUrl(el, fallbackAnchors) {
+    if (!el || el.nodeType !== 1) return "";
+    const candidates = [
+      el.getAttribute("data-original-src"),
+      el.getAttribute("data-full-src"),
+      el.getAttribute("data-upstream-url"),
+      el.getAttribute("data-src"),
+      el.getAttribute("src"),
+      el.currentSrc,
+      el.src,
+    ];
+    if (el.querySelector) {
+      const sourceEl = el.querySelector("source[src]");
+      if (sourceEl) {
+        candidates.unshift(sourceEl.getAttribute("data-original-src"), sourceEl.getAttribute("src"), sourceEl.src);
+      }
+    }
+    if (fallbackAnchors) {
+      for (const a of fallbackAnchors) {
+        if (a && a.href) candidates.push(a.href);
+      }
+    }
+    for (const c of candidates) {
+      const s = String(c || "").trim();
+      if (s.startsWith("https://")) return s;
+    }
+    for (const c of candidates) {
+      const s = String(c || "").trim();
+      if (s.startsWith("http://")) return s;
+    }
+    const win =
+      (el.ownerDocument && el.ownerDocument.defaultView) || (typeof window !== "undefined" ? window : null);
+    const blobMap = win && win.__gemBlobUrlMap;
+    if (blobMap && typeof blobMap.get === "function") {
+      for (const c of candidates) {
+        const s = String(c || "").trim();
+        if (s.startsWith("blob:")) {
+          const mapped = String(blobMap.get(s) || "").trim();
+          if (mapped.startsWith("https://")) return mapped;
+        }
+      }
+    }
+    for (const c of candidates) {
+      const s = String(c || "").trim();
+      if (s.startsWith("blob:https://gemini.google.com/")) return s;
+    }
+    return "";
+  }
+
+  function isEmptyGenUiHostShell(srcdoc) {
+    const s = String(srcdoc || "").trim();
+    if (!s) return false;
+    if (
+      /Neutralize 100vh/i.test(s) &&
+      /<div\s+id=["']app-root["'][^>]*>\s*<\/div>/i.test(s) &&
+      !/<svg\b/i.test(s) &&
+      !/<script\b[^>]*type=["']text\/babel["']/i.test(s)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function cleanGenUiSrcdoc(rawSrcdoc) {
+    const cleaned = String(rawSrcdoc || "")
+      .replace(HOST_CSS_RE, "")
+      .replace(HOST_BRIDGE_RE, "")
+      .trim();
+    if (isEmptyGenUiHostShell(cleaned)) return "";
+    return cleaned;
+  }
+
+  function tryExtractPureStaticSvg(srcdoc) {
+    if (!srcdoc) return "";
+    // If srcdoc contains ANY script or interactive UI controls or canvas, keep full interactive HTML!
+    if (
+      /<script\b/i.test(srcdoc) ||
+      /<(?:button|input|select|textarea|form|canvas)\b/i.test(srcdoc) ||
+      /\bon(?:click|change|input|submit|keydown|pointerdown|mousemove|load)\s*=/i.test(srcdoc)
+    ) {
+      return "";
+    }
+    const svgOpenIdx = srcdoc.search(/<svg\b/i);
+    const svgCloseIdx = svgOpenIdx >= 0 ? srcdoc.lastIndexOf("</svg>") : -1;
+    if (svgOpenIdx < 0 || svgCloseIdx <= svgOpenIdx) return "";
+
+    // Check if body has substantive non-SVG text/elements outside the SVG
+    const beforeSvg = srcdoc
+      .slice(0, svgOpenIdx)
+      .replace(/<!doctype[^>]*>/gi, "")
+      .replace(/<head\b[\s\S]*?<\/head>/gi, "")
+      .replace(/<style\b[\s\S]*?<\/style>/gi, "")
+      .replace(/<\/?(?:html|body|div|main|section|figure)\b[^>]*>/gi, "")
+      .trim();
+    const afterSvg = srcdoc
+      .slice(svgCloseIdx + 6)
+      .replace(/<style\b[\s\S]*?<\/style>/gi, "")
+      .replace(/<\/?(?:html|body|div|main|section|figure)\b[^>]*>/gi, "")
+      .trim();
+    if (beforeSvg.length > 0 || afterSvg.length > 0) {
+      return "";
+    }
+
+    let rawSvg = srcdoc.slice(svgOpenIdx, svgCloseIdx + 6);
+    const customStyles = [];
+    const styleRe = /<style\b([^>]*)>([\s\S]*?)<\/style>/gi;
+    let m;
+    while ((m = styleRe.exec(srcdoc)) !== null) {
+      const attrs = m[1] || "";
+      const css = (m[2] || "").trim();
+      if (attrs.includes("genui-host-injected-css")) continue;
+      if (!css || css.length > 24000) continue;
+      if (css.includes("body > div, body > section") && css.length < 350) continue;
+      customStyles.push(css);
+    }
+    if (customStyles.length > 0 && !rawSvg.includes("data-gem-svg-style")) {
+      const gtIdx = rawSvg.indexOf(">");
+      if (gtIdx > 0) {
+        rawSvg =
+          rawSvg.slice(0, gtIdx + 1) +
+          '<style data-gem-svg-style="1">' +
+          customStyles.join("\n") +
+          "</style>" +
+          rawSvg.slice(gtIdx + 1);
+      }
+    }
+    return rawSvg;
+  }
+
+  function detectRichCardType(node, href) {
+    const tag = safeLowerTag(node);
+    const cls = safeClassName(node).toLowerCase();
+    const explicit = String(node.getAttribute("data-card-type") || node.getAttribute("data-rich-card") || "")
+      .trim()
+      .toLowerCase();
+    if (explicit === "youtube" || explicit === "maps" || explicit === "workspace" || explicit === "web") {
+      return explicit;
+    }
+    const urlLower = String(href || "").toLowerCase();
+    if (
+      tag === "youtube-card" ||
+      tag === "yt-card" ||
+      cls.includes("youtube-card") ||
+      urlLower.includes("youtube.com/") ||
+      urlLower.includes("youtu.be/")
+    ) {
+      return "youtube";
+    }
+    if (
+      tag === "maps-card" ||
+      tag === "place-card" ||
+      cls.includes("maps-card") ||
+      cls.includes("place-card") ||
+      urlLower.includes("google.com/maps") ||
+      urlLower.includes("maps.google.com") ||
+      urlLower.includes("maps.app.goo.gl")
+    ) {
+      return "maps";
+    }
+    if (
+      tag === "workspace-card" ||
+      tag === "drive-card" ||
+      tag === "docs-card" ||
+      tag === "gmail-card" ||
+      tag === "calendar-card" ||
+      cls.includes("workspace-card") ||
+      cls.includes("drive-card") ||
+      /(?:docs|drive|sheets|slides|mail|calendar)\.google\.com\//.test(urlLower)
+    ) {
+      return "workspace";
+    }
+    if (
+      tag === "web-card" ||
+      tag === "link-preview-card" ||
+      tag === "rich-card" ||
+      cls.includes("rich-card") ||
+      cls.includes("web-preview-card")
+    ) {
+      return "web";
+    }
+    return "";
+  }
+
+  function isRichCardElement(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = safeLowerTag(node);
+    const cls = safeClassName(node).toLowerCase();
+    if (
+      tag === "youtube-card" ||
+      tag === "yt-card" ||
+      tag === "maps-card" ||
+      tag === "place-card" ||
+      tag === "workspace-card" ||
+      tag === "drive-card" ||
+      tag === "docs-card" ||
+      tag === "gmail-card" ||
+      tag === "calendar-card" ||
+      tag === "web-card" ||
+      tag === "link-preview-card" ||
+      tag === "rich-card"
+    ) {
+      return true;
+    }
+    if (node.hasAttribute("data-card-type") || node.hasAttribute("data-rich-card")) {
+      return true;
+    }
+    return (
+      cls.includes("youtube-card") ||
+      cls.includes("maps-card") ||
+      cls.includes("place-card") ||
+      cls.includes("workspace-card") ||
+      cls.includes("drive-card") ||
+      cls.includes("rich-card") ||
+      cls.includes("web-preview-card")
+    );
+  }
+
+  function isCitationSourceContainer(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = safeLowerTag(node);
+    const cls = safeClassName(node).toLowerCase();
+    return (
+      tag === "sources-carousel" ||
+      tag === "grounding-sources" ||
+      tag === "source-card" ||
+      tag === "citation-card" ||
+      tag === "search-sources" ||
+      cls.includes("sources-carousel") ||
+      cls.includes("grounding-sources") ||
+      cls.includes("grounding-attributions") ||
+      cls.includes("citations-container") ||
+      cls.includes("sources-list")
+    );
+  }
+
+  function isDeepResearchPlanElement(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = safeLowerTag(node);
+    const cls = safeClassName(node).toLowerCase();
+    const testId = String(node.getAttribute("data-test-id") || "").toLowerCase();
+    return (
+      tag === "deep-research-plan" ||
+      tag === "research-plan-card" ||
+      cls.includes("research-plan-card") ||
+      cls.includes("deep-research-plan") ||
+      testId.includes("research-plan")
+    );
+  }
+
+  function isActionConfirmationElement(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = safeLowerTag(node);
+    const cls = safeClassName(node).toLowerCase();
+    return (
+      tag === "action-card" ||
+      tag === "remy-confirmation-card-v2" ||
+      tag === "remy-confirmation-card" ||
+      tag === "spark-waiting-for-user-banner" ||
+      (cls.includes("action-card") && Boolean(node.querySelector && node.querySelector("remy-confirmation-card-v2, remy-confirmation-card, action-card")))
+    );
+  }
+
+  function extractUserTurnElement(uq) {
+    if (!uq || uq.nodeType !== 1) {
+      return { role: "user", markdown: "", userAttachments: [], turnActions: { canEdit: true } };
+    }
+
+    const userAttachments = [];
+    const seenUrls = new Set();
+    const seenNodes = new WeakSet();
+
+    // First process structured attachment containers so child <img> is paired with filename & size metadata
+    const attachmentSelector = [
+      "[data-test-id='uploaded-file']",
+      "[data-test-id*='file']",
+      "[data-test-id*='attachment']",
+      ".new-file-preview-container",
+      ".new-file-preview-file",
+      ".file-preview",
+      ".attachment-card",
+      ".uploaded-image",
+      "user-query-file-preview",
+      "file-preview-chip",
+    ].join(", ");
+
+    const addAttachment = (el) => {
+      if (!el || seenNodes.has(el)) return;
+      seenNodes.add(el);
+      if (el.querySelectorAll) {
+        el.querySelectorAll(attachmentSelector).forEach((nested) => seenNodes.add(nested));
+      }
+
+      const rawImg = safeLowerTag(el) === "img" ? el : el.querySelector && el.querySelector("img");
+      const fileTypeIcon = rawImg && isUiFileIconImg(rawImg) ? rawImg : null;
+      const img = fileTypeIcon ? null : rawImg;
+      const video = safeLowerTag(el) === "video" ? el : el.querySelector && el.querySelector("video");
+      const audio = safeLowerTag(el) === "audio" ? el : el.querySelector && el.querySelector("audio");
+      const anchor = safeLowerTag(el) === "a" ? el : el.querySelector && el.querySelector("a[href]");
+
+      if (rawImg) seenNodes.add(rawImg);
+      if (video) seenNodes.add(video);
+      if (audio) seenNodes.add(audio);
+
+      let upstreamUrl = "";
+      let kindHint = String(el.getAttribute("data-kind") || "").trim().toLowerCase();
+      let iconDerivedMime = "";
+      if (fileTypeIcon) {
+        const iconSrc = String(fileTypeIcon.getAttribute("src") || fileTypeIcon.src || "");
+        const tm = iconSrc.match(/\/type\/([a-z0-9.+-]+\/[a-z0-9.+-]+)/i);
+        if (tm && tm[1]) iconDerivedMime = tm[1].toLowerCase();
+        kindHint = kindHint || "file";
+      }
+
+      if (video) {
+        upstreamUrl = pickUpstreamUrl(video, anchor ? [anchor] : []);
+        kindHint = kindHint || "video";
+      } else if (audio) {
+        upstreamUrl = pickUpstreamUrl(audio, anchor ? [anchor] : []);
+        kindHint = kindHint || "audio";
+      } else if (img) {
+        const candidateUrl = pickUpstreamUrl(img, anchor ? [anchor] : []);
+        if (candidateUrl && isLikelyAvatarUrl(candidateUrl) && safeLowerTag(el) === "img") {
+          return;
+        }
+        if (el.closest && el.closest(".avatar, .user-avatar, [data-test-id='user-avatar']")) {
+          return;
+        }
+        upstreamUrl = candidateUrl;
+        kindHint = kindHint || "image";
+      } else {
+        const bgUrl = extractBgImageUrl(el);
+        if (
+          bgUrl &&
+          !isLikelyAvatarUrl(bgUrl) &&
+          !(el.closest && el.closest(".avatar, .user-avatar, [data-test-id='user-avatar']"))
+        ) {
+          upstreamUrl = bgUrl;
+          kindHint = kindHint || "image";
+        } else if (anchor) {
+          const href = String(anchor.href || anchor.getAttribute("href") || "").trim();
+          if (href.startsWith("https://") || href.startsWith("http://")) {
+            upstreamUrl = href;
+          }
+        }
+      }
+
+      if (upstreamUrl && seenUrls.has(upstreamUrl)) return;
+
+      const fileBtn =
+        safeLowerTag(el) === "button" && safeClassName(el).includes("new-file-preview-file")
+          ? el
+          : el.querySelector && el.querySelector(".new-file-preview-file[aria-label], button[aria-label]");
+      const nameEl =
+        el.querySelector &&
+        el.querySelector("[data-test-id='filename-label'], .filename-label, .file-name, .attachment-name, .filename, .title");
+      const sizeEl = el.querySelector && el.querySelector(".file-size, .attachment-size, .filesize, .size");
+
+      const cleanAttachmentLabel = (raw) => {
+        const s = String(raw || "").trim();
+        if (!s) return "";
+        if (/^(?:show|open|view|preview)\s+(?:the\s+)?uploaded\s+(?:image|file|photo)|lightbox|查看大图|预览图片/i.test(s)) {
+          return "";
+        }
+        return s;
+      };
+      let name =
+        cleanAttachmentLabel(el.getAttribute("data-file-name")) ||
+        cleanAttachmentLabel(el.getAttribute("data-filename")) ||
+        cleanAttachmentLabel(el.getAttribute("data-name")) ||
+        cleanAttachmentLabel(fileBtn ? fileBtn.getAttribute("aria-label") || "" : "") ||
+        cleanAttachmentLabel(nameEl ? cleanTextNoIcons(nameEl) : "") ||
+        cleanAttachmentLabel(img ? img.getAttribute("alt") || img.getAttribute("title") || "" : "") ||
+        cleanAttachmentLabel(el.getAttribute("title")) ||
+        cleanAttachmentLabel(el.getAttribute("aria-label")) ||
+        "";
+
+      const rawSize =
+        el.getAttribute("data-file-size") ||
+        el.getAttribute("data-size") ||
+        (img ? img.getAttribute("data-file-size") || img.getAttribute("data-size") : "") ||
+        (sizeEl ? cleanTextNoIcons(sizeEl) : "") ||
+        "";
+
+      if (!name) {
+        const cloned = el.cloneNode(true);
+        if (cloned.querySelectorAll) {
+          cloned
+            .querySelectorAll("button, mat-icon, gem-icon, svg, .file-size, .attachment-size, .filesize, .size")
+            .forEach((n) => n.remove());
+        }
+        name = String(cloned.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      }
+
+      const mimeType =
+        el.getAttribute("data-mime-type") ||
+        el.getAttribute("data-mime") ||
+        iconDerivedMime ||
+        (img ? img.getAttribute("data-mime-type") : "") ||
+        (video ? video.getAttribute("data-mime-type") || video.querySelector("source")?.getAttribute("type") : "") ||
+        (audio ? audio.getAttribute("data-mime-type") || audio.querySelector("source")?.getAttribute("type") : "") ||
+        "";
+
+      // Extract size embedded in text if rawSize wasn't explicitly found
+      let sizeCandidate = rawSize;
+      if (!sizeCandidate && el.textContent) {
+        const sizeMatch = String(el.textContent).match(/\b(\d+(?:\.\d+)?\s*(?:bytes?|b|kib|kb|mib|mb|gib|gb))\b/i);
+        if (sizeMatch) sizeCandidate = sizeMatch[1];
+      }
+
+      if (!name && !upstreamUrl) return;
+      if (upstreamUrl) seenUrls.add(upstreamUrl);
+
+      userAttachments.push({
+        kind: kindHint || (img ? "image" : video ? "video" : audio ? "audio" : "file"),
+        name: name || (kindHint === "image" ? "uploaded-image.png" : "attachment.bin"),
+        mimeType: mimeType || "",
+        size: sizeCandidate || null,
+        upstreamUrl,
+      });
+    };
+
+    for (const chip of uq.querySelectorAll(attachmentSelector)) {
+      addAttachment(chip);
+    }
+    // Then capture any standalone uploaded images/video/audio inside user-query
+    for (const mediaEl of uq.querySelectorAll("img, video, audio")) {
+      if (seenNodes.has(mediaEl)) continue;
+      if (safeLowerTag(mediaEl) === "img") {
+        if (isUiFileIconImg(mediaEl)) continue;
+        const src = pickUpstreamUrl(mediaEl, []);
+        if (!src || isLikelyAvatarUrl(src)) continue;
+      }
+      addAttachment(mediaEl);
+    }
+
+    // Extract clean user text without attachment chip text or visually hidden labels
+    let txt = "";
+    const lines = Array.from(uq.querySelectorAll(".query-text-line"))
+      .map((el) => String(el.textContent || "").trim())
+      .filter(Boolean);
+    if (lines.length > 0) {
+      txt = lines.join("\n");
+    } else {
+      const qEl = uq.querySelector(".query-text") || uq.querySelector(".user-query-bubble-with-background") || uq;
+      const clone = qEl.cloneNode(true);
+      clone
+        .querySelectorAll(
+          `.cdk-visually-hidden, [class*="visually-hidden"], .sr-only, button, mat-icon, gem-icon, ${attachmentSelector}`
+        )
+        .forEach((n) => n.remove());
+      txt = String(clone.innerText || clone.textContent || "").trim();
+    }
+    txt = txt.replace(/^(?:You said|你说)\s+/i, "").trim();
+    const halves = txt.split(/\n{2,}/);
+    if (halves.length === 2 && halves[0].trim() === halves[1].trim()) {
+      txt = halves[0].trim();
+    }
+
+    const editBtn = uq.querySelector('button[aria-label*="Edit" i], button[aria-label*="编辑"], [data-test-id="edit-prompt"]');
+    const canEdit = editBtn ? !editBtn.disabled : true;
+
+    return {
+      role: "user",
+      markdown: txt,
+      userAttachments,
+      turnActions: {
+        canEdit,
+        canRedo: false,
+        canModify: false,
+        canShare: false,
+        canListen: false,
+      },
+    };
+  }
+
+  function extractModelTurnElement(rootEl) {
+    if (!rootEl || rootEl.nodeType !== 1) {
+      return {
+        role: "model",
+        markdown: "",
+        thinking: { text: "", durationSec: null, isThinking: false },
+        citations: [],
+        richCards: [],
+        media: [],
+        canvases: [],
+        drafts: { activeIndex: 0, totalCount: 1, canSwitch: false },
+        feedbackState: "none",
+        deepResearchPlan: null,
+      };
+    }
+
+    const citations = [];
+    const citationKeyToIndex = new Map();
+    const richCards = [];
+    const seenRichCardKeys = new Set();
+    const media = [];
+    const seenMediaUrls = new Set();
+    const generatedFiles = [];
+    const visitedGeneratedFiles = new WeakSet();
+    const seenGeneratedFileKeys = new Set();
+    const canvases = [];
+    const visitedCanvases = new WeakSet();
+    const visitedMediaNodes = new WeakSet();
+    const visitedRichCards = new WeakSet();
+
+    const extractGeneratedFile = (fileNode) => {
+      if (!fileNode || visitedGeneratedFiles.has(fileNode)) return;
+      visitedGeneratedFiles.add(fileNode);
+      const nameEl = fileNode.querySelector(".file-name-lr, [class*='file-name'], .title");
+      const typeEl = fileNode.querySelector(".file-type-lr, [class*='file-type'], .subtitle");
+      const btnEl = fileNode.querySelector("button[aria-label]");
+      const iconImg = fileNode.querySelector("img.file-icon-lr, img");
+      if (iconImg) visitedMediaNodes.add(iconImg);
+
+      const displayName =
+        (nameEl ? cleanTextNoIcons(nameEl) : "") ||
+        String(btnEl?.getAttribute("aria-label") || "").replace(/^Download\s+/i, "").trim();
+      const titleFilename = String(nameEl?.getAttribute("title") || "").trim();
+      const fileType = (typeEl ? cleanTextNoIcons(typeEl) : "").toUpperCase();
+      let filename = titleFilename || displayName;
+      if (filename && fileType && !filename.includes(".") && /^[A-Z0-9]{2,6}$/.test(fileType)) {
+        filename = `${filename}.${fileType.toLowerCase()}`;
+      }
+      if (!displayName && !filename) return;
+
+      let mimeType = "";
+      if (iconImg) {
+        const iconSrc = String(iconImg.getAttribute("src") || iconImg.src || "");
+        const tm = iconSrc.match(/\/type\/([a-z0-9.+-]+\/[a-z0-9.+-]+)/i);
+        if (tm && tm[1]) mimeType = tm[1].toLowerCase();
+      }
+      const dedupeKey = `${filename || displayName}|${fileType}`.toLowerCase();
+      if (seenGeneratedFileKeys.has(dedupeKey)) return;
+      seenGeneratedFileKeys.add(dedupeKey);
+
+      generatedFiles.push({
+        fileIndex: generatedFiles.length,
+        name: displayName || filename,
+        filename: filename || displayName,
+        fileType: fileType || (filename.includes(".") ? filename.split(".").pop().toUpperCase() : "FILE"),
+        mimeType,
+      });
+    };
+
+    const registerCitation = ({ index, title, url, snippet, faviconUrl }) => {
+      const cleanUrl = String(url || "").trim();
+      const cleanTitle = String(title || "").trim();
+      const key = cleanUrl ? cleanUrl.toLowerCase() : `title:${cleanTitle.toLowerCase()}`;
+      if (!cleanUrl && !cleanTitle) return Number(index) || 0;
+      if (citationKeyToIndex.has(key)) {
+        const existingIdx = citationKeyToIndex.get(key);
+        const existing = citations[existingIdx - 1];
+        if (existing) {
+          if (!existing.title && cleanTitle) existing.title = cleanTitle;
+          if (!existing.snippet && snippet) existing.snippet = String(snippet).trim();
+          if (!existing.faviconUrl && faviconUrl) existing.faviconUrl = String(faviconUrl).trim();
+        }
+        return existingIdx;
+      }
+      const nextIndex = citations.length + 1;
+      let domain = "";
+      try {
+        if (cleanUrl) domain = new URL(cleanUrl).hostname.replace(/^www\./, "");
+      } catch {}
+      citations.push({
+        index: Number.isInteger(index) && index > 0 ? index : nextIndex,
+        title: cleanTitle || domain || cleanUrl,
+        url: cleanUrl,
+        domain,
+        snippet: String(snippet || "").trim(),
+        faviconUrl: String(faviconUrl || "").trim(),
+      });
+      citationKeyToIndex.set(key, citations.length);
+      return citations.length;
+    };
+
+    const extractRichCard = (cardNode) => {
+      if (!cardNode || visitedRichCards.has(cardNode)) return;
+      visitedRichCards.add(cardNode);
+      const linkEl = safeLowerTag(cardNode) === "a" ? cardNode : cardNode.querySelector("a[href]");
+      const href = String(
+        cardNode.getAttribute("data-url") || (linkEl ? linkEl.href || linkEl.getAttribute("href") : "") || ""
+      ).trim();
+      const cardType = detectRichCardType(cardNode, href);
+      if (!cardType) return;
+
+      const titleEl = cardNode.querySelector(".card-title, .title, h3, h4, [data-card-title]");
+      const subtitleEl = cardNode.querySelector(".card-subtitle, .subtitle, .channel, .address, .domain, .snippet, p");
+      const thumbImg = cardNode.querySelector("img");
+      const thumbUrl = thumbImg ? pickUpstreamUrl(thumbImg, []) : String(cardNode.getAttribute("data-thumbnail") || "").trim();
+
+      const title =
+        String(cardNode.getAttribute("data-title") || "").trim() ||
+        (titleEl ? cleanTextNoIcons(titleEl) : "") ||
+        (linkEl ? cleanTextNoIcons(linkEl) : "");
+      const subtitle =
+        String(cardNode.getAttribute("data-subtitle") || "").trim() ||
+        (subtitleEl ? cleanTextNoIcons(subtitleEl) : "");
+
+      const dedupeKey = `${cardType}|${href || title}`;
+      if ((!title && !href) || seenRichCardKeys.has(dedupeKey)) return;
+      seenRichCardKeys.add(dedupeKey);
+
+      const meta = {};
+      if (cardNode.getAttribute("data-channel")) meta.channel = cardNode.getAttribute("data-channel");
+      if (cardNode.getAttribute("data-duration")) meta.duration = cardNode.getAttribute("data-duration");
+      if (cardNode.getAttribute("data-rating")) meta.rating = cardNode.getAttribute("data-rating");
+      if (cardNode.getAttribute("data-address")) meta.address = cardNode.getAttribute("data-address");
+      if (cardNode.getAttribute("data-app")) meta.app = cardNode.getAttribute("data-app");
+      if (cardNode.getAttribute("data-owner")) meta.owner = cardNode.getAttribute("data-owner");
+      const durBadge = cardNode.querySelector(".duration, .video-duration");
+      if (durBadge && !meta.duration) meta.duration = cleanTextNoIcons(durBadge);
+      const ratingEl = cardNode.querySelector(".rating, .place-rating");
+      if (ratingEl && !meta.rating) meta.rating = cleanTextNoIcons(ratingEl);
+
+      richCards.push({
+        type: cardType,
+        title: title || href,
+        subtitle,
+        url: href,
+        thumbnailUrl: thumbUrl,
+        meta,
+      });
+    };
+
+    const extractCanvasOrGenUi = (node) => {
+      if (!node || visitedCanvases.has(node)) return;
+      const tag = safeLowerTag(node);
+      const cls = safeClassName(node);
+
+      // 1. Immersive entry chip / inline preview / processing card
+      if (
+        tag === "immersive-entry-chip" ||
+        tag === "inline-preview" ||
+        (tag === "gem-processing-card" && !node.closest("immersive-entry-chip"))
+      ) {
+        const hostChip = tag === "inline-preview" ? node.closest("immersive-entry-chip") || node : node;
+        if (visitedCanvases.has(hostChip)) return;
+        visitedCanvases.add(hostChip);
+
+        const explicitId =
+          hostChip.getAttribute("data-canvas-id") ||
+          hostChip.getAttribute("data-immersive-id") ||
+          hostChip.getAttribute("id") ||
+          "";
+        const previewContainer =
+          hostChip.querySelector(".inline-preview-container") ||
+          (cls.includes("inline-preview-container") ? hostChip : null);
+        const isInlinePreviewNode = Boolean(
+          tag === "inline-preview" || previewContainer || hostChip.querySelector("inline-preview")
+        );
+        const codePre = hostChip.querySelector("code-immersive-panel pre, .code-preview pre");
+        const pmEl =
+          hostChip.querySelector(
+            "immersive-editor .ProseMirror, immersive-editor [contenteditable='true'], immersive-editor .markdown, .doc-preview .ProseMirror, .doc-preview .markdown, .inline-preview-container .ProseMirror, .inline-preview-container .markdown, .doc-preview, immersive-editor"
+          ) ||
+          findDeep(
+            hostChip,
+            (el) =>
+              safeClassName(el).includes("ProseMirror") ||
+              safeClassName(el).includes("doc-preview") ||
+              safeLowerTag(el) === "immersive-editor"
+          );
+        const embeddedIfr = findDeep(hostChip, (el) => safeLowerTag(el) === "iframe");
+
+        const titleEl = hostChip.querySelector(".title-container .title, .title-wrapper .title, .card-title, .title");
+        const title = cleanTextNoIcons(titleEl) || hostChip.getAttribute("data-title") || "Canvas";
+
+        // 优先提取文档类 inline-preview（避免隐藏 iframe 误判为 html genui）
+        if (pmEl) {
+          const bodyMd =
+            toMd(pmEl, 0, true).replace(/\n{3,}/g, "\n\n").trim() ||
+            String(pmEl.innerText || pmEl.textContent || "").trim();
+          if (bodyMd) {
+            canvases.push({
+              canvasId: explicitId,
+              title,
+              language: "markdown",
+              kindHint: "document",
+              content: bodyMd,
+              openable: true,
+              inlinePreview: isInlinePreviewNode,
+            });
+            return;
+          }
+        }
+
+        // 若当前页面在桌面宽屏自动展开了右侧 Canvas 面板，直接同步提取匹配文档正文
+        if (isInlinePreviewNode) {
+          const sideDoc =
+            document.querySelector(
+              "immersive-panel immersive-editor .ProseMirror, immersive-panel .doc-preview .ProseMirror, immersive-panel .markdown, response-container ~ immersive-panel .ProseMirror"
+            ) || null;
+          if (sideDoc) {
+            const sideMd =
+              toMd(sideDoc, 0, true).replace(/\n{3,}/g, "\n\n").trim() ||
+              String(sideDoc.innerText || sideDoc.textContent || "").trim();
+            if (sideMd && sideMd.length > title.length + 12) {
+              canvases.push({
+                canvasId: explicitId,
+                title,
+                language: "markdown",
+                kindHint: "document",
+                content: sideMd,
+                openable: true,
+                inlinePreview: true,
+              });
+              return;
+            }
+          }
+        }
+
+        if (codePre && !pmEl) {
+          const codeNode = codePre.querySelector("code") || codePre;
+          const langMatch = safeClassName(codeNode).match(/(?:language|lang)-([a-z0-9_+-]+)/i);
+          const lang =
+            (codeNode.getAttribute("data-language") ||
+              hostChip.getAttribute("data-language") ||
+              (langMatch ? langMatch[1] : "") ||
+              "text").toLowerCase();
+          const code = extractRawCodeText(codeNode);
+          canvases.push({
+            canvasId: explicitId,
+            title,
+            language: lang,
+            kindHint: "code",
+            content: code,
+            openable: true,
+            inlinePreview: isInlinePreviewNode,
+          });
+          return;
+        }
+
+        if (embeddedIfr) {
+          const rawSrcdoc = cleanGenUiSrcdoc(embeddedIfr.srcdoc || embeddedIfr.getAttribute("srcdoc") || "");
+          let frameKey = "";
+          if (!rawSrcdoc) {
+            frameKey = assignUniqueGenUiKey(embeddedIfr);
+          }
+          canvases.push({
+            canvasId: explicitId,
+            title,
+            language: "html",
+            kindHint: "genui",
+            content: rawSrcdoc,
+            frameKey,
+            openable: true,
+            inlinePreview: isInlinePreviewNode,
+          });
+          return;
+        }
+
+        if (previewContainer) {
+          const clone = previewContainer.cloneNode(true);
+          clone
+            .querySelectorAll(".title-container, .title-wrapper, .header, button, mat-icon, gem-icon")
+            .forEach((n) => n.remove());
+          const fallbackMd =
+            toMd(clone, 0, true).replace(/\n{3,}/g, "\n\n").trim() ||
+            String(clone.innerText || clone.textContent || "").trim();
+          canvases.push({
+            canvasId: explicitId,
+            title,
+            language: "markdown",
+            kindHint: "document",
+            content: fallbackMd,
+            openable: true,
+            inlinePreview: true,
+          });
+          return;
+        }
+
+        // Collapsed canvas chip
+        const procCard =
+          tag === "gem-processing-card" ? hostChip : hostChip.querySelector("gem-processing-card, .transcript-card") || hostChip;
+        const chipTitle = cleanTextNoIcons(procCard.querySelector(".card-title, .title")) || title;
+        const subEl = procCard.querySelector(".card-subtitle, .subtitle, .timestamp, time");
+        const chipSubtitle = subEl ? cleanTextNoIcons(subEl) : "";
+        const langAttr = procCard.getAttribute("data-language") || hostChip.getAttribute("data-language") || "";
+        canvases.push({
+          canvasId: explicitId,
+          title: chipTitle,
+          subtitle: chipSubtitle,
+          language: langAttr,
+          kindHint: "chip",
+          content: "",
+          openable: true,
+        });
+        return;
+      }
+
+      // 2. GenUI Sandbox / Interactive iframe[srcdoc] / SVG Preview
+      const host =
+        cls.includes("svg-preview") || cls.includes("genui-container") || cls.includes("interactive-preview")
+          ? node
+          : node.closest(".svg-preview, .genui-container, .interactive-preview") || node;
+      if (visitedCanvases.has(host)) return;
+      visitedCanvases.add(host);
+
+      const ifr =
+        safeLowerTag(host) === "iframe" ? host : findDeep(host, (el) => safeLowerTag(el) === "iframe");
+      let content = "";
+      let kindHint = "genui";
+      let frameKey = "";
+      let title =
+        host.getAttribute("data-title") ||
+        cleanTextNoIcons(host.querySelector(".canvas-title, .preview-title, .header-title, .title")) ||
+        "";
+
+      if (ifr) {
+        visitedCanvases.add(ifr);
+        const rawIfrSrcdoc = String(ifr.srcdoc || ifr.getAttribute("srcdoc") || "");
+        const cleanedSrcdoc = cleanGenUiSrcdoc(rawIfrSrcdoc);
+        if (cleanedSrcdoc) {
+          if (!title) {
+            const tMatch = cleanedSrcdoc.match(/<title[^>]*>([^<]+)<\/title>/i);
+            if (tMatch) title = tMatch[1].trim();
+          }
+          const pureSvg = tryExtractPureStaticSvg(cleanedSrcdoc);
+          if (pureSvg) {
+            content = pureSvg;
+            kindHint = "svg";
+          } else {
+            content = cleanedSrcdoc;
+            kindHint = "genui";
+          }
+        } else if (!isEmptyGenUiHostShell(rawIfrSrcdoc)) {
+          const ifrTitle = String(ifr.getAttribute("title") || "").trim();
+          const rect = typeof ifr.getBoundingClientRect === "function" ? ifr.getBoundingClientRect() : null;
+          const isHiddenContainer =
+            /Model Generated UI Container/i.test(ifrTitle) &&
+            rect &&
+            (rect.width < 10 || rect.height < 10);
+          if (!isHiddenContainer) {
+            frameKey = assignUniqueGenUiKey(ifr);
+          }
+        }
+      }
+
+      if (!content && !frameKey) {
+        const directSvg = findDeep(
+          host,
+          (el) => safeLowerTag(el) === "svg" && !(el.closest && el.closest("mat-icon, gem-icon, button"))
+        );
+        if (directSvg) {
+          content = directSvg.outerHTML;
+          kindHint = "svg";
+        }
+      }
+
+      if (content || frameKey) {
+        canvases.push({
+          canvasId: host.getAttribute("data-canvas-id") || host.getAttribute("id") || "",
+          title: title || (kindHint === "svg" ? "SVG 图形" : "交互式预览"),
+          language: kindHint === "svg" ? "svg" : "html",
+          kindHint,
+          content,
+          frameKey,
+          openable: true,
+        });
+      }
+    };
+
+    const extractMediaElement = (node) => {
+      if (!node || visitedMediaNodes.has(node)) return;
+      visitedMediaNodes.add(node);
+      const tag = safeLowerTag(node);
+      const cls = safeClassName(node).toLowerCase();
+
+      // Video
+      if (tag === "video" || tag === "generated-video" || cls.includes("generated-video") || cls.includes("video-card")) {
+        const videoEl = tag === "video" ? node : node.querySelector("video") || node;
+        visitedMediaNodes.add(videoEl);
+        const dlAnchor = node.querySelector("a[download], a[href]");
+        const upstreamUrl = pickUpstreamUrl(videoEl, dlAnchor ? [dlAnchor] : []);
+        if (!upstreamUrl || seenMediaUrls.has(upstreamUrl)) return;
+        seenMediaUrls.add(upstreamUrl);
+
+        const posterThumb = node.querySelector("img");
+        const posterUrl = String(
+          videoEl.getAttribute("poster") ||
+            videoEl.poster ||
+            node.getAttribute("data-poster") ||
+            (posterThumb ? pickUpstreamUrl(posterThumb, []) : "") ||
+            ""
+        ).trim();
+        const sourceEl = videoEl.querySelector ? videoEl.querySelector("source") : null;
+        const mimeType =
+          (sourceEl && sourceEl.getAttribute("type")) ||
+          videoEl.getAttribute("data-mime-type") ||
+          node.getAttribute("data-mime-type") ||
+          "video/mp4";
+        const width = pickPositiveDim(
+          videoEl.videoWidth,
+          videoEl.getAttribute("width"),
+          videoEl.getAttribute("data-width"),
+          node.getAttribute("data-width")
+        );
+        const height = pickPositiveDim(
+          videoEl.videoHeight,
+          videoEl.getAttribute("height"),
+          videoEl.getAttribute("data-height"),
+          node.getAttribute("data-height")
+        );
+        const aspectRatio = String(
+          videoEl.getAttribute("data-aspect-ratio") || node.getAttribute("data-aspect-ratio") || ""
+        ).trim();
+        const durEl = node.querySelector(".duration, .video-duration");
+        const duration =
+          Number.isFinite(videoEl.duration) && videoEl.duration > 0
+            ? videoEl.duration
+            : videoEl.getAttribute("data-duration") ||
+              node.getAttribute("data-duration") ||
+              (durEl ? cleanTextNoIcons(durEl) : null);
+
+        media.push({
+          kind: "video",
+          upstreamUrl,
+          posterUpstreamUrl: posterUrl,
+          alt: String(
+            videoEl.getAttribute("aria-label") ||
+              node.getAttribute("data-alt") ||
+              node.getAttribute("aria-label") ||
+              "Generated video"
+          ).trim(),
+          width,
+          height,
+          aspectRatio,
+          durationSec: duration,
+          mimeType,
+          prompt: String(node.getAttribute("data-prompt") || videoEl.getAttribute("data-prompt") || "").trim(),
+        });
+        return;
+      }
+
+      // Audio
+      if (
+        tag === "audio" ||
+        tag === "generated-audio" ||
+        tag === "music-card" ||
+        cls.includes("generated-audio") ||
+        cls.includes("audio-player")
+      ) {
+        const audioEl = tag === "audio" ? node : node.querySelector("audio") || node;
+        visitedMediaNodes.add(audioEl);
+        const dlAnchor = node.querySelector("a[download], a[href]");
+        const upstreamUrl = pickUpstreamUrl(audioEl, dlAnchor ? [dlAnchor] : []);
+        if (!upstreamUrl || seenMediaUrls.has(upstreamUrl)) return;
+        seenMediaUrls.add(upstreamUrl);
+
+        const coverImg = node.querySelector("img");
+        const posterUrl = coverImg ? pickUpstreamUrl(coverImg, []) : "";
+        const sourceEl = audioEl.querySelector ? audioEl.querySelector("source") : null;
+        const mimeType =
+          (sourceEl && sourceEl.getAttribute("type")) ||
+          audioEl.getAttribute("data-mime-type") ||
+          node.getAttribute("data-mime-type") ||
+          "audio/mpeg";
+        const durEl = node.querySelector(".duration, .audio-duration");
+        const duration =
+          Number.isFinite(audioEl.duration) && audioEl.duration > 0
+            ? audioEl.duration
+            : audioEl.getAttribute("data-duration") ||
+              node.getAttribute("data-duration") ||
+              (durEl ? cleanTextNoIcons(durEl) : null);
+
+        media.push({
+          kind: "audio",
+          upstreamUrl,
+          posterUpstreamUrl: posterUrl,
+          alt: String(
+            audioEl.getAttribute("aria-label") ||
+              node.getAttribute("data-title") ||
+              cleanTextNoIcons(node.querySelector(".title, .track-title")) ||
+              "Generated audio"
+          ).trim(),
+          width: 0,
+          height: 0,
+          durationSec: duration,
+          mimeType,
+          prompt: String(node.getAttribute("data-prompt") || audioEl.getAttribute("data-prompt") || "").trim(),
+        });
+        return;
+      }
+
+      // Generated image or standalone content image
+      const imgEl = tag === "img" ? node : node.querySelector("img.image, button.image-button img, img");
+      if (!imgEl || isUiFileIconImg(imgEl)) return;
+      if (
+        imgEl.closest &&
+        imgEl.closest(".new-file-preview-container, .new-file-preview-file, [data-test-id='uploaded-file'], action-card, remy-confirmation-card-v2")
+      ) {
+        return;
+      }
+      visitedMediaNodes.add(imgEl);
+      const dlAnchor = node.querySelector ? node.querySelector("a[download], a[href*='googleusercontent']") : null;
+      const upstreamUrl = pickUpstreamUrl(imgEl, dlAnchor ? [dlAnchor] : []);
+      if (!upstreamUrl || isLikelyAvatarUrl(upstreamUrl) || seenMediaUrls.has(upstreamUrl)) return;
+      seenMediaUrls.add(upstreamUrl);
+
+      const width = pickPositiveDim(
+        imgEl.naturalWidth,
+        imgEl.getAttribute("width"),
+        imgEl.getAttribute("data-width"),
+        node.getAttribute("data-width")
+      );
+      const height = pickPositiveDim(
+        imgEl.naturalHeight,
+        imgEl.getAttribute("height"),
+        imgEl.getAttribute("data-height"),
+        node.getAttribute("data-height")
+      );
+      let aspectRatio = String(
+        imgEl.getAttribute("data-aspect-ratio") || node.getAttribute("data-aspect-ratio") || ""
+      ).trim();
+      if (!aspectRatio && (!width || !height)) {
+        const styleAttr = String(node.getAttribute("style") || "");
+        const giMatch = styleAttr.match(/--gi-ratio\s*:\s*(\d+(?:\.\d+)?)/i);
+        if (giMatch) {
+          const r = Number.parseFloat(giMatch[1]);
+          if (Number.isFinite(r) && r > 0) {
+            aspectRatio = `${Math.round(r * 1000)}:1000`;
+          }
+        }
+      }
+      const explicitMime = String(imgEl.getAttribute("data-mime-type") || node.getAttribute("data-mime-type") || "").trim();
+      const inferredImgMime =
+        explicitMime ||
+        (/\/rd-gg\/|\.webp(?:[?#]|$)/i.test(upstreamUrl)
+          ? "image/webp"
+          : /\.(?:jpe?g)(?:[?#]|$)/i.test(upstreamUrl)
+            ? "image/jpeg"
+            : "image/png");
+
+      media.push({
+        kind: "image",
+        upstreamUrl,
+        posterUpstreamUrl: "",
+        alt: String(imgEl.getAttribute("alt") || node.getAttribute("data-alt") || "Generated image").trim(),
+        width,
+        height,
+        aspectRatio,
+        durationSec: null,
+        mimeType: inferredImgMime,
+        prompt: String(node.getAttribute("data-prompt") || imgEl.getAttribute("data-prompt") || "").trim(),
+      });
+    };
+
+    function serializeTable(tableEl, listDepth, insideCanvas) {
+      const trNodes = Array.from(tableEl.querySelectorAll("tr")).filter(
+        (tr) => tr.closest("table") === tableEl
+      );
+      if (trNodes.length === 0) return "";
+
+      const colElements = Array.from(tableEl.querySelectorAll("colgroup col"));
+      const grid = [];
+      const rowMeta = [];
+
+      for (const tr of trNodes) {
+        const cells = Array.from(tr.children).filter((c) => {
+          const t = safeLowerTag(c);
+          return t === "th" || t === "td";
+        });
+        if (cells.length === 0) continue;
+        const rowValues = [];
+        const cellEls = [];
+        for (const cell of cells) {
+          const span = Math.max(1, Math.min(20, Number.parseInt(cell.getAttribute("colspan") || "1", 10) || 1));
+          const rawCellMd = Array.from(cell.childNodes)
+            .map((c) => toMd(c, listDepth, insideCanvas))
+            .join("")
+            .replace(/\s*\n\s*/g, " ")
+            .replace(/\s+/g, " ")
+            .replace(/\|/g, "\\|")
+            .trim();
+          rowValues.push(rawCellMd);
+          cellEls.push(cell);
+          for (let s = 1; s < span; s++) {
+            rowValues.push("");
+            cellEls.push(cell);
+          }
+        }
+        grid.push(rowValues);
+        rowMeta.push(cellEls);
+      }
+
+      if (grid.length === 0) return "";
+      const colCount = Math.max(...grid.map((r) => r.length));
+      const pad = (r) => {
+        const out = r.slice();
+        while (out.length < colCount) out.push("");
+        return out;
+      };
+
+      const alignments = [];
+      const headerEls = rowMeta[0] || [];
+      const firstBodyEls = rowMeta[1] || [];
+
+      for (let c = 0; c < colCount; c++) {
+        const colEl = colElements[c];
+        const hdrEl = headerEls[c];
+        const bodyEl = firstBodyEls[c];
+        let align =
+          explicitAlignFromElement(colEl) ||
+          explicitAlignFromElement(hdrEl) ||
+          explicitAlignFromElement(bodyEl);
+
+        if (!align && bodyEl) {
+          align = computedAlignFromElement(bodyEl, false);
+        }
+        if (!align && hdrEl) {
+          align = computedAlignFromElement(hdrEl, safeLowerTag(hdrEl) === "th");
+        }
+        if (align === "left") alignments.push(":---");
+        else if (align === "center") alignments.push(":---:");
+        else if (align === "right") alignments.push("---:");
+        else alignments.push("---");
+      }
+
+      const headerRow = pad(grid[0]);
+      const bodyRows = grid.slice(1).map(pad);
+      const lines = [
+        "| " + headerRow.join(" | ") + " |",
+        "| " + alignments.join(" | ") + " |",
+        ...bodyRows.map((r) => "| " + r.join(" | ") + " |"),
+      ];
+      return "\n\n" + lines.join("\n") + "\n\n";
+    }
+
+    function serializeList(listEl, listDepth, insideCanvas) {
+      const tag = safeLowerTag(listEl);
+      let idx = Number.parseInt(listEl.getAttribute("start") || "1", 10);
+      if (!Number.isFinite(idx) || idx < 0) idx = 1;
+      const items = [];
+      const indent = "  ".repeat(listDepth);
+      const contIndent = "  ".repeat(listDepth + 1);
+
+      for (const child of Array.from(listEl.children)) {
+        if (safeLowerTag(child) !== "li") continue;
+
+        let checkboxPrefix = "";
+        const directCheckbox = Array.from(child.children).find(
+          (c) => safeLowerTag(c) === "input" && String(c.getAttribute("type") || "").toLowerCase() === "checkbox"
+        );
+        if (directCheckbox) {
+          checkboxPrefix = directCheckbox.checked || directCheckbox.hasAttribute("checked") ? "[x] " : "[ ] ";
+        }
+
+        const inlineParts = [];
+        const nestedBlocks = [];
+        for (const cNode of Array.from(child.childNodes)) {
+          if (cNode === directCheckbox) continue;
+          const cTag = safeLowerTag(cNode);
+          if (cTag === "ul" || cTag === "ol") {
+            const nestedStr = serializeList(cNode, listDepth + 1, insideCanvas).replace(/^\n+|\n+$/g, "");
+            if (nestedStr) nestedBlocks.push(nestedStr);
+          } else {
+            inlineParts.push(toMd(cNode, listDepth + 1, insideCanvas));
+          }
+        }
+
+        const marker = tag === "ol" ? `${idx++}. ` : "- ";
+        const textBody = inlineParts.join("").replace(/^\n+|\n+$/g, "").trim();
+        let line = indent + marker + checkboxPrefix;
+        if (textBody) {
+          const textLines = textBody.split("\n");
+          line += textLines[0];
+          for (let i = 1; i < textLines.length; i++) {
+            line += "\n" + (textLines[i].trim() ? contIndent + textLines[i] : "");
+          }
+        }
+        if (nestedBlocks.length > 0) {
+          line += "\n" + nestedBlocks.join("\n");
+        }
+        items.push(line);
+      }
+
+      if (items.length === 0) return "";
+      return (listDepth === 0 ? "\n\n" : "\n") + items.join("\n") + (listDepth === 0 ? "\n\n" : "\n");
+    }
+
+    function toMd(node, listDepth = 0, insideCanvas = false) {
+      if (!node) return "";
+      if (node.nodeType === 3) return node.nodeValue || "";
+      if (node.nodeType !== 1) return "";
+
+      const tag = safeLowerTag(node);
+      const cls = safeClassName(node);
+      const clsLower = cls.toLowerCase();
+
+      // Skip hidden UI chrome, controls, thinking blocks, citation drawers, and deep research plan cards
+      if (
+        tag === "mat-icon" ||
+        tag === "gem-icon" ||
+        tag === "model-thoughts" ||
+        tag === "spark-thinking-steps" ||
+        tag === "remy-goal-status-footer" ||
+        tag === "message-actions" ||
+        tag === "style" ||
+        clsLower.includes("elicitations-container") ||
+        clsLower.includes("generated-image-controls") ||
+        clsLower.includes("visually-hidden") ||
+        clsLower.includes("cdk-visually-hidden") ||
+        clsLower.includes("sr-only") ||
+        clsLower.includes("katex-html") ||
+        clsLower.includes("katex-mathml") ||
+        tag === "mjx-assistive-mml" ||
+        clsLower.includes("mjx_assistive_mathml") ||
+        isCitationSourceContainer(node) ||
+        isDeepResearchPlanElement(node) ||
+        isActionConfirmationElement(node)
+      ) {
+        return "";
+      }
+
+      // MathJax v2 standalone <script type="math/tex"> vs regular <script>
+      if (tag === "script") {
+        const sType = String(node.getAttribute("type") || "").toLowerCase();
+        if (sType.startsWith("math/tex")) {
+          const tex = stripOuterTexDelimiters(node.textContent || "");
+          if (!tex) return "";
+          return sType.includes("mode=display") ? `\n\n$$\n${tex}\n$$\n\n` : `$${tex}$`;
+        }
+        return "";
+      }
+
+      // Fenced code block — short-circuit BEFORE math/markdown/HTML so code characters are NEVER damaged!
+      if (tag === "code-block" || tag === "pre") {
+        const codeEl = node.querySelector("code") || (tag === "code-block" ? node.querySelector("pre") : null) || node;
+        const langEl = node.querySelector(
+          ".code-block-decoration span, .header span, .code-block-header span, [data-test-id='code-lang']"
+        );
+        let lang =
+          (node.getAttribute("data-language") ||
+            node.getAttribute("data-lang") ||
+            codeEl.getAttribute("data-language") ||
+            (langEl ? cleanTextNoIcons(langEl) : "") ||
+            "").trim().toLowerCase();
+        if (!lang) {
+          const cm =
+            safeClassName(codeEl).match(/(?:language|lang)-([a-z0-9_+-]+)/i) ||
+            safeClassName(node).match(/(?:language|lang)-([a-z0-9_+-]+)/i);
+          if (cm) lang = cm[1].toLowerCase();
+        }
+        lang = lang.replace(/[^a-z0-9_+-]/g, "");
+        const code = extractRawCodeText(codeEl);
+        const fence = "`".repeat(Math.max(3, maxBacktickRun(code) + 1));
+        return `\n\n${fence}${lang}\n${code}\n${fence}\n\n`;
+      }
+
+      // Inline code — short-circuit BEFORE math/markdown/HTML!
+      if (tag === "code") {
+        const raw = String(node.textContent || "");
+        const ticks = "`".repeat(maxBacktickRun(raw) + 1);
+        const needsSpace =
+          raw.startsWith("`") ||
+          raw.endsWith("`") ||
+          (raw.length > 1 && raw.startsWith(" ") && raw.endsWith(" ") && raw.trim().length > 0);
+        return needsSpace ? `${ticks} ${raw} ${ticks}` : `${ticks}${raw}${ticks}`;
+      }
+
+      // Canvas / GenUI / Interactive iframe blocks
+      if (
+        !insideCanvas &&
+        (tag === "immersive-entry-chip" ||
+          tag === "inline-preview" ||
+          (tag === "gem-processing-card" && !node.closest("immersive-entry-chip")) ||
+          tag === "genui-sandbox" ||
+          clsLower.includes("svg-preview") ||
+          clsLower.includes("genui-container") ||
+          clsLower.includes("interactive-preview") ||
+          (tag === "iframe" && (node.hasAttribute("srcdoc") || Boolean(node.srcdoc))))
+      ) {
+        extractCanvasOrGenUi(node);
+        return "";
+      }
+
+      // Generated downloadable file chips (<generated-file>, e.g. ZIP archives) — NEVER treat as image!
+      if (!insideCanvas && tag === "generated-file") {
+        extractGeneratedFile(node);
+        return "";
+      }
+
+      // Rich cards (YouTube / Maps / Workspace / Web)
+      if (!insideCanvas && isRichCardElement(node)) {
+        extractRichCard(node);
+        return "";
+      }
+
+      // Unified Media (Images, Video, Audio)
+      if (
+        !insideCanvas &&
+        (tag === "generated-image" ||
+          (tag === "single-image" && !node.closest("generated-image")) ||
+          tag === "generated-video" ||
+          tag === "video" ||
+          clsLower.includes("generated-video") ||
+          tag === "generated-audio" ||
+          tag === "music-card" ||
+          tag === "audio" ||
+          clsLower.includes("generated-audio") ||
+          clsLower.includes("audio-player"))
+      ) {
+        extractMediaElement(node);
+        return "";
+      }
+
+      if (tag === "img") {
+        if (!insideCanvas && !node.closest("generated-image, single-image, spark-thinking-steps, generated-file")) {
+          extractMediaElement(node);
+        }
+        return "";
+      }
+
+      // Inline citation markers (<source-footnote>, <citation-marker>, citation <sup>/<a>/<button>)
+      const isCitationMarker =
+        tag === "source-footnote" ||
+        tag === "citation-marker" ||
+        tag === "grounding-citation" ||
+        node.hasAttribute("data-citation-index") ||
+        node.hasAttribute("data-source-url") ||
+        ((tag === "sup" || tag === "button" || tag === "a" || tag === "span") &&
+          (clsLower.includes("citation") ||
+            clsLower.includes("footnote") ||
+            clsLower.includes("grounding-badge") ||
+            clsLower.includes("source-index")));
+
+      if (isCitationMarker) {
+        const innerAnchor = tag === "a" ? node : node.querySelector("a[href]");
+        const url =
+          node.getAttribute("data-source-url") ||
+          node.getAttribute("data-url") ||
+          (innerAnchor ? innerAnchor.href || innerAnchor.getAttribute("href") : "") ||
+          "";
+        const title =
+          node.getAttribute("data-source-title") ||
+          node.getAttribute("title") ||
+          (innerAnchor ? innerAnchor.getAttribute("title") || innerAnchor.getAttribute("aria-label") : "") ||
+          "";
+        const rawIdx =
+          node.getAttribute("data-citation-index") ||
+          node.getAttribute("data-index") ||
+          String(node.textContent || "").replace(/[\[\]\s]/g, "");
+        const parsedIdx = Number.parseInt(rawIdx, 10);
+        if (url || (Number.isInteger(parsedIdx) && parsedIdx > 0)) {
+          const finalIdx = url
+            ? registerCitation({
+                index: Number.isInteger(parsedIdx) && parsedIdx > 0 ? parsedIdx : undefined,
+                title,
+                url,
+                snippet: node.getAttribute("data-snippet") || "",
+                faviconUrl: node.getAttribute("data-favicon") || "",
+              })
+            : parsedIdx;
+          return `[${finalIdx}]`;
+        }
+      }
+
+      if (tag === "button" || tag === "svg") {
+        return "";
+      }
+
+      const rawDirectMathAttr =
+        node.getAttribute("data-math") ||
+        node.getAttribute("data-tex") ||
+        node.getAttribute("data-latex") ||
+        "";
+      const rawMathTrimmed = rawDirectMathAttr.trim();
+      const hasDirectMathAttr = rawMathTrimmed.length > 0;
+      const dataDisplayAttr = String(node.getAttribute("data-display") || node.getAttribute("display") || "")
+        .trim()
+        .toLowerCase();
+      const explicitInlineMath = tag === "math-inline" || clsLower.includes("math-inline");
+      const directMathLooksBlock =
+        hasDirectMathAttr &&
+        (tag === "math-block" ||
+          dataDisplayAttr === "block" ||
+          dataDisplayAttr === "true" ||
+          (!explicitInlineMath &&
+            (tag === "div" || rawMathTrimmed.startsWith("$$") || rawMathTrimmed.startsWith("\\["))));
+
+      // KaTeX & MathJax Block Math
+      const isBlockMath =
+        tag === "math-block" ||
+        clsLower.includes("math-block") ||
+        clsLower.includes("math-display") ||
+        clsLower.includes("katex-display") ||
+        clsLower.includes("mathjax_display") ||
+        (tag === "mjx-container" &&
+          (node.getAttribute("display") === "true" ||
+            (node.hasAttribute("display") && node.getAttribute("display") !== "false"))) ||
+        (tag === "math" && node.getAttribute("display") === "block") ||
+        directMathLooksBlock;
+
+      if (isBlockMath) {
+        const tex = extractTexFromMathNode(node);
+        if (tex) return `\n\n$$\n${tex}\n$$\n\n`;
+        return "";
+      }
+
+      // KaTeX & MathJax Inline Math
+      const isInlineMath =
+        tag === "math-inline" ||
+        clsLower.includes("math-inline") ||
+        (clsLower.includes("katex") && !clsLower.includes("katex-html") && !clsLower.includes("katex-mathml")) ||
+        tag === "mjx-container" ||
+        tag === "math" ||
+        clsLower.includes("mathjax") ||
+        hasDirectMathAttr;
+
+      if (isInlineMath) {
+        const tex = extractTexFromMathNode(node);
+        if (tex) return `$${tex}$`;
+        return "";
+      }
+
+      // Strikethrough (<del>, <s>, <strike>)
+      if (tag === "del" || tag === "s" || tag === "strike") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("");
+        return inner.trim() ? `~~${inner}~~` : "";
+      }
+
+      // Semantic superscript & subscript
+      if (tag === "sup") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("");
+        return inner.trim() ? `<sup>${inner}</sup>` : "";
+      }
+      if (tag === "sub") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("");
+        return inner.trim() ? `<sub>${inner}</sub>` : "";
+      }
+
+      // Collapsible <details> / <summary>
+      if (tag === "details") {
+        let summaryMd = "";
+        const bodyParts = [];
+        for (const child of Array.from(node.childNodes)) {
+          if (safeLowerTag(child) === "summary" && !summaryMd) {
+            summaryMd = Array.from(child.childNodes)
+              .map((c) => toMd(c, listDepth, insideCanvas))
+              .join("")
+              .trim();
+          } else {
+            bodyParts.push(toMd(child, listDepth, insideCanvas));
+          }
+        }
+        const bodyMd = bodyParts.join("").replace(/\n{3,}/g, "\n\n").trim();
+        const header = summaryMd ? `<summary>${summaryMd}</summary>\n\n` : "";
+        return `\n\n<details>\n${header}${bodyMd}\n\n</details>\n\n`;
+      }
+      if (tag === "summary") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("")
+          .trim();
+        return inner ? `<summary>${inner}</summary>\n\n` : "";
+      }
+
+      if (tag === "strong" || tag === "b") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("");
+        return inner.trim() ? `**${inner}**` : "";
+      }
+      if (tag === "em" || tag === "i") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("");
+        return inner.trim() ? `*${inner}*` : "";
+      }
+      if (tag === "a") {
+        const href = String(node.getAttribute("href") || "").trim();
+        const label =
+          Array.from(node.childNodes)
+            .map((c) => toMd(c, listDepth, insideCanvas))
+            .join("")
+            .trim() || href;
+        if (/^https?:\/\//i.test(href)) {
+          return `[${label}](${href})`;
+        }
+        return label;
+      }
+      if (/^h[1-6]$/.test(tag)) {
+        const lvl = Number(tag[1]);
+        const headingText = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("")
+          .trim();
+        return headingText ? `\n\n${"#".repeat(lvl)} ${headingText}\n\n` : "";
+      }
+      if (tag === "hr") return "\n\n---\n\n";
+      if (tag === "blockquote") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("")
+          .replace(/(?:\n[ \t]*){2,}/g, "\n\n")
+          .replace(/^\n+|\n+$/g, "")
+          .trim();
+        if (!inner) return "";
+        const quoted = inner
+          .split("\n")
+          .map((line) => (line.trim() ? `> ${line}` : ">"))
+          .join("\n");
+        return `\n\n${quoted}\n\n`;
+      }
+      if (tag === "table") {
+        return serializeTable(node, listDepth, insideCanvas);
+      }
+      if (tag === "ol" || tag === "ul") {
+        return serializeList(node, listDepth, insideCanvas);
+      }
+      if (tag === "li") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("")
+          .trim();
+        return inner ? `- ${inner}\n` : "";
+      }
+      if (tag === "p") {
+        const inner = Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("")
+          .trim();
+        return inner ? `\n\n${inner}\n\n` : "";
+      }
+      if (tag === "br") return "\n";
+
+      return Array.from(node.childNodes)
+        .map((c) => toMd(c, listDepth, insideCanvas))
+        .join("");
+    }
+
+    // 1. Convert primary Markdown content root (strictly ignoring thinking / plan / canvas subtrees)
+    const mdRoot = findPrimaryMarkdownRoot(rootEl);
+    let markdown = toMd(mdRoot, 0, false).replace(/\n{3,}/g, "\n\n").trim();
+
+    // 2. Capture structured elements placed outside mdRoot inside rootEl
+    for (const extraCanvas of rootEl.querySelectorAll(
+      "immersive-entry-chip, inline-preview, gem-processing-card, genui-sandbox, .svg-preview, .genui-container, .interactive-preview, iframe[srcdoc]"
+    )) {
+      extractCanvasOrGenUi(extraCanvas);
+    }
+    for (const extraCard of rootEl.querySelectorAll(
+      "youtube-card, yt-card, maps-card, place-card, workspace-card, drive-card, docs-card, gmail-card, calendar-card, web-card, link-preview-card, rich-card, [data-card-type], [data-rich-card], .youtube-card, .maps-card, .place-card, .workspace-card, .rich-card"
+    )) {
+      extractRichCard(extraCard);
+    }
+    for (const extraGenFile of rootEl.querySelectorAll("generated-file")) {
+      extractGeneratedFile(extraGenFile);
+    }
+    for (const extraMedia of rootEl.querySelectorAll(
+      "generated-image, single-image, generated-video, video, generated-audio, music-card, audio"
+    )) {
+      if (
+        extraMedia.closest(
+          "youtube-card, yt-card, maps-card, place-card, workspace-card, drive-card, rich-card, generated-file"
+        )
+      ) {
+        continue;
+      }
+      extractMediaElement(extraMedia);
+    }
+
+    // 3. Extract citations from source cards / grounding drawers
+    const sourceCards = rootEl.querySelectorAll(
+      "sources-carousel a[href], grounding-sources a[href], source-card, citation-card, .sources-list a[href], .grounding-attributions a[href], [data-test-id*='source-card']"
+    );
+    for (const sc of sourceCards) {
+      const linkEl = safeLowerTag(sc) === "a" ? sc : sc.querySelector("a[href]");
+      const href = String(
+        sc.getAttribute("data-source-url") || (linkEl ? linkEl.href || linkEl.getAttribute("href") : "") || ""
+      ).trim();
+      const titleEl = sc.querySelector(".source-title, .title, h4, h5");
+      const snippetEl = sc.querySelector(".source-snippet, .snippet, p");
+      const favImg = sc.querySelector("img.favicon, img[src*='favicon'], img");
+      const title =
+        String(sc.getAttribute("data-source-title") || "").trim() ||
+        (titleEl ? cleanTextNoIcons(titleEl) : "") ||
+        (linkEl ? cleanTextNoIcons(linkEl) : "");
+      const snippet =
+        String(sc.getAttribute("data-snippet") || "").trim() ||
+        (snippetEl ? cleanTextNoIcons(snippetEl) : "");
+      const faviconUrl =
+        String(sc.getAttribute("data-favicon") || "").trim() ||
+        (favImg ? String(favImg.getAttribute("src") || favImg.src || "").trim() : "");
+      const explicitIdx = Number.parseInt(sc.getAttribute("data-citation-index") || sc.getAttribute("data-index") || "", 10);
+      if (href || title) {
+        registerCitation({
+          index: Number.isInteger(explicitIdx) && explicitIdx > 0 ? explicitIdx : undefined,
+          title,
+          url: href,
+          snippet,
+          faviconUrl,
+        });
+      }
+    }
+
+    // 4. Thinking text, structured spark-thinking-steps timeline, duration, and active thinking state
+    const thoughtsEl = rootEl.querySelector("model-thoughts, .thoughts-content, .thinking-content");
+    const sparkEl = rootEl.querySelector("spark-thinking-steps");
+    let thinkingText = "";
+    const thinkingSteps = [];
+    if (thoughtsEl) {
+      const bodyEl = thoughtsEl.querySelector(".thoughts-body, .thinking-body, .markdown, .thoughts-content") || thoughtsEl;
+      const bodyClone = bodyEl.cloneNode(true);
+      bodyClone
+        .querySelectorAll(".thoughts-header, .thinking-header, button, mat-icon, gem-icon, svg")
+        .forEach((n) => n.remove());
+      thinkingText = String(bodyClone.innerText || bodyClone.textContent || "").trim();
+    }
+    if (sparkEl) {
+      const stepTexts = [];
+      for (const row of sparkEl.querySelectorAll(".steps-list .step-row, .step-row")) {
+        const st = cleanTextNoIcons(row.querySelector(".step-text") || row);
+        if (!st) continue;
+        stepTexts.push(st);
+        let kind = "thought";
+        const marker = row.querySelector(".step-marker");
+        if (marker && marker.querySelector(".vert-connector")) {
+          kind = "thought";
+        } else {
+          const iconHost = row.querySelector("mat-icon, gem-icon");
+          const fontIcon = String(
+            (iconHost && (iconHost.getAttribute("fonticon") || iconHost.getAttribute("data-mat-icon-name") || iconHost.getAttribute("fonticonname"))) ||
+              ""
+          ).toLowerCase();
+          const tintSpan = row.querySelector(".tintable-icon, [style*='mask-image']");
+          const maskStyle = String((tintSpan && tintSpan.getAttribute("style")) || "").toLowerCase();
+          if (fontIcon.includes("check_circle") || /^complete$/i.test(st)) {
+            kind = "complete";
+          } else if (
+            maskStyle.includes("monitor") ||
+            maskStyle.includes("terminal") ||
+            fontIcon.includes("monitor") ||
+            fontIcon.includes("terminal") ||
+            fontIcon.includes("computer")
+          ) {
+            kind = "terminal";
+          } else if (
+            fontIcon.includes("build") ||
+            fontIcon.includes("handyman") ||
+            fontIcon.includes("construction") ||
+            row.querySelector(".step-icon")
+          ) {
+            kind = "tool";
+          }
+        }
+        thinkingSteps.push({ kind, text: st });
+      }
+      if (!thinkingText && stepTexts.length > 0) {
+        thinkingText = stepTexts.join("\n");
+      }
+    }
+
+    let goalStatus = null;
+    const convHost =
+      (typeof rootEl.closest === "function" && rootEl.closest(".conversation-container, .conversation-turn")) ||
+      rootEl.parentElement;
+    const goalFooterEl =
+      rootEl.querySelector("remy-goal-status-footer, [data-test-id='remy-goal-status-footer']") ||
+      (convHost && convHost.querySelector("remy-goal-status-footer, [data-test-id='remy-goal-status-footer']"));
+    if (goalFooterEl) {
+      const label = cleanTextNoIcons(
+        goalFooterEl.querySelector(".processing-state-text, [data-test-id='status-text']") || goalFooterEl
+      );
+      if (label) {
+        const isDone =
+          /complete|done|已完成|完成/i.test(label) ||
+          Boolean(goalFooterEl.querySelector('[fonticon="check_circle"], [data-mat-icon-name="check_circle"]'));
+        goalStatus = { status: isDone ? "complete" : "working", label };
+      }
+    }
+
+    const thinkingScope = thoughtsEl || sparkEl;
+    const thinkingHeaderEl =
+      (thinkingScope &&
+        thinkingScope.querySelector(
+          ".thoughts-header, .thinking-header, button[aria-label*='thought' i], button[aria-label*='思考'], .header"
+        )) ||
+      rootEl.querySelector(".thoughts-header, .thinking-header");
+    const thinkingHeaderText = thinkingHeaderEl ? cleanTextNoIcons(thinkingHeaderEl) : "";
+    const thinkingTitle =
+      thinkingHeaderText &&
+      !/^(?:Thinking|Thoughts?|Show thinking|正在思考|已思考(?:\s*[\d.]+\s*[秒分s])?)$/i.test(thinkingHeaderText)
+        ? thinkingHeaderText
+        : "";
+    const rawThinkingDuration =
+      (thinkingScope &&
+        (thinkingScope.getAttribute("data-thinking-duration") || thinkingScope.getAttribute("data-duration-sec"))) ||
+      (thinkingHeaderEl &&
+        (thinkingHeaderEl.getAttribute("data-duration-sec") ||
+          thinkingHeaderEl.getAttribute("aria-label") ||
+          thinkingHeaderText)) ||
+      "";
+    const isThinking = Boolean(
+      thinkingScope &&
+        (thinkingScope.getAttribute("aria-busy") === "true" ||
+          thinkingScope.getAttribute("data-thinking") === "true" ||
+          safeClassName(thinkingScope).toLowerCase().includes("thinking-active") ||
+          safeClassName(thinkingScope).toLowerCase().includes("in-progress") ||
+          thinkingScope.querySelector("mat-spinner, mat-progress-spinner, [role='progressbar'], .shimmer-loading") ||
+          /^(?:Thinking|正在思考)/i.test(thinkingHeaderText))
+    );
+
+    // 5. Drafts counter
+    let activeIndex = 0;
+    let totalCount = 1;
+    let canSwitch = false;
+    const draftScope = rootEl.querySelector(
+      ".draft-switcher, [data-test-id*='draft'], draft-picker, [data-draft-count], .drafts-container"
+    );
+    if (draftScope) {
+      const attrActive = Number.parseInt(draftScope.getAttribute("data-active-draft") || "", 10);
+      const attrTotal = Number.parseInt(
+        draftScope.getAttribute("data-draft-count") || draftScope.getAttribute("data-total-drafts") || "",
+        10
+      );
+      if (Number.isInteger(attrTotal) && attrTotal >= 1) {
+        totalCount = attrTotal;
+        activeIndex = Number.isInteger(attrActive) && attrActive >= 0 ? Math.min(attrActive, totalCount - 1) : 0;
+      } else {
+        const tabs = Array.from(draftScope.querySelectorAll('[role="tab"], .draft-item, button[data-draft-index]'));
+        if (tabs.length > 0) {
+          totalCount = tabs.length;
+          const found = tabs.findIndex(
+            (t) =>
+              t.getAttribute("aria-selected") === "true" ||
+              t.getAttribute("aria-pressed") === "true" ||
+              safeClassName(t).toLowerCase().includes("active") ||
+              safeClassName(t).toLowerCase().includes("selected")
+          );
+          activeIndex = found >= 0 ? found : 0;
+        } else {
+          const txt = cleanTextNoIcons(draftScope);
+          const m = txt.match(/(\d+)\s*(?:\/|of|／)\s*(\d+)/i);
+          if (m) {
+            const cur = Number.parseInt(m[1], 10);
+            const tot = Number.parseInt(m[2], 10);
+            if (tot >= 1) {
+              totalCount = tot;
+              activeIndex = Math.max(0, Math.min(tot - 1, cur - 1));
+            }
+          }
+        }
+      }
+      canSwitch = totalCount > 1;
+    }
+
+    // 6. Upstream feedback state (none / up / down)
+    let feedbackState = "none";
+    const isBtnActive = (btn) => {
+      if (!btn) return false;
+      const cls = safeClassName(btn).toLowerCase();
+      return (
+        btn.getAttribute("aria-pressed") === "true" ||
+        btn.getAttribute("aria-checked") === "true" ||
+        btn.getAttribute("data-selected") === "true" ||
+        btn.getAttribute("data-active") === "true" ||
+        cls.includes("selected") ||
+        cls.includes("active") ||
+        cls.includes("filled")
+      );
+    };
+    const thumbUpBtn = rootEl.querySelector(
+      '[data-test-id="thumb-up"], button[aria-label*="Good response" i], button[aria-label*="Thumb up" i], button[aria-label*="有帮助"], button[data-feedback="up"]'
+    );
+    const thumbDownBtn = rootEl.querySelector(
+      '[data-test-id="thumb-down"], button[aria-label*="Bad response" i], button[aria-label*="Thumb down" i], button[aria-label*="没帮助"], button[data-feedback="down"]'
+    );
+    if (isBtnActive(thumbUpBtn)) {
+      feedbackState = "up";
+    } else if (isBtnActive(thumbDownBtn)) {
+      feedbackState = "down";
+    }
+
+    // 7. Deep Research Plan approval card
+    let deepResearchPlan = null;
+    const planEl = rootEl.querySelector(
+      "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan"
+    );
+    if (planEl) {
+      const explicitStatus = String(planEl.getAttribute("data-status") || "").trim().toLowerCase();
+      let status = explicitStatus;
+      if (!status) {
+        if (planEl.querySelector("textarea, [contenteditable='true']")) {
+          status = "editing";
+        } else if (planEl.querySelector("mat-spinner, mat-progress-spinner, [role='progressbar'], .running")) {
+          status = "running";
+        } else if (
+          planEl.querySelector(
+            'button[data-action="start"], button[aria-label*="Start research" i], button[aria-label*="开始研究"]'
+          ) ||
+          /start research|开始研究/i.test(cleanTextNoIcons(planEl))
+        ) {
+          status = "pending_approval";
+        } else if (safeClassName(planEl).toLowerCase().includes("cancelled")) {
+          status = "cancelled";
+        } else {
+          status = "completed";
+        }
+      }
+      const title =
+        String(planEl.getAttribute("data-title") || "").trim() ||
+        cleanTextNoIcons(planEl.querySelector(".plan-title, .title, h3, h4")) ||
+        "深度研究计划";
+      const steps = Array.from(planEl.querySelectorAll(".plan-step, .research-step, ol li, ul li"))
+        .map((li) => cleanTextNoIcons(li))
+        .filter(Boolean);
+      const rawSources =
+        planEl.getAttribute("data-sources-count") ||
+        (cleanTextNoIcons(planEl.querySelector(".sources-count, .research-sources")) || "").match(/\d+/)?.[0] ||
+        "0";
+      const sourcesCount = Math.max(0, Number.parseInt(rawSources, 10) || 0);
+      deepResearchPlan = { status, title, steps, sourcesCount };
+    }
+
+    // 7b. Remy / Agent Action Confirmation Card (remy-confirmation-card-v2 / Run Command)
+    let actionConfirmation = null;
+    const confirmEl = rootEl.querySelector(
+      "remy-confirmation-card-v2, remy-confirmation-card, action-card remy-confirmation-card-v2, [data-test-id='action-confirmation-card']"
+    );
+    if (confirmEl) {
+      const headerEl =
+        confirmEl.querySelector("[data-test-id='gem-banner-title-slot'] .header-text, .v2-header .header-text, .banner-title h3, h3");
+      const warningEl = confirmEl.querySelector(".body-row .body-text, [data-test-id='gem-banner-description-slot'] .body-row p");
+      const detailBodyEl = confirmEl.querySelector(".detail-container .detail-body, .collapsed-details .detail-body");
+      const detailParagraphs = detailBodyEl
+        ? Array.from(detailBodyEl.querySelectorAll("p, pre, code"))
+            .map((p) => String(p.textContent || "").trim())
+            .filter(Boolean)
+        : [];
+      let detailSummary = "";
+      let detailCommand = "";
+      if (detailParagraphs.length >= 2) {
+        detailSummary = detailParagraphs[0];
+        detailCommand = detailParagraphs
+          .slice(1)
+          .join("\n")
+          .replace(/^[\s`]+|[\s`]+$/g, "")
+          .trim();
+      } else if (detailParagraphs.length === 1) {
+        detailCommand = detailParagraphs[0].replace(/^[\s`]+|[\s`]+$/g, "").trim();
+      } else if (detailBodyEl) {
+        detailCommand = cleanTextNoIcons(detailBodyEl).replace(/^[\s`]+|[\s`]+$/g, "").trim();
+      }
+
+      const discEl = confirmEl.querySelector(".disclaimer-text");
+      const riskLinkEl = discEl ? discEl.querySelector("a[href]") : null;
+      const risksUrl = riskLinkEl ? String(riskLinkEl.href || riskLinkEl.getAttribute("href") || "").trim() : "";
+      const risksLabel = riskLinkEl ? cleanTextNoIcons(riskLinkEl) : "Review risks";
+      let disclaimerText = "";
+      if (discEl) {
+        const discClone = discEl.cloneNode(true);
+        discClone.querySelectorAll("a").forEach((a) => a.remove());
+        disclaimerText = cleanTextNoIcons(discClone);
+      }
+
+      const denyBtn =
+        confirmEl.querySelector(".secondary-button button, button[data-action='deny']") ||
+        Array.from(confirmEl.querySelectorAll(".button-group button, .button-row button")).find((b) =>
+          /don't allow|deny|拒绝|不允许/i.test(String(b.textContent || ""))
+        );
+      const allowBtn =
+        confirmEl.querySelector(".primary-button button, button[data-action='allow']") ||
+        Array.from(confirmEl.querySelectorAll(".button-group button, .button-row button")).find((b) =>
+          /^\s*(?:allow|允许)\s*$/i.test(String(b.textContent || ""))
+        );
+
+      const isBtnEnabled = (b) =>
+        Boolean(b && !b.disabled && b.getAttribute("aria-disabled") !== "true" && !b.hasAttribute("disabled"));
+      const isPending = isBtnEnabled(allowBtn) || isBtnEnabled(denyBtn);
+
+      actionConfirmation = {
+        status: isPending ? "pending" : "resolved",
+        title: (headerEl ? cleanTextNoIcons(headerEl) : "") || "Run Command",
+        warningText: (warningEl ? cleanTextNoIcons(warningEl) : "") || "This action has been flagged as potentially unsafe.",
+        summary: detailSummary,
+        command: detailCommand,
+        disclaimerText: disclaimerText || "Review actions and info you may consider sensitive.",
+        risksUrl: risksUrl || "https://support.google.com/gemini?p=lm_agent_risks&hl=en",
+        risksLabel: risksLabel || "Review risks",
+        denyLabel: (denyBtn ? cleanTextNoIcons(denyBtn) : "") || "Don't allow",
+        allowLabel: (allowBtn ? cleanTextNoIcons(allowBtn) : "") || "Allow",
+      };
+    }
+
+    // 8. Turn actions
+    const actionsScope = rootEl.querySelector("message-actions, .response-footer, .turn-actions") || rootEl;
+    const checkAction = (selector, defaultVal) => {
+      const btn = actionsScope.querySelector(selector);
+      if (!btn) return defaultVal;
+      return !btn.disabled && btn.getAttribute("aria-disabled") !== "true";
+    };
+
+    const turnActions = {
+      canEdit: false,
+      canRedo: checkAction('[data-test-id="regenerate"], button[aria-label*="Regenerate" i], button[aria-label*="重新生成"]', true),
+      canModify: checkAction('[data-test-id="modify"], button[aria-label*="Modify" i], button[aria-label*="调整回复"]', true),
+      canShare: checkAction('[data-test-id="share"], button[aria-label*="Share" i], button[aria-label*="分享"]', true),
+      canListen: checkAction('[data-test-id="listen"], button[aria-label*="Listen" i], button[aria-label*="朗读"]', true),
+    };
+
+    return {
+      role: "model",
+      markdown,
+      thinking: {
+        title: thinkingTitle,
+        text: thinkingText,
+        steps: thinkingSteps,
+        durationSec: rawThinkingDuration || null,
+        isThinking,
+      },
+      citations,
+      richCards,
+      media,
+      generatedFiles,
+      canvases,
+      drafts: {
+        activeIndex,
+        totalCount,
+        canSwitch,
+      },
+      feedbackState,
+      deepResearchPlan,
+      actionConfirmation,
+      goalStatus,
+      turnActions,
+    };
+  }
+
+  function extractTurnElement(el) {
+    if (!el || el.nodeType !== 1) return null;
+    const tag = safeLowerTag(el);
+    const cls = safeClassName(el).toLowerCase();
+    const roleAttr = String(el.getAttribute("data-role") || "").toLowerCase();
+    if (tag === "user-query" || cls.includes("user-query") || roleAttr === "user") {
+      return extractUserTurnElement(el);
+    }
+    return extractModelTurnElement(el);
+  }
+
+  function extractConversationDocument(doc = document) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    const turns = [];
+    const containers = Array.from(doc.querySelectorAll("div.conversation-container, .conversation-turn"));
+    if (containers.length > 0) {
+      for (const c of containers) {
+        const uq = c.querySelector("user-query, .user-query, [data-role='user']");
+        if (uq) {
+          const uTurn = extractUserTurnElement(uq);
+          if (uTurn.markdown || uTurn.userAttachments.length > 0) turns.push(uTurn);
+        }
+        const mr = c.querySelector("model-response, .model-response, [data-role='model']");
+        if (mr) {
+          turns.push(extractModelTurnElement(mr));
+        }
+      }
+      if (turns.length > 0) return turns;
+    }
+
+    const nodes = doc.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']");
+    for (const node of nodes) {
+      const turn = extractTurnElement(node);
+      if (turn) turns.push(turn);
+    }
+    return turns;
+  }
+
+  return {
+    extractTurnElement,
+    extractUserTurnElement,
+    extractModelTurnElement,
+    extractConversationDocument,
+  };
+}
+
+export const BROWSER_TURN_EXTRACTOR_SCRIPT = `(${__createBrowserTurnExtractor.toString()})()`;
+
+export function getBrowserTurnExtractorScript() {
+  return BROWSER_TURN_EXTRACTOR_SCRIPT;
+}
+
+/**
+ * Resolves dynamically-populated interactive GenUI / SVG iframes (where `srcdoc` was empty)
+ * via Playwright `handle.contentFrame()`, preserving full HTML/CSS/JS/Chart/React/SVG content,
+ * enforcing byte & timeout bounds, and strictly disposing every ElementHandle in `finally`.
+ */
+export async function resolveInteractiveGenUiFrames(
+  page,
+  rawCanvases,
+  { timeoutMs = 2500, maxContentBytes = MAX_CANVAS_CONTENT_BYTES } = {}
+) {
+  if (!Array.isArray(rawCanvases) || rawCanvases.length === 0) return [];
+  const results = rawCanvases.map((c) => ({ ...c }));
+  if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
+    return results.map(({ frameKey, ...rest }) => rest);
+  }
+
+  const effectiveTimeout = Math.max(100, Math.min(Number(timeoutMs) || 2500, 15000));
+  const effectiveMaxBytes = Math.max(1024, Number(maxContentBytes) || MAX_CANVAS_CONTENT_BYTES);
+
+  for (const item of results) {
+    const frameKey = String(item.frameKey || item.svgFrameKey || "").trim();
+    delete item.frameKey;
+    delete item.svgFrameKey;
+
+    if (!frameKey) continue;
+    if (typeof item.content === "string" && item.content.trim().length > 0) continue;
+
+    // Strict identifier guard to prevent CSS attribute selector injection
+    if (!/^[a-zA-Z0-9_-]{3,80}$/.test(frameKey)) continue;
+
+    let handle = null;
+    try {
+      handle =
+        (await page.$(`iframe[data-gem-genui-key="${frameKey}"]`)) ||
+        (await page.$(`iframe[data-gem-svg-key="${frameKey}"]`));
+      if (!handle) continue;
+
+      const frame = await handle.contentFrame();
+      if (!frame) continue;
+
+      await frame.waitForSelector("body, svg", { timeout: effectiveTimeout }).catch(() => {});
+
+      let timer = null;
+      const evalPromise = frame.evaluate(() => {
+        const doc = document;
+        if (!doc || !doc.documentElement) return { html: "", title: "", isPureSvg: false };
+        const title = String(doc.title || "").trim();
+        const hasScriptsOrControls = Boolean(
+          doc.querySelector("script, canvas, button, input, select, textarea, form")
+        );
+        const svgEl = doc.querySelector("svg");
+        if (!hasScriptsOrControls && svgEl) {
+          const bodyClone = doc.body ? doc.body.cloneNode(true) : null;
+          if (bodyClone) {
+            bodyClone.querySelectorAll("svg, style").forEach((n) => n.remove());
+            if (String(bodyClone.textContent || "").trim().length === 0) {
+              const svgClone = svgEl.cloneNode(true);
+              const styles = Array.from(doc.querySelectorAll("style:not(#genui-host-injected-css)"))
+                .map((st) => String(st.textContent || "").trim())
+                .filter((css) => css && css.length < 24000);
+              if (styles.length > 0 && !svgClone.querySelector("style[data-gem-svg-style]")) {
+                const stEl = doc.createElementNS("http://www.w3.org/2000/svg", "style");
+                stEl.setAttribute("data-gem-svg-style", "1");
+                stEl.textContent = styles.join("\n");
+                svgClone.insertBefore(stEl, svgClone.firstChild);
+              }
+              return { html: svgClone.outerHTML, title, isPureSvg: true };
+            }
+          }
+        }
+        const appRoot = doc.getElementById("app-root");
+        if (
+          appRoot &&
+          appRoot.children.length === 0 &&
+          String(appRoot.textContent || "").trim().length === 0 &&
+          /Neutralize 100vh/i.test(doc.documentElement.innerHTML || "")
+        ) {
+          return { html: "", title: "", isPureSvg: false, isEmptyHostShell: true };
+        }
+        const rootClone = doc.documentElement.cloneNode(true);
+        rootClone.querySelectorAll("#genui-host-injected-css, script[data-genui-host-bridge]").forEach((n) => n.remove());
+        return { html: "<!DOCTYPE html>\n" + rootClone.outerHTML, title, isPureSvg: false };
+      });
+
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), effectiveTimeout);
+        timer.unref?.();
+      });
+
+      const captured = await Promise.race([evalPromise.catch(() => null), timeoutPromise]);
+      if (timer) clearTimeout(timer);
+
+      if (captured?.isEmptyHostShell) {
+        item._dropEmptyGenUi = true;
+      } else if (captured && typeof captured.html === "string" && captured.html.trim()) {
+        item.content = truncateUtf8Bytes(captured.html.trim(), effectiveMaxBytes);
+        if (captured.isPureSvg) {
+          item.kindHint = "svg";
+          item.language = "svg";
+        } else {
+          item.kindHint = "genui";
+          item.language = "html";
+        }
+        if (captured.title && (!item.title || item.title === "交互式预览" || item.title === "Canvas")) {
+          item.title = captured.title;
+        }
+      }
+    } catch {
+      // Timeout or detached frame: gracefully preserve chip metadata without breaking turn extraction
+    } finally {
+      if (handle) {
+        await handle.dispose().catch(() => {});
+      }
+    }
+  }
+
+  return results.filter((r) => !r._dropEmptyGenUi);
+}
+
+function normalizeCitations(rawCitations) {
+  if (!Array.isArray(rawCitations)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of rawCitations) {
+    if (!raw || typeof raw !== "object") continue;
+    const url = extractSafeHttpUrl(String(raw.url || raw.href || ""));
+    if (!url) continue;
+    const key = url.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    let domain = String(raw.domain || "").trim();
+    if (!domain) {
+      try {
+        domain = new URL(url).hostname.replace(/^www\./, "");
+      } catch {
+        domain = "";
+      }
+    }
+    const faviconUrl = extractSafeHttpUrl(String(raw.faviconUrl || raw.favicon || ""));
+    const rawIdx = Number(raw.index);
+    out.push({
+      index: Number.isInteger(rawIdx) && rawIdx > 0 ? rawIdx : out.length + 1,
+      title: String(raw.title || domain || url).trim(),
+      url,
+      domain,
+      snippet: String(raw.snippet || raw.description || "").trim(),
+      faviconUrl,
+    });
+  }
+  return out;
+}
+
+function normalizeRichCards(rawCards, options, turnSeed) {
+  if (!Array.isArray(rawCards)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < rawCards.length; i++) {
+    const raw = rawCards[i];
+    if (!raw || typeof raw !== "object") continue;
+    const rawType = String(raw.type || "").trim().toLowerCase();
+    const type = ALLOWED_RICH_CARD_TYPES.includes(rawType) ? rawType : "web";
+    const url = extractSafeHttpUrl(String(raw.url || raw.href || ""));
+    const title = String(raw.title || "").trim();
+    const subtitle = String(raw.subtitle || "").trim();
+    if (!url && !title) continue;
+
+    const dedupeKey = `${type}|${url || title}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const rawThumb = String(raw.thumbnailUrl || raw.thumbnail || "").trim();
+    let thumbnailUrl = "";
+    if (rawThumb && isAllowedGoogleUrl(rawThumb)) {
+      thumbnailUrl = invokeMediaTokenSigner(
+        {
+          url: rawThumb,
+          kind: "image",
+          filename: `card-thumb-${i + 1}.jpg`,
+          mimeType: "image/jpeg",
+        },
+        options
+      );
+      if (typeof options?.onMediaRegistered === "function") {
+        options.onMediaRegistered({
+          mediaId: createStableId("med", `${turnSeed}|card_thumb|${rawThumb}`),
+          kind: "image",
+          upstreamUrl: rawThumb,
+          posterUpstreamUrl: "",
+          filename: `card-thumb-${i + 1}.jpg`,
+          mimeType: "image/jpeg",
+        });
+      }
+    } else if (rawThumb.startsWith("/api/gemini/media/")) {
+      thumbnailUrl = rawThumb;
+    }
+
+    const meta = raw.meta && typeof raw.meta === "object" && !Array.isArray(raw.meta) ? { ...raw.meta } : {};
+    out.push({
+      type,
+      title: title || url,
+      subtitle,
+      url,
+      thumbnailUrl,
+      meta,
+    });
+  }
+  return out;
+}
+
+function normalizeMediaList(rawMediaList, options, turnSeed) {
+  if (!Array.isArray(rawMediaList)) return [];
+  const out = [];
+  const seen = new Set();
+
+  for (let i = 0; i < rawMediaList.length; i++) {
+    const raw = rawMediaList[i];
+    if (!raw || typeof raw !== "object") continue;
+
+    const rawKind = String(raw.kind || "image").trim().toLowerCase();
+    if (rawKind !== "image" && rawKind !== "video" && rawKind !== "audio") continue;
+
+    let upstreamUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
+    let blobResolvedMime = "";
+    const wasBlobSource = upstreamUrl.startsWith("blob:");
+    if (wasBlobSource) {
+      const blobMeta =
+        typeof options?.runtime?.resolveBlobMediaMeta === "function"
+          ? options.runtime.resolveBlobMediaMeta(upstreamUrl)
+          : null;
+      const resolvedBlobUrl =
+        blobMeta?.url ||
+        (typeof options?.runtime?.resolveBlobMediaUrl === "function"
+          ? String(options.runtime.resolveBlobMediaUrl(upstreamUrl) || "").trim()
+          : "");
+      if (resolvedBlobUrl) {
+        upstreamUrl = resolvedBlobUrl;
+        blobResolvedMime = String(blobMeta?.mimeType || "").trim().toLowerCase();
+      }
+    }
+    const existingStreamUrl =
+      typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
+
+    let streamUrl = "";
+    const inferredBlobExt =
+      blobResolvedMime === "image/webp"
+        ? "webp"
+        : blobResolvedMime === "image/gif"
+          ? "gif"
+          : blobResolvedMime === "image/jpeg"
+            ? "jpg"
+            : blobResolvedMime === "image/png"
+              ? "png"
+              : /\/rd-gg\/|\.webp(?:[?#]|$)/i.test(upstreamUrl)
+                ? "webp"
+                : "";
+    const defaultExt = rawKind === "video" ? "mp4" : rawKind === "audio" ? "mp3" : inferredBlobExt || "png";
+    const defaultMime =
+      rawKind === "video"
+        ? "video/mp4"
+        : rawKind === "audio"
+          ? "audio/mpeg"
+          : blobResolvedMime || (inferredBlobExt === "webp" ? "image/webp" : "image/png");
+    const rawMimeCandidate = wasBlobSource && blobResolvedMime ? blobResolvedMime : raw.mimeType || raw.ct;
+    const mimeType = sanitizeMimeType(rawMimeCandidate, defaultMime);
+    const rawFilename =
+      wasBlobSource && inferredBlobExt && (!raw.filename || /^image-\d+\.png$/i.test(String(raw.filename || "")))
+        ? `${rawKind}-${i + 1}.${inferredBlobExt}`
+        : raw.filename || raw.name || `${rawKind}-${i + 1}.${defaultExt}`;
+    const filename = sanitizeMediaFilename(rawFilename, `${rawKind}-${i + 1}.${defaultExt}`);
+
+    if (upstreamUrl) {
+      if (!isAllowedGoogleUrl(upstreamUrl)) {
+        // Strictly drop non-allowlisted / SSRF / data: / blob: / javascript: URLs
+        continue;
+      }
+      if (seen.has(upstreamUrl)) continue;
+      seen.add(upstreamUrl);
+      streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind: rawKind, filename, mimeType }, options);
+    } else if (existingStreamUrl) {
+      if (seen.has(existingStreamUrl)) continue;
+      seen.add(existingStreamUrl);
+      streamUrl = existingStreamUrl;
+    } else {
+      continue;
+    }
+
+    // Poster URL (for video/audio cover)
+    const posterUpstreamUrl = String(raw.posterUpstreamUrl || raw.posterUrl || raw.poster || "").trim();
+    let posterUrl = "";
+    if (posterUpstreamUrl && isAllowedGoogleUrl(posterUpstreamUrl)) {
+      posterUrl = invokeMediaTokenSigner(
+        { url: posterUpstreamUrl, kind: "image", filename: `poster-${i + 1}.jpg`, mimeType: "image/jpeg" },
+        options
+      );
+    } else if (posterUpstreamUrl.startsWith("/api/gemini/media/")) {
+      posterUrl = posterUpstreamUrl;
+    }
+
+    const width = Number.isFinite(Number(raw.width)) && Number(raw.width) > 0 ? Math.round(Number(raw.width)) : 0;
+    const height = Number.isFinite(Number(raw.height)) && Number(raw.height) > 0 ? Math.round(Number(raw.height)) : 0;
+    const aspectRatio = String(raw.aspectRatio || "").trim() || computeAspectRatio(width, height);
+    const durationSec = parseDurationSeconds(raw.durationSec ?? raw.duration);
+    const mediaId =
+      String(raw.mediaId || "").trim() ||
+      createStableId("med", `${turnSeed}|${rawKind}|${upstreamUrl || existingStreamUrl}`);
+
+    if (upstreamUrl && typeof options?.onMediaRegistered === "function") {
+      options.onMediaRegistered({
+        mediaId,
+        kind: rawKind,
+        upstreamUrl,
+        posterUpstreamUrl: isAllowedGoogleUrl(posterUpstreamUrl) ? posterUpstreamUrl : "",
+        filename,
+        mimeType,
+        alt: String(raw.alt || "").trim(),
+        width,
+        height,
+        aspectRatio,
+        durationSec,
+        prompt: String(raw.prompt || "").trim(),
+      });
+    }
+
+    out.push({
+      mediaId,
+      kind: rawKind,
+      streamUrl,
+      posterUrl,
+      alt: String(raw.alt || "").trim(),
+      width,
+      height,
+      aspectRatio,
+      durationSec,
+      mimeType,
+      prompt: String(raw.prompt || "").trim(),
+    });
+  }
+  return out;
+}
+
+function normalizeUserAttachments(rawAttachments, options, turnSeed) {
+  if (!Array.isArray(rawAttachments)) return [];
+  const out = [];
+  const seen = new Set();
+
+  for (let i = 0; i < rawAttachments.length; i++) {
+    const raw = rawAttachments[i];
+    if (!raw || typeof raw !== "object") continue;
+
+    const name = sanitizeMediaFilename(raw.name || raw.filename || raw.alt || `attachment-${i + 1}.bin`, "attachment.bin");
+    const rawMime = String(raw.mimeType || raw.ct || "").trim();
+    const mimeType = sanitizeMimeType(rawMime || inferMimeFromFilename(name, "application/octet-stream"));
+    const kind = inferKindFromMimeOrName(raw.kind, mimeType, name);
+    const size = parseHumanByteSize(raw.size);
+
+    let upstreamUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
+    if (upstreamUrl.startsWith("blob:") && typeof options?.runtime?.resolveBlobMediaUrl === "function") {
+      const resolvedBlobUrl = String(options.runtime.resolveBlobMediaUrl(upstreamUrl) || "").trim();
+      if (resolvedBlobUrl) {
+        upstreamUrl = resolvedBlobUrl;
+      }
+    }
+    const existingStreamUrl =
+      typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
+
+    let streamUrl = "";
+    if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl) && (kind === "image" || kind === "video" || kind === "audio")) {
+      streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind, filename: name, mimeType }, options);
+    } else if (existingStreamUrl) {
+      streamUrl = existingStreamUrl;
+    }
+
+    const dedupeKey = upstreamUrl || `${name}|${size ?? ""}|${mimeType}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const mediaId =
+      String(raw.mediaId || "").trim() ||
+      createStableId("att", `${turnSeed}|${kind}|${upstreamUrl || name}|${i}`);
+
+    if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl) && typeof options?.onMediaRegistered === "function") {
+      options.onMediaRegistered({
+        mediaId,
+        kind: kind === "file" ? "image" : kind,
+        upstreamUrl,
+        posterUpstreamUrl: "",
+        filename: name,
+        mimeType,
+      });
+    }
+
+    out.push({
+      mediaId,
+      kind,
+      name,
+      mimeType,
+      size,
+      streamUrl,
+    });
+  }
+  return out;
+}
+
+function normalizeCanvases(rawCanvases, turnSeed, maxContentBytes = MAX_CANVAS_CONTENT_BYTES) {
+  if (!Array.isArray(rawCanvases)) return [];
+  const out = [];
+  const seen = new Set();
+
+  for (let i = 0; i < rawCanvases.length; i++) {
+    const raw = rawCanvases[i];
+    if (!raw || typeof raw !== "object") continue;
+
+    const rawContent = String(raw.content ?? raw.code ?? raw.svg ?? raw.markdown ?? "");
+    const content = truncateUtf8Bytes(rawContent, maxContentBytes);
+    const title = String(raw.title || "").trim() || "Canvas";
+    const classified = classifyCanvasArtifact({
+      content,
+      language: raw.language || raw.lang || "",
+      kindHint: raw.kind || raw.kindHint || "",
+      title,
+      openable: Boolean(raw.openable ?? true),
+    });
+
+    const canvasId =
+      String(raw.canvasId || raw.id || "").trim() ||
+      createStableId("cvs", `${turnSeed}|${classified.kind}|${title}|${content.slice(0, 256)}|${i}`);
+
+    if (seen.has(canvasId)) continue;
+    seen.add(canvasId);
+
+    out.push({
+      canvasId,
+      title,
+      subtitle: String(raw.subtitle || "").trim(),
+      language: classified.language,
+      kind: ALLOWED_CANVAS_KINDS.includes(classified.kind) ? classified.kind : "document",
+      content,
+      isInteractive: Boolean(raw.isInteractive !== undefined ? raw.isInteractive : classified.isInteractive),
+      openable: Boolean(raw.openable !== undefined ? raw.openable : classified.openable),
+      inlinePreview: Boolean(raw.inlinePreview),
+    });
+  }
+  return out;
+}
+
+function normalizeGeneratedFiles(rawList, options, turnSeed) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  const cleanCid = String(options?.cid || "").trim().replace(/^c_/, "");
+  const turnIdx = Number.isInteger(options?.turnIndex) && options.turnIndex >= 0 ? options.turnIndex : 0;
+
+  for (let i = 0; i < rawList.length; i++) {
+    const raw = rawList[i];
+    if (!raw || typeof raw !== "object") continue;
+    const rawName = String(raw.name || raw.filename || "").trim();
+    const filename = sanitizeMediaFilename(raw.filename || rawName || `file-${i + 1}.bin`, `file-${i + 1}.bin`);
+    const displayName = rawName || filename.replace(/\.[^.]+$/, "") || filename;
+    const fileType =
+      String(raw.fileType || "").trim().toUpperCase() ||
+      (filename.includes(".") ? filename.split(".").pop().toUpperCase() : "FILE");
+    const mimeType = sanitizeMimeType(raw.mimeType || inferMimeFromFilename(filename, "application/octet-stream"));
+    const fileIndex = Number.isInteger(Number(raw.fileIndex)) && Number(raw.fileIndex) >= 0 ? Number(raw.fileIndex) : i;
+    const dedupeKey = `${filename}|${fileIndex}`.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const fileId = String(raw.fileId || "").trim() || createStableId("gfile", `${turnSeed}|${fileIndex}|${filename}`);
+    const downloadUrl = cleanCid
+      ? `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file?turnIndex=${turnIdx}&fileIndex=${fileIndex}&filename=${encodeURIComponent(filename)}`
+      : "";
+
+    out.push({
+      fileId,
+      fileIndex,
+      name: displayName,
+      filename,
+      fileType,
+      mimeType,
+      downloadUrl,
+    });
+  }
+  return out;
+}
+
+function normalizeThinkingSteps(rawSteps) {
+  if (!Array.isArray(rawSteps)) return [];
+  const validKinds = new Set(["thought", "terminal", "tool", "complete"]);
+  return rawSteps
+    .filter((s) => s && typeof s === "object")
+    .map((s) => ({
+      kind: validKinds.has(String(s.kind || "").toLowerCase()) ? String(s.kind).toLowerCase() : "thought",
+      text: String(s.text ?? "").trim(),
+    }))
+    .filter((s) => Boolean(s.text));
+}
+
+function normalizeGoalStatus(rawStatus) {
+  if (!rawStatus || typeof rawStatus !== "object") return null;
+  const label = String(rawStatus.label || "").trim();
+  if (!label) return null;
+  const status = String(rawStatus.status || "").toLowerCase() === "working" ? "working" : "complete";
+  return { status, label };
+}
+
+function normalizeDeepResearchPlan(rawPlan) {
+  if (!rawPlan || typeof rawPlan !== "object") return null;
+  const rawStatus = String(rawPlan.status || "").trim().toLowerCase();
+  const status = ALLOWED_RESEARCH_PLAN_STATUSES.includes(rawStatus) ? rawStatus : "pending_approval";
+  const title = String(rawPlan.title || "").trim() || "深度研究计划";
+  const steps = Array.isArray(rawPlan.steps)
+    ? rawPlan.steps.map((s) => String(s ?? "").trim()).filter(Boolean)
+    : [];
+  const rawCount = Number(rawPlan.sourcesCount);
+  const sourcesCount = Number.isFinite(rawCount) && rawCount >= 0 ? Math.trunc(rawCount) : 0;
+  return {
+    status,
+    title,
+    steps,
+    sourcesCount,
+  };
+}
+
+function normalizeActionConfirmation(rawConfirm) {
+  if (!rawConfirm || typeof rawConfirm !== "object") return null;
+  const rawStatus = String(rawConfirm.status || "pending").trim().toLowerCase();
+  const status = rawStatus === "resolved" || rawStatus === "allowed" || rawStatus === "denied" ? rawStatus : "pending";
+  const title = String(rawConfirm.title || "").trim() || "Run Command";
+  const warningText =
+    String(rawConfirm.warningText || "").trim() || "This action has been flagged as potentially unsafe.";
+  const summary = String(rawConfirm.summary || "").trim();
+  const command = String(rawConfirm.command || "").trim();
+  const disclaimerText =
+    String(rawConfirm.disclaimerText || "").trim() || "Review actions and info you may consider sensitive.";
+  const risksUrl =
+    extractSafeHttpUrl(String(rawConfirm.risksUrl || "")) ||
+    "https://support.google.com/gemini?p=lm_agent_risks&hl=en";
+  const risksLabel = String(rawConfirm.risksLabel || "").trim() || "Review risks";
+  const denyLabel = String(rawConfirm.denyLabel || "").trim() || "Don't allow";
+  const allowLabel = String(rawConfirm.allowLabel || "").trim() || "Allow";
+
+  return {
+    status,
+    title,
+    warningText,
+    summary,
+    command,
+    disclaimerText,
+    risksUrl,
+    risksLabel,
+    denyLabel,
+    allowLabel,
+  };
+}
+
+/**
+ * Normalizes a raw extracted browser/RPC turn into the canonical sharedContracts Turn DTO.
+ */
+export function normalizeExtractedTurn(rawTurn, options = {}) {
+  const src = rawTurn && typeof rawTurn === "object" ? rawTurn : {};
+  const turnIndex =
+    Number.isInteger(options.turnIndex) && options.turnIndex >= 0
+      ? options.turnIndex
+      : Number.isInteger(src.turnIndex) && src.turnIndex >= 0
+        ? src.turnIndex
+        : 0;
+
+  const rawRole = String(src.role || "model").trim().toLowerCase();
+  const role = rawRole === "user" ? "user" : "model";
+  const turnSeed = `${options.slotId || ""}|${options.cid || ""}|${turnIndex}|${role}`;
+
+  // Clean any legacy @@GEM_BLOCK:...@@ tokens if normalizing legacy input
+  const rawMd = String(src.markdown ?? src.text ?? "");
+  const markdown = rawMd
+    .replace(/@@GEM_BLOCK:[a-z0-9_-]+:\d+@@/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  // Thinking
+  const rawThinking = src.thinking && typeof src.thinking === "object" ? src.thinking : {};
+  const thinkingTitle = String(rawThinking.title ?? "").trim();
+  const thinkingText = String(rawThinking.text ?? src.thoughts ?? "").trim();
+  const thinkingSteps = role === "model" ? normalizeThinkingSteps(rawThinking.steps) : [];
+  const durationSec = parseDurationSeconds(rawThinking.durationSec ?? src.thinkingDurationSec);
+  const isThinking = Boolean(rawThinking.isThinking ?? src.isThinking ?? false);
+
+  // Citations, Rich Cards, Media, Generated Files, Canvases, User Attachments
+  const citations = role === "model" ? normalizeCitations(src.citations) : [];
+  const richCards = role === "model" ? normalizeRichCards(src.richCards, options, turnSeed) : [];
+
+  const combinedRawMedia = [
+    ...(Array.isArray(src.media) ? src.media : []),
+    ...(Array.isArray(src.rawImages)
+      ? src.rawImages.map((img) => ({
+          kind: "image",
+          upstreamUrl: img.upstreamUrl || img.src || img.url || "",
+          alt: img.alt || "",
+          width: img.width || 0,
+          height: img.height || 0,
+          mimeType: img.mimeType || "image/png",
+          prompt: img.prompt || "",
+        }))
+      : []),
+  ];
+  const media = role === "model" ? normalizeMediaList(combinedRawMedia, options, turnSeed) : [];
+  const generatedFiles =
+    role === "model" ? normalizeGeneratedFiles(src.generatedFiles, { ...options, turnIndex }, turnSeed) : [];
+
+  const combinedRawCanvases = [
+    ...(Array.isArray(src.canvases) ? src.canvases : []),
+    ...(Array.isArray(src.canvasBlocks) ? src.canvasBlocks : []),
+  ];
+  const canvases =
+    role === "model"
+      ? normalizeCanvases(combinedRawCanvases, turnSeed, options.maxContentBytes || MAX_CANVAS_CONTENT_BYTES)
+      : [];
+
+  const rawUserAtts = Array.isArray(src.userAttachments)
+    ? src.userAttachments
+    : Array.isArray(src.attachments)
+      ? src.attachments
+      : [];
+  const userAttachments = role === "user" ? normalizeUserAttachments(rawUserAtts, options, turnSeed) : [];
+
+  // Drafts
+  const rawDrafts = src.drafts && typeof src.drafts === "object" ? src.drafts : {};
+  const totalCount =
+    Number.isInteger(Number(rawDrafts.totalCount)) && Number(rawDrafts.totalCount) >= 1
+      ? Math.trunc(Number(rawDrafts.totalCount))
+      : 1;
+  const activeIndex =
+    Number.isInteger(Number(rawDrafts.activeIndex)) && Number(rawDrafts.activeIndex) >= 0
+      ? Math.min(Math.trunc(Number(rawDrafts.activeIndex)), totalCount - 1)
+      : 0;
+  const canSwitch =
+    role === "model" && Boolean(rawDrafts.canSwitch !== undefined ? rawDrafts.canSwitch : totalCount > 1);
+
+  // Feedback
+  const rawFeedback = String(src.feedbackState || "none").trim().toLowerCase();
+  const feedbackState =
+    role === "model" && ALLOWED_FEEDBACK_STATES.includes(rawFeedback) ? rawFeedback : "none";
+
+  // Deep Research Plan, Action Confirmation & Goal Status
+  const deepResearchPlan = role === "model" ? normalizeDeepResearchPlan(src.deepResearchPlan) : null;
+  const actionConfirmation = role === "model" ? normalizeActionConfirmation(src.actionConfirmation) : null;
+  const goalStatus = role === "model" ? normalizeGoalStatus(src.goalStatus) : null;
+
+  // Turn actions
+  const rawActions = src.turnActions && typeof src.turnActions === "object" ? src.turnActions : {};
+  const turnActions =
+    role === "user"
+      ? {
+          canEdit: Boolean(rawActions.canEdit !== undefined ? rawActions.canEdit : true),
+          canRedo: false,
+          canModify: false,
+          canShare: false,
+          canListen: false,
+        }
+      : {
+          canEdit: false,
+          canRedo: Boolean(rawActions.canRedo !== undefined ? rawActions.canRedo : true),
+          canModify: Boolean(rawActions.canModify !== undefined ? rawActions.canModify : true),
+          canShare: Boolean(rawActions.canShare !== undefined ? rawActions.canShare : true),
+          canListen: Boolean(rawActions.canListen !== undefined ? rawActions.canListen : true),
+        };
+
+  return {
+    turnIndex,
+    role,
+    markdown,
+    thinking: {
+      title: role === "model" ? thinkingTitle : "",
+      text: role === "model" ? thinkingText : "",
+      steps: thinkingSteps,
+      durationSec: role === "model" ? durationSec : null,
+      isThinking: role === "model" ? isThinking : false,
+    },
+    citations,
+    richCards,
+    media,
+    generatedFiles,
+    canvases,
+    userAttachments,
+    drafts: {
+      activeIndex: role === "model" ? activeIndex : 0,
+      totalCount: role === "model" ? totalCount : 1,
+      canSwitch,
+    },
+    feedbackState,
+    deepResearchPlan,
+    actionConfirmation,
+    goalStatus,
+    turnActions,
+  };
+}
+
+export function normalizeConversationTurns(rawTurns, options = {}) {
+  if (!Array.isArray(rawTurns)) return [];
+  return rawTurns.map((raw, idx) =>
+    normalizeExtractedTurn(raw, {
+      ...options,
+      turnIndex: idx,
+    })
+  );
+}

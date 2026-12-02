@@ -1,0 +1,2388 @@
+import "katex/dist/katex.min.css";
+import "highlight.js/styles/github-dark.min.css";
+import "./styles.css";
+import "./styles/media.css";
+import "./styles/render.css";
+import "./styles/canvas.css";
+import "./styles/composer-task.css";
+import "./styles/workspace-views.css";
+import "./styles/admin.css";
+
+import { Icons, geminiSparkleSvg } from "./icons.js";
+import { UI_COPY } from "./core/ui-copy.js";
+import { appStore } from "./core/app-store.js";
+import { draftStore } from "./core/draft-store.js";
+import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
+import { createApiClient, generateRequestId, translateError } from "./core/api-client.js";
+import { registerDefaultLightbox } from "./features/media-gallery.js";
+import { renderMarkdownPipeline } from "./render/markdown-katex.js";
+import { createTurnRenderer } from "./render/turn-renderer.js";
+import { createComposer, resolveAvailableModels } from "./features/composer.js";
+import { createTaskPanel } from "./features/task-panel.js";
+import { createSidebar } from "./features/sidebar.js";
+import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
+
+const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions", "notebooks"]);
+const COMPUTER_POPOVER_OVERLAY_ID = "gem-computer-action-popover";
+
+function parseRemoteLoginHash(rawHash = "") {
+  const hash = String(rawHash || "").trim();
+  const match = hash.match(/^#\/?remote-login\/([^/?#]+)(?:\?(.*))?$/i);
+  if (!match) return null;
+  let slotId = "";
+  try {
+    slotId = decodeURIComponent(match[1] || "").trim();
+  } catch {
+    slotId = String(match[1] || "").trim();
+  }
+  if (!slotId) return null;
+  let slotName = "";
+  if (match[2]) {
+    try {
+      const qs = new URLSearchParams(match[2]);
+      slotName = String(qs.get("name") || "").trim();
+    } catch {
+      slotName = "";
+    }
+  }
+  return { slotId, slotName };
+}
+
+function buildRemoteLoginHash(slotId, slotName = "") {
+  const cleanId = encodeURIComponent(String(slotId || "").trim());
+  const cleanName = String(slotName || "").trim();
+  return cleanName
+    ? `#/remote-login/${cleanId}?name=${encodeURIComponent(cleanName)}`
+    : `#/remote-login/${cleanId}`;
+}
+
+// 登录页与工作台壳层词条（严格遵循 workflow_plan/ui_copy_lexicon.md 第一节）
+const AUTH_COPY = Object.freeze({
+  title: "登录 Gemini 工作台",
+  subtitle: "纯流式中转工作台 · 零业务数据落盘",
+  username: "用户名",
+  password: "密码",
+  submit: "立即登录",
+  submitting: "正在登录…",
+  invalidCredentials: "用户名或密码错误，请重新输入",
+  sessionExpired: "登录状态已失效，请重新登录",
+  unauthorizedPage: "当前账号无权访问该页面",
+  invalidRemoteLoginRoute: "未找到对应的远程登录槽位，已返回工作台",
+  emptyFields: "请输入用户名和密码",
+  slotNeedLoginHint: "当前绑定账号登录已失效，请联系管理员重新验证",
+  slotNeedLoginAdminAction: "前往管理控制台",
+  loadingConversation: "正在加载对话内容…",
+  openTaskScreen: "Computer",
+  viewRemoteBrowser: "View remote browser",
+  chatGreeting: "你好，从哪里开始？",
+  taskGreeting: "随时吩咐，交给我来办",
+  conversationNoAccess: "当前账号无权访问该对话",
+  clearGem: "取消助手",
+  usingGemPrefix: "当前助手：",
+  scrollToBottom: "滚动到底部",
+  desktopSuggestions: Object.freeze([
+    {
+      icon: "scheduled",
+      label: "在商品补货或动态更新时提醒我",
+      prompt: "帮我设置一条提醒方案，跟踪我关注的动态或商品更新并总结要点。",
+    },
+    {
+      icon: "notebook",
+      label: "为我的岗位推荐 3 个进阶实战项目",
+      prompt: "结合全栈与 AI 工程方向，为我推荐 3 个能显著提升实战能力的进阶项目。",
+    },
+    {
+      icon: "pencil",
+      label: "结合日常经历给我几个写作灵感",
+      prompt: "结合日常生活与观察视角，给我 5 个有温度且切入角度新颖的写作灵感。",
+    },
+  ]),
+  quickPrompts: Object.freeze([
+    { label: "推导公式与代码", prompt: "请用数学公式和 Python 代码对比讲解快速傅里叶变换（FFT）的核心原理。" },
+    { label: "深度调研方案", prompt: "帮我制定一份结构化技术方案，对比常见流式传输架构的优缺点并生成表格。" },
+    { label: "交互式画布原型", prompt: "请用 Canvas 创建一个可交互的番茄钟与任务清单网页原型。" },
+    { label: "创意图像构思", prompt: "帮我构思一张赛博朋克风格雨夜咖啡馆的高质感画面提示词。" },
+  ]),
+});
+
+const ROUTE_VIEW_SET = new Set([
+  "chat",
+  ...SECONDARY_VIEWS,
+  ...PERSONALIZATION_VIEWS,
+  "personalization",
+  "admin",
+]);
+
+const VIEW_TITLE_MAP = Object.freeze({
+  chat: "Gemini",
+  library: UI_COPY.nav.library,
+  images: UI_COPY.nav.images,
+  scheduled: UI_COPY.nav.scheduled,
+  "daily-brief": UI_COPY.nav.dailyBrief,
+  gems: UI_COPY.nav.gems,
+  "saved-info": UI_COPY.nav.savedInfo,
+  extensions: UI_COPY.nav.extensions,
+  notebooks: UI_COPY.nav.notebooks,
+  admin: UI_COPY.nav.adminConsole,
+});
+
+function parseAppHash(rawHash = "") {
+  const hash = String(rawHash || "").trim();
+  const parsedRemote = parseRemoteLoginHash(hash);
+  if (parsedRemote) {
+    return {
+      kind: "remote-login",
+      slotId: parsedRemote.slotId,
+      slotName: parsedRemote.slotName || "",
+      valid: true,
+    };
+  }
+  if (/^#\/?remote-login(?:\/|$|\?)/i.test(hash)) {
+    return {
+      kind: "remote-login",
+      slotId: "",
+      slotName: "",
+      valid: false,
+    };
+  }
+  const clean = hash.replace(/^#\/?/, "").trim();
+  if (!clean) {
+    return { kind: "workspace", view: "chat", cid: "" };
+  }
+  const [seg0, seg1] = clean.split("/");
+  let head = "";
+  try {
+    head = decodeURIComponent(seg0 || "").trim();
+  } catch {
+    head = String(seg0 || "").trim();
+  }
+  if (head === "chat") {
+    let cid = "";
+    if (seg1) {
+      try {
+        cid = decodeURIComponent(seg1).trim();
+      } catch {
+        cid = String(seg1).trim();
+      }
+    }
+    return { kind: "workspace", view: "chat", cid };
+  }
+  if (head === "personalization") {
+    return { kind: "workspace", view: "saved-info", cid: "" };
+  }
+  if (ROUTE_VIEW_SET.has(head)) {
+    return { kind: "workspace", view: head, cid: "" };
+  }
+  return { kind: "workspace", view: "chat", cid: "" };
+}
+
+function buildAppHash(view, cid = "") {
+  if (view === "chat") {
+    return cid ? `#/chat/${encodeURIComponent(cid)}` : "#/chat";
+  }
+  return `#/${encodeURIComponent(view)}`;
+}
+
+function setThemeMetaColor(resolvedTheme) {
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute("content", resolvedTheme === "dark" ? "#131314" : "#faf9f9");
+  }
+}
+
+function syncViewportHeight() {
+  const height = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  if (Number.isFinite(height) && height > 0) {
+    document.documentElement.style.setProperty("--vvh", `${Math.round(height)}px`);
+  }
+}
+
+function setIconHtml(el, svg) {
+  if (el) el.innerHTML = svg || "";
+}
+
+function createAppController() {
+  const rootEl = document.getElementById("app");
+  if (!rootEl) {
+    throw new Error("未找到 #app 挂载容器");
+  }
+
+  let sharedLightbox = null;
+  let currentMode = "boot"; // boot | login | remote-login | workspace
+  let pendingPostLoginHash = "";
+  let suppressingHashChange = false;
+
+  // Workspace controller instances
+  let sidebarCtrl = null;
+  let turnRenderer = null;
+  let canvasDrawer = null;
+  let taskPanel = null;
+  let composerCtrl = null;
+  let secondaryViewsCtrl = null;
+  let personalizationViewsCtrl = null;
+  let adminConsoleCtrl = null;
+  let remoteLoginCtrl = null;
+
+  // Workspace DOM refs
+  let dom = null;
+  let unsubscribeWorkspaceStore = null;
+
+  // Chat streaming & conversation load state
+  let activeChatStream = null; // { handle, requestId, cid, modelTurnIndex, prompt, lastPayload }
+  let activeGemName = "";
+  let activeConvTaskMeta = null;
+  let lastRenderedMobileAvatarUrl = null;
+  let autoImageToolActive = false;
+  let convLoadEpoch = 0;
+  let convLoadController = null;
+  let chatErrorState = null; // { message, canRetry, retryAction }
+  let lastFailedSubmitPayload = null;
+  let convLoading = false;
+
+  const api = createApiClient({
+    getRole: () => appStore.getState().role,
+    onUnauthorized: () => {
+      handleSessionExpired();
+    },
+    onMediaRefreshing: ({ message }) => {
+      if (message) {
+        overlayManager.toast(message, { type: "info", durationMs: 2000 });
+      }
+    },
+  });
+
+  async function ensureLightboxReady() {
+    if (sharedLightbox) return sharedLightbox;
+    try {
+      const mod = await import("./features/lightbox.js");
+      sharedLightbox = mod.createLightbox({
+        overlayManager,
+        apiClient: api,
+        appStore,
+        draftStore,
+      });
+      registerDefaultLightbox(sharedLightbox);
+    } catch {
+      sharedLightbox = null;
+    }
+    return sharedLightbox;
+  }
+
+  function updateHashSilently(nextHash) {
+    if (window.location.hash === nextHash) return;
+    suppressingHashChange = true;
+    try {
+      window.history.replaceState(null, "", nextHash);
+    } catch {
+      window.location.hash = nextHash;
+    } finally {
+      queueMicrotask(() => {
+        suppressingHashChange = false;
+      });
+    }
+  }
+
+  function destroyRemoteLoginMode({ stopRemote = false } = {}) {
+    if (remoteLoginCtrl) {
+      remoteLoginCtrl.destroy({ stopRemote });
+      remoteLoginCtrl = null;
+    }
+  }
+
+  function abortActiveChatStreamOnly() {
+    if (activeChatStream?.handle) {
+      try {
+        activeChatStream.handle.abort("SWITCH_OR_CLEANUP");
+      } catch {}
+    }
+    activeChatStream = null;
+  }
+
+  function abortConvLoad() {
+    convLoadEpoch += 1;
+    if (convLoadController) {
+      try {
+        convLoadController.abort("CONV_SWITCH");
+      } catch {}
+      convLoadController = null;
+    }
+    convLoading = false;
+  }
+
+  function destroyWorkspaceShell() {
+    closeComputerPopover();
+    abortActiveChatStreamOnly();
+    abortConvLoad();
+    if (unsubscribeWorkspaceStore) {
+      unsubscribeWorkspaceStore();
+      unsubscribeWorkspaceStore = null;
+    }
+    try {
+      taskPanel?.destroy?.();
+    } catch {}
+    try {
+      canvasDrawer?.destroy?.();
+    } catch {}
+    try {
+      composerCtrl?.destroy?.();
+    } catch {}
+    try {
+      turnRenderer?.destroy?.();
+    } catch {}
+    try {
+      secondaryViewsCtrl?.destroy?.();
+    } catch {}
+    try {
+      personalizationViewsCtrl?.destroy?.();
+    } catch {}
+    try {
+      adminConsoleCtrl?.destroy?.();
+    } catch {}
+    try {
+      sidebarCtrl?.destroy?.();
+    } catch {}
+    sidebarCtrl = null;
+    turnRenderer = null;
+    canvasDrawer = null;
+    taskPanel = null;
+    composerCtrl = null;
+    secondaryViewsCtrl = null;
+    personalizationViewsCtrl = null;
+    adminConsoleCtrl = null;
+    dom = null;
+    activeGemName = "";
+    activeConvTaskMeta = null;
+    lastRenderedMobileAvatarUrl = null;
+    chatErrorState = null;
+    lastFailedSubmitPayload = null;
+  }
+
+  function handleSessionExpired() {
+    if (currentMode === "login") return;
+    const currentHash = window.location.hash || "";
+    if (currentHash) {
+      pendingPostLoginHash = currentHash;
+    }
+    destroyRemoteLoginMode({ stopRemote: false });
+    destroyWorkspaceShell();
+    appStore.clearSession();
+    renderLoginScreen({ notice: AUTH_COPY.sessionExpired });
+  }
+
+  // ==================== LOGIN SCREEN ====================
+  function renderLoginScreen({ notice = "" } = {}) {
+    currentMode = "login";
+    rootEl.innerHTML = "";
+
+    const shell = document.createElement("div");
+    shell.className = "login-shell";
+
+    const glow = document.createElement("div");
+    glow.className = "lm-glow";
+    shell.appendChild(glow);
+
+    const card = document.createElement("div");
+    card.className = "login-card";
+
+    const brand = document.createElement("div");
+    brand.className = "login-brand";
+
+    const sparkleWrap = document.createElement("div");
+    sparkleWrap.innerHTML = geminiSparkleSvg(40);
+    brand.appendChild(sparkleWrap);
+
+    const h1 = document.createElement("h1");
+    h1.textContent = AUTH_COPY.title;
+    brand.appendChild(h1);
+
+    const sub = document.createElement("p");
+    sub.textContent = AUTH_COPY.subtitle;
+    brand.appendChild(sub);
+
+    card.appendChild(brand);
+
+    const errBanner = document.createElement("div");
+    errBanner.className = "err-banner";
+    errBanner.setAttribute("role", "alert");
+    if (notice) {
+      errBanner.textContent = notice;
+      errBanner.hidden = false;
+    } else {
+      errBanner.hidden = true;
+    }
+    card.appendChild(errBanner);
+
+    const form = document.createElement("form");
+    form.className = "gem-login-form";
+    form.noValidate = true;
+
+    const userField = document.createElement("div");
+    userField.className = "field";
+    const userLabel = document.createElement("label");
+    userLabel.htmlFor = "gem-login-username";
+    userLabel.textContent = AUTH_COPY.username;
+    const userInput = document.createElement("input");
+    userInput.id = "gem-login-username";
+    userInput.name = "username";
+    userInput.type = "text";
+    userInput.autocomplete = "username";
+    userInput.required = true;
+    userField.appendChild(userLabel);
+    userField.appendChild(userInput);
+
+    const passField = document.createElement("div");
+    passField.className = "field";
+    const passLabel = document.createElement("label");
+    passLabel.htmlFor = "gem-login-password";
+    passLabel.textContent = AUTH_COPY.password;
+    const passInput = document.createElement("input");
+    passInput.id = "gem-login-password";
+    passInput.name = "password";
+    passInput.type = "password";
+    passInput.autocomplete = "current-password";
+    passInput.required = true;
+    passField.appendChild(passLabel);
+    passField.appendChild(passInput);
+
+    const submitBtn = document.createElement("button");
+    submitBtn.type = "submit";
+    submitBtn.className = "btn-primary gem-login-submit";
+    submitBtn.textContent = AUTH_COPY.submit;
+
+    form.appendChild(userField);
+    form.appendChild(passField);
+    form.appendChild(submitBtn);
+    card.appendChild(form);
+    shell.appendChild(card);
+    rootEl.appendChild(shell);
+
+    userInput.focus();
+
+    let submitting = false;
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (submitting) return;
+      const username = userInput.value.trim();
+      const password = passInput.value;
+      if (!username || !password) {
+        errBanner.textContent = AUTH_COPY.emptyFields;
+        errBanner.hidden = false;
+        return;
+      }
+
+      submitting = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = AUTH_COPY.submitting;
+      errBanner.hidden = true;
+
+      try {
+        await api.login({ username, password });
+        const me = await api.getMe();
+        if (!me?.user) {
+          throw new Error(AUTH_COPY.invalidCredentials);
+        }
+        appStore.setUser(me.user);
+        if (me.relay) {
+          appStore.setRelayMeta(me.relay);
+        }
+        const targetHash = pendingPostLoginHash || window.location.hash || "#/chat";
+        pendingPostLoginHash = "";
+        await routeCurrentHash(targetHash);
+      } catch (err) {
+        const status = Number(err?.status || 0);
+        if (status === 401) {
+          errBanner.textContent = AUTH_COPY.invalidCredentials;
+        } else {
+          const translated = translateError(err, { role: "user" });
+          errBanner.textContent = translated.message || AUTH_COPY.invalidCredentials;
+        }
+        errBanner.hidden = false;
+        passInput.value = "";
+        passInput.focus();
+      } finally {
+        submitting = false;
+        submitBtn.disabled = false;
+        submitBtn.textContent = AUTH_COPY.submit;
+      }
+    });
+  }
+
+  async function ensureCanvasDrawer() {
+    if (canvasDrawer) return canvasDrawer;
+    const mod = await import("./features/canvas-drawer.js");
+    canvasDrawer = mod.createCanvasDrawer({
+      store: appStore,
+      drafts: draftStore,
+      overlays: overlayManager,
+      api,
+      renderMarkdown: (md, opts) => renderMarkdownPipeline(md, { streaming: false, ...opts }).html,
+      onReleaseTask: ({ cid }) => {
+        void taskPanel?.release?.({ cid, silent: true });
+      },
+      onSynced: (syncPayload) => {
+        handleCanvasSynced(syncPayload);
+      },
+      onClose: () => {
+        syncPanelHostVisibility();
+      },
+    });
+    if (dom?.canvasHostEl && dom?.workspaceSplitEl) {
+      canvasDrawer.mount(dom.canvasHostEl, dom.workspaceSplitEl);
+    }
+    return canvasDrawer;
+  }
+
+  async function ensurePersonalizationViews() {
+    if (personalizationViewsCtrl) return personalizationViewsCtrl;
+    const mod = await import("./features/personalization-views.js");
+    personalizationViewsCtrl = mod.createPersonalizationViews({
+      store: appStore,
+      overlays: overlayManager,
+      api,
+      autoLoad: false,
+      onStartGemChat: (payload) => {
+        startChatWithGem(payload);
+      },
+      onAttachNotebook: (payload) => {
+        handleNotebookAttached(payload);
+      },
+      onBack: () => {
+        activateView("chat");
+      },
+    });
+    if (dom?.personalizationHostEl) {
+      await personalizationViewsCtrl.mount(dom.personalizationHostEl);
+    }
+    return personalizationViewsCtrl;
+  }
+
+  async function ensureAdminConsole() {
+    if (adminConsoleCtrl) return adminConsoleCtrl;
+    const mod = await import("./features/admin-console.js");
+    adminConsoleCtrl = mod.createAdminConsole({
+      store: appStore,
+      overlays: overlayManager,
+      api,
+      onOpenRemoteLogin: ({ slotId, slotName } = {}) => {
+        openRemoteLoginPopup(slotId, slotName);
+      },
+      onUnauthorized: () => {
+        activateView("chat");
+      },
+      onBack: () => {
+        activateView("chat");
+      },
+    });
+    return adminConsoleCtrl;
+  }
+
+  let computerPopoverRefs = null;
+
+  function closeComputerPopover() {
+    if (computerPopoverRefs) {
+      computerPopoverRefs.backdrop?.remove?.();
+      computerPopoverRefs.popover?.remove?.();
+      computerPopoverRefs = null;
+    }
+    overlayManager.unregister(COMPUTER_POPOVER_OVERLAY_ID);
+  }
+
+  function openComputerPopover(anchorEl) {
+    if (computerPopoverRefs) {
+      closeComputerPopover();
+      return;
+    }
+    const backdrop = document.createElement("div");
+    backdrop.className = "gem-computer-popover-backdrop";
+    backdrop.addEventListener("click", () => {
+      closeComputerPopover();
+    });
+
+    const pop = document.createElement("div");
+    pop.className = "gem-computer-popover";
+    pop.setAttribute("role", "menu");
+
+    const itemBtn = document.createElement("button");
+    itemBtn.type = "button";
+    itemBtn.className = "gem-computer-popover-item";
+    itemBtn.setAttribute("role", "menuitem");
+    const ico = document.createElement("span");
+    ico.className = "gem-inline-ico";
+    setIconHtml(ico, Icons.monitor);
+    const lbl = document.createElement("span");
+    lbl.textContent = AUTH_COPY.viewRemoteBrowser;
+    itemBtn.appendChild(ico);
+    itemBtn.appendChild(lbl);
+    itemBtn.addEventListener("click", () => {
+      closeComputerPopover();
+      openTaskPanelForCurrentChat();
+    });
+    pop.appendChild(itemBtn);
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+
+    const rect = anchorEl?.getBoundingClientRect?.();
+    if (rect) {
+      const top = Math.max(12, Math.round(rect.bottom + 8));
+      const right = Math.max(12, Math.round(window.innerWidth - rect.right));
+      pop.style.top = `${top}px`;
+      pop.style.right = `${right}px`;
+    } else {
+      pop.style.top = "56px";
+      pop.style.right = "20px";
+    }
+
+    computerPopoverRefs = { backdrop, popover: pop };
+    overlayManager.register({
+      id: COMPUTER_POPOVER_OVERLAY_ID,
+      type: OVERLAY_TYPES.POPOVER,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl: backdrop,
+      onClose: () => {
+        if (computerPopoverRefs) {
+          computerPopoverRefs.backdrop?.remove?.();
+          computerPopoverRefs.popover?.remove?.();
+          computerPopoverRefs = null;
+        }
+      },
+    });
+  }
+
+  // ==================== REMOTE LOGIN STANDALONE VIEW ====================
+  async function mountRemoteLoginRoute(slotId, slotName = "") {
+    destroyWorkspaceShell();
+    destroyRemoteLoginMode({ stopRemote: false });
+
+    const cleanSlotId = String(slotId || "").trim();
+    const cleanSlotName = String(slotName || "").trim();
+    const user = appStore.getState().user;
+    if (!user) {
+      pendingPostLoginHash = buildRemoteLoginHash(cleanSlotId, cleanSlotName);
+      renderLoginScreen();
+      return;
+    }
+
+    currentMode = "remote-login";
+    rootEl.innerHTML = "";
+    const host = document.createElement("div");
+    host.className = "gem-remote-login-root";
+    rootEl.appendChild(host);
+
+    const mod = await import("./features/remote-login-view.js");
+    remoteLoginCtrl = mod.createRemoteLoginView({
+      slotId: cleanSlotId,
+      slotName: cleanSlotName,
+      store: appStore,
+      overlays: overlayManager,
+      api,
+      autoStart: true,
+      onUnauthorized: () => {
+        overlayManager.toast(AUTH_COPY.unauthorizedPage, { type: "error" });
+        if (!window.opener) {
+          window.location.hash = "#/chat";
+        }
+      },
+      onStop: () => {
+        if (window.opener && !window.opener.closed) {
+          window.close();
+        } else {
+          window.location.hash = "#/admin";
+        }
+      },
+    });
+    await remoteLoginCtrl.mount(host, { slotId: cleanSlotId, slotName: cleanSlotName });
+  }
+
+  // ==================== WORKSPACE SHELL ====================
+  function buildWorkspaceDom() {
+    rootEl.innerHTML = "";
+
+    const appShell = document.createElement("div");
+    appShell.className = "app-shell";
+
+    const sidebarHostEl = document.createElement("div");
+    sidebarHostEl.className = "gem-sidebar-host";
+
+    const mainStageEl = document.createElement("main");
+    mainStageEl.className = "main-stage";
+
+    const ambientGlowEl = document.createElement("div");
+    ambientGlowEl.className = "lm-glow";
+    mainStageEl.appendChild(ambientGlowEl);
+
+    // Mobile & compact header (<= 959px)
+    const mobileHeaderEl = document.createElement("header");
+    mobileHeaderEl.className = "mobile-header";
+
+    const mobileLeft = document.createElement("div");
+    mobileLeft.className = "mobile-hdr-left";
+
+    const mobileMenuBtn = document.createElement("button");
+    mobileMenuBtn.type = "button";
+    mobileMenuBtn.className = "mobile-hdr-btn";
+    mobileMenuBtn.setAttribute("aria-label", UI_COPY.nav.expandSidebar);
+    setIconHtml(mobileMenuBtn, Icons.hamburgerTwoLine);
+
+    const mobileTitleBtn = document.createElement("button");
+    mobileTitleBtn.type = "button";
+    mobileTitleBtn.className = "mobile-model-btn";
+    const mobileBrandSpan = document.createElement("span");
+    mobileBrandSpan.className = "gem-brand-word";
+    mobileBrandSpan.textContent = "Gemini";
+    const mobileModelSubWrap = document.createElement("span");
+    mobileModelSubWrap.className = "mobile-model-sub";
+    const mobileModelNameSpan = document.createElement("span");
+    mobileModelNameSpan.className = "mobile-model-name";
+    mobileModelNameSpan.textContent = "Neon";
+    const mobileModelCaretSpan = document.createElement("span");
+    mobileModelCaretSpan.className = "mobile-model-caret";
+    setIconHtml(mobileModelCaretSpan, Icons.chevronDown);
+    mobileModelSubWrap.appendChild(mobileModelNameSpan);
+    mobileModelSubWrap.appendChild(mobileModelCaretSpan);
+    mobileTitleBtn.appendChild(mobileBrandSpan);
+    mobileTitleBtn.appendChild(mobileModelSubWrap);
+
+    mobileLeft.appendChild(mobileMenuBtn);
+    mobileLeft.appendChild(mobileTitleBtn);
+
+    const mobileRight = document.createElement("div");
+    mobileRight.className = "mobile-hdr-right";
+
+    const mobileNewChatBtn = document.createElement("button");
+    mobileNewChatBtn.type = "button";
+    mobileNewChatBtn.className = "mobile-hdr-icon-btn";
+    mobileNewChatBtn.title = UI_COPY.nav.newChat;
+    mobileNewChatBtn.setAttribute("aria-label", UI_COPY.nav.newChat);
+    setIconHtml(mobileNewChatBtn, Icons.newChat);
+
+    const mobileTempBtn = document.createElement("button");
+    mobileTempBtn.type = "button";
+    mobileTempBtn.className = "mobile-hdr-icon-btn mobile-temp-btn";
+    mobileTempBtn.title = UI_COPY.nav.tempChat;
+    mobileTempBtn.setAttribute("aria-label", UI_COPY.nav.tempChat);
+    setIconHtml(mobileTempBtn, Icons.tempChat);
+    mobileTempBtn.addEventListener("click", () => {
+      const st = appStore.getState();
+      if (st.isTemporary) {
+        void sidebarCtrl?.exitTempChat?.({ reason: "header_toggle" });
+      } else {
+        void sidebarCtrl?.enterTempChat?.();
+      }
+    });
+
+    const mobileTaskBtn = document.createElement("button");
+    mobileTaskBtn.type = "button";
+    mobileTaskBtn.className = "mobile-hdr-icon-btn mobile-hdr-task-circle";
+    mobileTaskBtn.title = AUTH_COPY.openTaskScreen;
+    mobileTaskBtn.setAttribute("aria-label", AUTH_COPY.openTaskScreen);
+    mobileTaskBtn.hidden = true;
+    setIconHtml(mobileTaskBtn, Icons.monitor);
+
+    const mobileStepPillEl = document.createElement("span");
+    mobileStepPillEl.className = "hdr-status-pill mobile-step-pill";
+    mobileStepPillEl.hidden = true;
+
+    const mobileConvMenuBtn = document.createElement("button");
+    mobileConvMenuBtn.type = "button";
+    mobileConvMenuBtn.className = "mobile-hdr-icon-btn";
+    mobileConvMenuBtn.title = "对话操作";
+    mobileConvMenuBtn.setAttribute("aria-label", "对话操作");
+    mobileConvMenuBtn.hidden = true;
+    setIconHtml(mobileConvMenuBtn, Icons.dotsVertical);
+    mobileConvMenuBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const cid = appStore.getState().cid;
+      if (cid) {
+        sidebarCtrl?.openConversationMenu?.(cid, mobileConvMenuBtn);
+      }
+    });
+
+    const mobileAvatarBtn = document.createElement("button");
+    mobileAvatarBtn.type = "button";
+    mobileAvatarBtn.className = "mobile-avatar-ring-btn";
+    mobileAvatarBtn.title = "设置与账号";
+    mobileAvatarBtn.setAttribute("aria-label", "设置与账号");
+    const mobileAvatarInner = document.createElement("span");
+    mobileAvatarInner.className = "mobile-avatar-inner";
+    mobileAvatarInner.textContent = "G";
+    mobileAvatarBtn.appendChild(mobileAvatarInner);
+    mobileAvatarBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      sidebarCtrl?.openSettingsMenu?.(mobileAvatarBtn);
+    });
+
+    mobileRight.appendChild(mobileTempBtn);
+    mobileRight.appendChild(mobileNewChatBtn);
+    mobileRight.appendChild(mobileTaskBtn);
+    mobileRight.appendChild(mobileStepPillEl);
+    mobileRight.appendChild(mobileConvMenuBtn);
+    mobileRight.appendChild(mobileAvatarBtn);
+    mobileHeaderEl.appendChild(mobileLeft);
+    mobileHeaderEl.appendChild(mobileRight);
+    mainStageEl.appendChild(mobileHeaderEl);
+
+    // Desktop floating top-right utility bar
+    const desktopTopRightEl = document.createElement("div");
+    desktopTopRightEl.className = "desktop-top-right";
+
+    const desktopTaskBtn = document.createElement("button");
+    desktopTaskBtn.type = "button";
+    desktopTaskBtn.className = "top-pill-btn";
+    desktopTaskBtn.hidden = true;
+    const desktopTaskIco = document.createElement("span");
+    desktopTaskIco.className = "gem-inline-ico";
+    setIconHtml(desktopTaskIco, Icons.monitor);
+    const desktopTaskLbl = document.createElement("span");
+    desktopTaskLbl.textContent = AUTH_COPY.openTaskScreen;
+    desktopTaskBtn.appendChild(desktopTaskIco);
+    desktopTaskBtn.appendChild(desktopTaskLbl);
+
+    const desktopStepPillEl = document.createElement("span");
+    desktopStepPillEl.className = "top-pill-btn status-pill-ro";
+    desktopStepPillEl.hidden = true;
+
+    const desktopConvMenuBtn = document.createElement("button");
+    desktopConvMenuBtn.type = "button";
+    desktopConvMenuBtn.className = "top-icon-circle-btn";
+    desktopConvMenuBtn.title = "对话操作";
+    desktopConvMenuBtn.setAttribute("aria-label", "对话操作");
+    desktopConvMenuBtn.hidden = true;
+    setIconHtml(desktopConvMenuBtn, Icons.dotsVertical);
+    desktopConvMenuBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const cid = appStore.getState().cid;
+      if (cid) {
+        sidebarCtrl?.openConversationMenu?.(cid, desktopConvMenuBtn);
+      }
+    });
+
+    const desktopAdminBtn = document.createElement("button");
+    desktopAdminBtn.type = "button";
+    desktopAdminBtn.className = "top-pill-btn admin-pill-subtle";
+    desktopAdminBtn.hidden = true;
+    const desktopAdminIco = document.createElement("span");
+    desktopAdminIco.className = "gem-inline-ico";
+    setIconHtml(desktopAdminIco, Icons.shield);
+    const desktopAdminLbl = document.createElement("span");
+    desktopAdminLbl.textContent = UI_COPY.nav.adminConsole;
+    desktopAdminBtn.appendChild(desktopAdminIco);
+    desktopAdminBtn.appendChild(desktopAdminLbl);
+
+    const desktopTempBtn = document.createElement("button");
+    desktopTempBtn.type = "button";
+    desktopTempBtn.className = "top-icon-circle-btn";
+    desktopTempBtn.title = UI_COPY.nav.tempChat;
+    desktopTempBtn.setAttribute("aria-label", UI_COPY.nav.tempChat);
+    desktopTempBtn.setAttribute("data-top-action", "temp-chat");
+    setIconHtml(desktopTempBtn, Icons.tempChat);
+    desktopTempBtn.addEventListener("click", () => {
+      const st = appStore.getState();
+      if (st.isTemporary) {
+        void sidebarCtrl?.exitTempChat?.({ reason: "header_toggle" });
+      } else {
+        void sidebarCtrl?.enterTempChat?.();
+      }
+    });
+
+    desktopTopRightEl.appendChild(desktopTaskBtn);
+    desktopTopRightEl.appendChild(desktopStepPillEl);
+    desktopTopRightEl.appendChild(desktopConvMenuBtn);
+    desktopTopRightEl.appendChild(desktopTempBtn);
+    desktopTopRightEl.appendChild(desktopAdminBtn);
+
+    // Slot status warning banner (non-intrusive)
+    const slotBannerEl = document.createElement("div");
+    slotBannerEl.className = "gem-slot-banner";
+    slotBannerEl.hidden = true;
+    mainStageEl.appendChild(slotBannerEl);
+
+    // Temp chat privacy banner host (rendered by M12 sidebar)
+    const tempBannerHostEl = document.createElement("div");
+    tempBannerHostEl.className = "gem-temp-banner-host";
+    mainStageEl.appendChild(tempBannerHostEl);
+
+    // Chat workspace split container (Chat pane + Canvas/Task split pane)
+    const workspaceSplitEl = document.createElement("div");
+    workspaceSplitEl.className = "workspace-split";
+
+    const chatPaneEl = document.createElement("section");
+    chatPaneEl.className = "chat-pane is-empty";
+    chatPaneEl.appendChild(desktopTopRightEl);
+
+    // Zero-state hero (hidden once conversation has turns)
+    const zeroStateWrapEl = document.createElement("div");
+    zeroStateWrapEl.className = "zero-state-wrap";
+
+    const zeroSparkleEl = document.createElement("div");
+    zeroSparkleEl.className = "zero-sparkle-mobile";
+    zeroSparkleEl.innerHTML = geminiSparkleSvg(40);
+    zeroStateWrapEl.appendChild(zeroSparkleEl);
+
+    const zeroTitleEl = document.createElement("h1");
+    zeroTitleEl.className = "zero-title";
+    zeroTitleEl.textContent = UI_COPY.emptyStates.greeting;
+    zeroStateWrapEl.appendChild(zeroTitleEl);
+
+    const activeGemBadgeEl = document.createElement("div");
+    activeGemBadgeEl.className = "gem-active-gem-badge";
+    activeGemBadgeEl.hidden = true;
+    zeroStateWrapEl.appendChild(activeGemBadgeEl);
+
+    // Scrollable conversation thread
+    const threadScrollEl = document.createElement("div");
+    threadScrollEl.className = "gem-chat-scroll";
+    threadScrollEl.hidden = true;
+
+    const threadInnerEl = document.createElement("div");
+    threadInnerEl.className = "gem-chat-thread-inner";
+
+    const convLoadingEl = document.createElement("div");
+    convLoadingEl.className = "gem-chat-loading";
+    convLoadingEl.hidden = true;
+    convLoadingEl.textContent = AUTH_COPY.loadingConversation;
+
+    const turnsHostEl = document.createElement("div");
+    turnsHostEl.className = "gem-turns-host";
+
+    const chatErrorBarEl = document.createElement("div");
+    chatErrorBarEl.className = "gem-chat-error-bar";
+    chatErrorBarEl.hidden = true;
+
+    threadInnerEl.appendChild(convLoadingEl);
+    threadInnerEl.appendChild(turnsHostEl);
+    threadInnerEl.appendChild(chatErrorBarEl);
+    threadScrollEl.appendChild(threadInnerEl);
+
+    // Scroll to bottom floating button
+    const scrollBottomBtn = document.createElement("button");
+    scrollBottomBtn.type = "button";
+    scrollBottomBtn.className = "scroll-bottom-btn";
+    scrollBottomBtn.title = AUTH_COPY.scrollToBottom;
+    scrollBottomBtn.setAttribute("aria-label", AUTH_COPY.scrollToBottom);
+    setIconHtml(scrollBottomBtn, Icons.arrowDown);
+
+    const composerHostEl = document.createElement("div");
+    composerHostEl.className = "gem-composer-host";
+    composerHostEl.appendChild(scrollBottomBtn);
+
+    const composerMountEl = document.createElement("div");
+    composerMountEl.className = "gem-composer-mount";
+    composerHostEl.appendChild(composerMountEl);
+
+    const desktopSuggestionsEl = document.createElement("div");
+    desktopSuggestionsEl.className = "suggestions-list gem-zero-suggestions";
+    for (const sug of AUTH_COPY.desktopSuggestions) {
+      const sBtn = document.createElement("button");
+      sBtn.type = "button";
+      sBtn.className = "suggestion-row";
+      const sIco = document.createElement("span");
+      sIco.className = "gem-inline-ico";
+      setIconHtml(sIco, Icons[sug.icon] || Icons.sparkleOutline);
+      const sTxt = document.createElement("span");
+      sTxt.textContent = sug.label;
+      sBtn.appendChild(sIco);
+      sBtn.appendChild(sTxt);
+      sBtn.addEventListener("click", () => {
+        composerCtrl?.setText?.(sug.prompt, { syncDraft: true });
+        dom?.composerMountEl?.querySelector?.("textarea")?.focus?.();
+      });
+      desktopSuggestionsEl.appendChild(sBtn);
+    }
+    composerHostEl.appendChild(desktopSuggestionsEl);
+
+    const disclaimerEl = document.createElement("p");
+    disclaimerEl.className = "gem-chat-disclaimer";
+    disclaimerEl.textContent = "Gemini 是一款 AI 工具，可能会出错，请核实重要信息。";
+    composerHostEl.appendChild(disclaimerEl);
+
+    chatPaneEl.appendChild(zeroStateWrapEl);
+    chatPaneEl.appendChild(threadScrollEl);
+    chatPaneEl.appendChild(composerHostEl);
+
+    // Split panel hosts (Canvas & Task Panel are strictly mutually exclusive)
+    const canvasHostEl = document.createElement("div");
+    canvasHostEl.className = "gem-split-panel-slot gem-canvas-host";
+    canvasHostEl.hidden = true;
+
+    const taskHostEl = document.createElement("div");
+    taskHostEl.className = "gem-split-panel-slot gem-task-host";
+    taskHostEl.hidden = true;
+
+    workspaceSplitEl.appendChild(chatPaneEl);
+    workspaceSplitEl.appendChild(canvasHostEl);
+    workspaceSplitEl.appendChild(taskHostEl);
+    mainStageEl.appendChild(workspaceSplitEl);
+
+    // Full-page view hosts for Secondary Views, Personalization Views, and Admin Console
+    const secondaryHostEl = document.createElement("section");
+    secondaryHostEl.className = "gem-view-host";
+    secondaryHostEl.hidden = true;
+
+    const personalizationHostEl = document.createElement("section");
+    personalizationHostEl.className = "gem-view-host";
+    personalizationHostEl.hidden = true;
+
+    const adminHostEl = document.createElement("section");
+    adminHostEl.className = "gem-view-host";
+    adminHostEl.hidden = true;
+
+    mainStageEl.appendChild(secondaryHostEl);
+    mainStageEl.appendChild(personalizationHostEl);
+    mainStageEl.appendChild(adminHostEl);
+
+    appShell.appendChild(sidebarHostEl);
+    appShell.appendChild(mainStageEl);
+    rootEl.appendChild(appShell);
+
+    // Scroll tracking for scroll-to-bottom button
+    threadScrollEl.addEventListener("scroll", () => {
+      const dist = threadScrollEl.scrollHeight - threadScrollEl.scrollTop - threadScrollEl.clientHeight;
+      scrollBottomBtn.classList.toggle("visible", dist > 180);
+    });
+    scrollBottomBtn.addEventListener("click", () => {
+      threadScrollEl.scrollTo({ top: threadScrollEl.scrollHeight, behavior: "smooth" });
+    });
+
+    // Header actions
+    mobileMenuBtn.addEventListener("click", () => {
+      sidebarCtrl?.setMobileDrawerOpen?.(true);
+    });
+    mobileTitleBtn.addEventListener("click", () => {
+      const st = appStore.getState();
+      if (st.view === "chat" || st.view === "images") {
+        composerCtrl?.openModelMenu?.(mobileTitleBtn);
+      } else {
+        activateView("chat");
+      }
+    });
+    mobileNewChatBtn.addEventListener("click", () => {
+      sidebarCtrl?.startNewChat?.();
+    });
+    const toggleTaskPanelHandler = (ev) => {
+      ev?.stopPropagation?.();
+      const st = appStore.getState();
+      if (st.taskPanelState.open) {
+        closeComputerPopover();
+        taskPanel?.close?.();
+      } else {
+        openComputerPopover(ev?.currentTarget || desktopTaskBtn);
+      }
+    };
+    desktopTaskBtn.addEventListener("click", toggleTaskPanelHandler);
+    mobileTaskBtn.addEventListener("click", toggleTaskPanelHandler);
+    desktopAdminBtn.addEventListener("click", () => {
+      const st = appStore.getState();
+      if (st.role === "admin") {
+        activateView(st.view === "admin" ? "chat" : "admin");
+      }
+    });
+
+    return {
+      appShell,
+      sidebarHostEl,
+      mainStageEl,
+      ambientGlowEl,
+      mobileTitleBtn,
+      mobileBrandSpan,
+      mobileModelSubWrap,
+      mobileModelNameSpan,
+      mobileTempBtn,
+      mobileNewChatBtn,
+      mobileTaskBtn,
+      mobileStepPillEl,
+      mobileConvMenuBtn,
+      mobileAvatarBtn,
+      mobileAvatarInner,
+      desktopTopRightEl,
+      desktopTaskBtn,
+      desktopStepPillEl,
+      desktopConvMenuBtn,
+      desktopTempBtn,
+      desktopAdminBtn,
+      desktopSuggestionsEl,
+      slotBannerEl,
+      tempBannerHostEl,
+      workspaceSplitEl,
+      chatPaneEl,
+      zeroStateWrapEl,
+      zeroTitleEl,
+      activeGemBadgeEl,
+      threadScrollEl,
+      convLoadingEl,
+      turnsHostEl,
+      chatErrorBarEl,
+      composerHostEl,
+      composerMountEl,
+      canvasHostEl,
+      taskHostEl,
+      secondaryHostEl,
+      personalizationHostEl,
+      adminHostEl,
+    };
+  }
+
+  function scrollChatToBottom({ force = false } = {}) {
+    if (!dom?.threadScrollEl) return;
+    const el = dom.threadScrollEl;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (force || dist < 160) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+
+  function renderChatErrorBar() {
+    if (!dom?.chatErrorBarEl) return;
+    const bar = dom.chatErrorBarEl;
+    bar.innerHTML = "";
+    if (!chatErrorState) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const msg = document.createElement("span");
+    msg.className = "gem-chat-error-text";
+    msg.textContent = chatErrorState.message;
+    bar.appendChild(msg);
+
+    if (chatErrorState.canRetry && typeof chatErrorState.retryAction === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "gem-chat-error-retry";
+      btn.textContent = UI_COPY.feedback.clickToRetry;
+      btn.addEventListener("click", () => {
+        const fn = chatErrorState?.retryAction;
+        chatErrorState = null;
+        renderChatErrorBar();
+        fn?.();
+      });
+      bar.appendChild(btn);
+    }
+  }
+
+  function renderSlotStatusBanner(state) {
+    if (!dom?.slotBannerEl) return;
+    const el = dom.slotBannerEl;
+    el.innerHTML = "";
+
+    const slotStatus = state?.slotStatus;
+    const isAdmin = state?.role === "admin";
+    const needsAuth =
+      slotStatus &&
+      (slotStatus.googleSignedIn === false || slotStatus.health?.googleSignedIn === false);
+    const proxyDown = state?.relay?.proxyReachable === false;
+
+    if (!needsAuth && !proxyDown) {
+      el.hidden = true;
+      return;
+    }
+
+    el.hidden = false;
+    const text = document.createElement("span");
+    text.textContent = needsAuth
+      ? AUTH_COPY.slotNeedLoginHint
+      : isAdmin
+        ? UI_COPY.admin.proxy10808Abnormal
+        : UI_COPY.feedback.serviceUnavailable;
+    el.appendChild(text);
+
+    if (isAdmin && state.view !== "admin") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "gem-slot-banner-btn";
+      btn.textContent = AUTH_COPY.slotNeedLoginAdminAction;
+      btn.addEventListener("click", () => activateView("admin"));
+      el.appendChild(btn);
+    }
+  }
+
+  function renderActiveGemBadge(state) {
+    if (!dom?.activeGemBadgeEl) return;
+    const el = dom.activeGemBadgeEl;
+    el.innerHTML = "";
+    if (!state?.activeGemId) {
+      activeGemName = "";
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    const label = document.createElement("span");
+    label.textContent = `${AUTH_COPY.usingGemPrefix}${activeGemName || state.activeGemId}`;
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "gem-active-gem-clear";
+    clearBtn.title = AUTH_COPY.clearGem;
+    clearBtn.setAttribute("aria-label", AUTH_COPY.clearGem);
+    setIconHtml(clearBtn, Icons.close);
+    clearBtn.addEventListener("click", () => {
+      activeGemName = "";
+      appStore.setActiveGem(null);
+    });
+    el.appendChild(label);
+    el.appendChild(clearBtn);
+  }
+
+  function syncPanelHostVisibility() {
+    if (!dom) return;
+    const st = appStore.getState();
+    const canvasOpen = Boolean(st.canvasState?.open);
+    const taskOpen = Boolean(st.taskPanelState?.open);
+    dom.canvasHostEl.hidden = !canvasOpen;
+    dom.taskHostEl.hidden = !taskOpen;
+    dom.workspaceSplitEl.classList.toggle("has-canvas", canvasOpen);
+    dom.workspaceSplitEl.classList.toggle("has-remote-browser", taskOpen);
+  }
+
+  function computeAwaitingConfirmation(turnsList = []) {
+    if (!Array.isArray(turnsList) || turnsList.length === 0) return false;
+    const lastTurn = turnsList[turnsList.length - 1];
+    return Boolean(
+      lastTurn?.actionConfirmation &&
+        (lastTurn.actionConfirmation.status === "pending" ||
+          lastTurn.actionConfirmation.status === "executing"),
+    );
+  }
+
+  function syncChatEmptyState(turns = null) {
+    if (!dom) return;
+    const st = appStore.getState();
+    const list = Array.isArray(turns) ? turns : (turnRenderer?.getTurns?.() || []);
+    const hasMessages = list.length > 0 || convLoading || Boolean(chatErrorState);
+    const mode = st.mode === "task" ? "task" : "chat";
+    const awaitingConf = computeAwaitingConfirmation(list) || Boolean(activeConvTaskMeta?.pendingConfirmation);
+    dom.chatPaneEl.setAttribute("data-mode", mode);
+    dom.chatPaneEl.classList.toggle("has-messages", hasMessages);
+    dom.chatPaneEl.classList.toggle("is-empty", !hasMessages);
+    dom.zeroStateWrapEl.hidden = hasMessages;
+    if (dom.zeroTitleEl) {
+      dom.zeroTitleEl.textContent = mode === "task" ? AUTH_COPY.taskGreeting : AUTH_COPY.chatGreeting;
+    }
+    dom.threadScrollEl.hidden = !hasMessages;
+    dom.convLoadingEl.hidden = !convLoading;
+    if (dom.desktopSuggestionsEl) {
+      dom.desktopSuggestionsEl.hidden = hasMessages || mode !== "task";
+    }
+    composerCtrl?.setHasMessages?.(hasMessages);
+    composerCtrl?.setAwaitingConfirmation?.(awaitingConf);
+  }
+
+  function syncMobileAvatar(state) {
+    if (!dom?.mobileAvatarInner) return;
+    const avatarUrl = String(
+      state?.slotStatus?.googleAvatarStreamUrl ||
+        state?.slotStatus?.health?.googleAvatarStreamUrl ||
+        "",
+    ).trim();
+    const displayName = String(
+      state?.slotStatus?.googleDisplayName ||
+        state?.slotStatus?.health?.googleDisplayName ||
+        state?.user?.username ||
+        "G",
+    ).trim();
+    const initial = (displayName[0] || "G").toUpperCase();
+
+    if (avatarUrl && avatarUrl !== lastRenderedMobileAvatarUrl) {
+      lastRenderedMobileAvatarUrl = avatarUrl;
+      dom.mobileAvatarInner.innerHTML = "";
+      const img = document.createElement("img");
+      img.src = avatarUrl;
+      img.alt = "";
+      img.addEventListener("error", () => {
+        lastRenderedMobileAvatarUrl = "";
+        if (dom?.mobileAvatarInner) {
+          dom.mobileAvatarInner.innerHTML = "";
+          dom.mobileAvatarInner.textContent = initial;
+        }
+      });
+      dom.mobileAvatarInner.appendChild(img);
+    } else if (!avatarUrl) {
+      lastRenderedMobileAvatarUrl = "";
+      dom.mobileAvatarInner.innerHTML = "";
+      dom.mobileAvatarInner.textContent = initial;
+    }
+  }
+
+  function syncViewVisibility(state) {
+    if (!dom) return;
+    const view = state.view || "chat";
+    const isChat = view === "chat";
+    const isImages = view === "images";
+    const isLibrary = view === "library";
+    const hasCid = Boolean(state.cid && !state.isTemporary);
+    const currentTurns = turnRenderer?.getTurns?.() || [];
+    const hasActiveThread = currentTurns.length > 0 || hasCid || Boolean(state.activeStream?.active);
+    const isSecondary = SECONDARY_VIEWS.includes(view);
+    const isPersonal = PERSONALIZATION_VIEWS.includes(view);
+    const isAdminView = view === "admin";
+    const mode = state.mode === "task" ? "task" : "chat";
+
+    dom.workspaceSplitEl.hidden = !isChat;
+    dom.secondaryHostEl.hidden = !isSecondary;
+    dom.personalizationHostEl.hidden = !isPersonal;
+    dom.adminHostEl.hidden = !isAdminView;
+
+    if (dom.chatPaneEl) {
+      dom.chatPaneEl.setAttribute("data-mode", mode);
+    }
+    if (dom.zeroTitleEl) {
+      dom.zeroTitleEl.textContent = mode === "task" ? AUTH_COPY.taskGreeting : AUTH_COPY.chatGreeting;
+    }
+    if (dom.desktopSuggestionsEl) {
+      const hasMessages = currentTurns.length > 0 || convLoading || Boolean(chatErrorState);
+      dom.desktopSuggestionsEl.hidden = hasMessages || mode !== "task";
+    }
+
+    // 1:1 复刻官网移动端顶栏：Chat 与 Images 均显示 Gemini <Model> ⌄，Library 仅显示 Gemini
+    if (isChat || isImages || isLibrary) {
+      dom.mobileBrandSpan.textContent = "Gemini";
+    } else {
+      dom.mobileBrandSpan.textContent = VIEW_TITLE_MAP[view] || "Gemini";
+    }
+    if (dom.mobileModelSubWrap && dom.mobileModelNameSpan) {
+      const availableModels = resolveAvailableModels(state.models, state.mode);
+      const activeModel =
+        availableModels.find((m) => m.id === state.model) ||
+        availableModels.find((m) => m.id === "neon") ||
+        availableModels[0] ||
+        null;
+      dom.mobileModelNameSpan.textContent = activeModel?.triggerLabel || "Neon";
+      dom.mobileModelSubWrap.hidden = !(isChat || isImages);
+    }
+
+    syncMobileAvatar(state);
+
+    // 1:1 复刻官网：零态（无论 Chat 还是 Task）绝不显示 [Computer] 与 [Getting started] 胶囊！
+    // 仅在已有对话或正在运行的 Task 轮次中按真实状态展示 [Computer] 与进度胶囊。
+    const hasComputerUse = Boolean(activeConvTaskMeta?.hasComputerUse);
+    const stepText = hasActiveThread ? String(activeConvTaskMeta?.planStatusText || "").trim() : "";
+    const showTaskShortcut =
+      isChat && hasActiveThread && (Boolean(state.taskPanelState?.open) || hasComputerUse);
+    const showTempShortcut = isChat && (!hasActiveThread || Boolean(state.isTemporary));
+
+    // Desktop top-right controls
+    dom.desktopTaskBtn.hidden = !showTaskShortcut;
+    if (dom.desktopStepPillEl) {
+      dom.desktopStepPillEl.textContent = stepText;
+      dom.desktopStepPillEl.hidden = !isChat || !hasActiveThread || !stepText;
+    }
+    if (dom.desktopConvMenuBtn) {
+      dom.desktopConvMenuBtn.hidden = !isChat || !hasActiveThread;
+    }
+    dom.desktopTempBtn.hidden = !showTempShortcut;
+    dom.desktopTempBtn.classList.toggle("is-active", Boolean(state.isTemporary));
+    dom.desktopAdminBtn.hidden = true;
+    dom.desktopTopRightEl.hidden =
+      dom.desktopTaskBtn.hidden &&
+      Boolean(dom.desktopStepPillEl?.hidden) &&
+      Boolean(dom.desktopConvMenuBtn?.hidden) &&
+      dom.desktopTempBtn.hidden;
+
+    // Mobile header right controls (Images/Library 顶部右侧完全留白 1:1 复刻官网)
+    const hideMobileRightOnCleanViews = isImages || isLibrary;
+    if (dom.mobileTempBtn) {
+      dom.mobileTempBtn.hidden = hideMobileRightOnCleanViews || !showTempShortcut;
+      dom.mobileTempBtn.classList.toggle("is-active", Boolean(state.isTemporary));
+    }
+    if (dom.mobileNewChatBtn) {
+      dom.mobileNewChatBtn.hidden = hideMobileRightOnCleanViews || (isChat && !hasActiveThread);
+    }
+    dom.mobileTaskBtn.hidden = hideMobileRightOnCleanViews || !showTaskShortcut;
+    if (dom.mobileStepPillEl) {
+      dom.mobileStepPillEl.textContent = stepText;
+      dom.mobileStepPillEl.hidden = hideMobileRightOnCleanViews || !isChat || !hasActiveThread || !stepText;
+    }
+    if (dom.mobileConvMenuBtn) {
+      dom.mobileConvMenuBtn.hidden = hideMobileRightOnCleanViews || !isChat || !hasActiveThread;
+    }
+    if (dom.mobileAvatarBtn) {
+      dom.mobileAvatarBtn.hidden = hideMobileRightOnCleanViews || (isChat && hasActiveThread);
+    }
+
+    dom.ambientGlowEl.classList.toggle("mode-task", state.mode === "task");
+    dom.ambientGlowEl.classList.toggle("view-flat", !isChat && view !== "daily-brief");
+
+    renderActiveGemBadge(state);
+    renderSlotStatusBanner(state);
+    syncPanelHostVisibility();
+  }
+
+  function openTaskPanelForCurrentChat(cidOverride = "") {
+    if (!taskPanel) return;
+    const st = appStore.getState();
+    const targetCid = String(cidOverride || st.cid || "").trim();
+    taskPanel.open({ cid: targetCid });
+    syncPanelHostVisibility();
+  }
+
+  async function openCanvasInDrawer(canvasPayload = {}) {
+    const drawer = await ensureCanvasDrawer();
+    if (!drawer) return;
+    const st = appStore.getState();
+    await drawer.open(canvasPayload, {
+      cid: canvasPayload?.cid || st.cid || "",
+      isTemporary: Boolean(st.isTemporary),
+    });
+    syncPanelHostVisibility();
+  }
+
+  async function openCanvasFromLibrary(arg = {}) {
+    const item = arg?.canvas || arg?.item || arg || {};
+    const cid = String(arg?.cid || item?.cid || "").trim();
+    if (cid) {
+      await openConversation(cid);
+    } else {
+      activateView("chat");
+    }
+    openCanvasInDrawer({
+      canvasId: item.canvasId || item.id || `canvas_${Date.now()}`,
+      title: item.title || UI_COPY.canvasMedia.openCanvas,
+      language: item.language || "",
+      kind: item.kind || "document",
+      content: item.content || "",
+      isInteractive: Boolean(item.isInteractive),
+      cid,
+    });
+  }
+
+  function remixMediaInImagesStudio(mediaItem) {
+    if (!mediaItem) return;
+    activateView("images", { referenceImage: mediaItem });
+  }
+
+  function startChatWithGem(arg) {
+    if (!arg) return;
+    const gem = arg?.gem || arg;
+    const gemId = arg?.gemId || gem?.id || gem?.gemId || null;
+    const gemName = gem?.name || gem?.title || "";
+    activeGemName = String(gemName || "").trim();
+    appStore.setActiveGem(gemId);
+    resetToNewChat({ isTemporary: false, tempId: null, keepGem: true });
+    activateView("chat");
+  }
+
+  function handleNotebookAttached(arg = {}) {
+    const cid = String(arg?.cid || "").trim();
+    if (cid && cid !== appStore.getState().cid) {
+      void openConversation(cid);
+    } else {
+      activateView("chat");
+    }
+  }
+
+  function openRemoteLoginPopup(slotId, slotName = "") {
+    const cleanSlotId = String(slotId || "").trim();
+    if (!cleanSlotId) return;
+    const cleanSlotName = String(slotName || "").trim();
+    const targetHash = buildRemoteLoginHash(cleanSlotId, cleanSlotName);
+    const url = `${window.location.origin}${window.location.pathname}${targetHash}`;
+    const popup = window.open(url, `gemini_remote_login_${cleanSlotId}`, "width=1120,height=800,resizable=yes");
+    if (!popup) {
+      if (window.location.hash === targetHash) {
+        void mountRemoteLoginRoute(cleanSlotId, cleanSlotName);
+      } else {
+        window.location.hash = targetHash;
+      }
+    }
+  }
+
+  function resetToNewChat({ isTemporary = false, tempId = null, keepGem = false } = {}) {
+    abortActiveChatStreamOnly();
+    abortConvLoad();
+    activeConvTaskMeta = null;
+    chatErrorState = null;
+    lastFailedSubmitPayload = null;
+    if (!keepGem) {
+      activeGemName = "";
+      appStore.setActiveGem(null);
+    }
+    if (autoImageToolActive) {
+      autoImageToolActive = false;
+      appStore.setTools(appStore.getState().tools.filter((t) => t !== "image_gen"));
+    }
+    appStore.startNewConversation({ temporary: isTemporary, tempId });
+    const effectiveTempId = appStore.getState().tempId;
+    turnRenderer?.setConversation?.({
+      cid: isTemporary ? (effectiveTempId || "") : "",
+      isTemporary,
+      turns: [],
+    });
+    composerCtrl?.syncFromConversation?.({
+      cid: isTemporary ? (effectiveTempId || "") : "",
+      isTemporary,
+      tempId: effectiveTempId,
+    });
+    renderChatErrorBar();
+    syncChatEmptyState([]);
+    syncViewVisibility(appStore.getState());
+    updateHashSilently("#/chat");
+  }
+
+  async function openConversation(cid) {
+    const cleanCid = String(cid || "").trim();
+    if (!cleanCid) {
+      resetToNewChat();
+      return;
+    }
+
+    abortActiveChatStreamOnly();
+    abortConvLoad();
+    activeConvTaskMeta = null;
+    chatErrorState = null;
+    lastFailedSubmitPayload = null;
+
+    const myEpoch = ++convLoadEpoch;
+    const ctrl = new AbortController();
+    convLoadController = ctrl;
+    convLoading = true;
+
+    appStore.setView("chat");
+    appStore.setActiveConversation(cleanCid, { isTemporary: false, tempId: null });
+    updateHashSilently(buildAppHash("chat", cleanCid));
+    turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns: [] });
+    composerCtrl?.syncFromConversation?.({ cid: cleanCid, isTemporary: false, tempId: null });
+    renderChatErrorBar();
+    syncChatEmptyState([]);
+    syncViewVisibility(appStore.getState());
+
+    try {
+      const data = await api.getConversation(cleanCid);
+      if (myEpoch !== convLoadEpoch || ctrl.signal.aborted) return;
+      const turns = Array.isArray(data?.turns) ? data.turns : [];
+      const rawTaskMeta =
+        data?.taskMeta && typeof data.taskMeta === "object" ? { ...data.taskMeta } : {};
+      const lastGoalLabel =
+        [...turns]
+          .reverse()
+          .find((t) => t?.role === "model" && t?.goalStatus?.label)?.goalStatus?.label || "";
+      const hasTaskSteps = turns.some(
+        (t) => t?.role === "model" && Array.isArray(t?.thinking?.steps) && t.thinking.steps.length > 0,
+      );
+      const hasComputerUse = Boolean(rawTaskMeta.hasComputerUse || hasTaskSteps || lastGoalLabel);
+      const planStatusText = String(rawTaskMeta.planStatusText || lastGoalLabel || "").trim();
+      activeConvTaskMeta =
+        hasComputerUse || planStatusText || rawTaskMeta.pendingConfirmation
+          ? { ...rawTaskMeta, hasComputerUse, planStatusText }
+          : null;
+      appStore.recordOwnedCid?.(cleanCid);
+      convLoading = false;
+      const hasGeneratedImages = turns.some(
+        (t) =>
+          t?.role === "model" &&
+          Array.isArray(t?.media) &&
+          t.media.some(
+            (m) =>
+              m?.kind === "image" &&
+              (Boolean(m?.prompt) || Number(m?.width) >= 128),
+          ),
+      );
+      const isMobileViewport = typeof window !== "undefined" && Number(window.innerWidth) <= 768;
+      if (hasGeneratedImages && !isMobileViewport) {
+        if (!appStore.getState().tools.includes("image_gen")) {
+          autoImageToolActive = true;
+          appStore.setTools(["image_gen"]);
+        }
+      } else if (autoImageToolActive) {
+        autoImageToolActive = false;
+        appStore.setTools(appStore.getState().tools.filter((t) => t !== "image_gen"));
+      }
+      appStore.setActiveTurns(turns);
+      turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns });
+      syncChatEmptyState(turns);
+      syncViewVisibility(appStore.getState());
+      scrollChatToBottom({ force: true });
+    } catch (err) {
+      if (myEpoch !== convLoadEpoch || ctrl.signal.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR" || err?.cancelled) return;
+      convLoading = false;
+      if (Number(err?.status) === 403 || String(err?.code || "").toUpperCase() === "FORBIDDEN") {
+        appStore.removeOwnedCid?.(cleanCid);
+        overlayManager.toast(AUTH_COPY.conversationNoAccess, { type: "error" });
+        resetToNewChat();
+        return;
+      }
+      const translated = translateError(err, { role: appStore.getState().role });
+      chatErrorState = {
+        message: translated.message,
+        canRetry: true,
+        retryAction: () => {
+          void openConversation(cleanCid);
+        },
+      };
+      renderChatErrorBar();
+      syncChatEmptyState();
+    } finally {
+      if (convLoadController === ctrl) {
+        convLoadController = null;
+      }
+    }
+  }
+
+  function activateView(rawView, params = {}) {
+    const view = rawView === "personalization" ? "saved-info" : rawView;
+    const st = appStore.getState();
+
+    if (view === "admin" && st.role !== "admin") {
+      overlayManager.toast(AUTH_COPY.unauthorizedPage, { type: "error" });
+      appStore.setView("chat");
+      updateHashSilently("#/chat");
+      return;
+    }
+
+    if (view !== "chat") {
+      taskPanel?.handleRouteLeave?.();
+    }
+
+    appStore.setView(view, params);
+    updateHashSilently(buildAppHash(view, view === "chat" ? appStore.getState().cid : ""));
+
+    if (SECONDARY_VIEWS.includes(view)) {
+      void secondaryViewsCtrl?.setView?.(view, params);
+      if (view === "library") {
+        void secondaryViewsCtrl?.loadLibrary?.();
+      } else if (view === "images") {
+        void secondaryViewsCtrl?.loadImagesStudio?.();
+      } else if (view === "scheduled") {
+        void secondaryViewsCtrl?.loadScheduledTasks?.();
+      } else if (view === "daily-brief") {
+        void secondaryViewsCtrl?.loadDailyBrief?.();
+      }
+    } else if (PERSONALIZATION_VIEWS.includes(view)) {
+      void ensurePersonalizationViews().then((ctrl) => {
+        if (!ctrl || appStore.getState().view !== view) return;
+        void ctrl.setView?.(view);
+        if (view === "gems") {
+          void ctrl.loadGems?.();
+        } else if (view === "saved-info") {
+          void ctrl.loadSavedInfo?.();
+        } else if (view === "extensions") {
+          void ctrl.loadExtensions?.();
+        } else if (view === "notebooks") {
+          void ctrl.loadNotebooks?.();
+        }
+      });
+    } else if (view === "admin") {
+      void ensureAdminConsole().then((ctrl) => {
+        if (!ctrl || appStore.getState().view !== "admin") return;
+        void ctrl.mount?.(dom.adminHostEl);
+      });
+    }
+
+    syncViewVisibility(appStore.getState());
+  }
+
+  // ==================== CHAT STREAMING ====================
+  async function handleChatSubmit(payload) {
+    if (!payload || !turnRenderer) return false;
+    const st = appStore.getState();
+    if (st.activeStream?.active) return false;
+
+    // Cancel any in-flight conversation load so it can never overwrite the newly submitted turn
+    abortConvLoad();
+
+    const userId = String(st.user?.id || "").trim();
+    const requestId = String(payload.requestId || generateRequestId()).trim();
+    const isTemporary = Boolean(payload.temporary || st.isTemporary);
+    const initialCid = String(payload.cid || st.cid || "").trim();
+
+    chatErrorState = null;
+    lastFailedSubmitPayload = { ...payload, requestId };
+    renderChatErrorBar();
+
+    const prevTurns = turnRenderer.getTurns();
+    const nextUserIndex =
+      prevTurns.length > 0 ? Math.max(...prevTurns.map((t) => Number(t.turnIndex) || 0)) + 1 : 0;
+    const modelTurnIndex = nextUserIndex + 1;
+
+    const previewById = new Map(
+      (Array.isArray(payload.attachmentsPreview) ? payload.attachmentsPreview : []).map((a) => [
+        String(a?.uploadId || ""),
+        a,
+      ]),
+    );
+    const userTurn = {
+      turnIndex: nextUserIndex,
+      role: "user",
+      markdown: String(payload.prompt || ""),
+      userAttachments: Array.isArray(payload.uploads)
+        ? payload.uploads.map((u) => {
+            const previewMeta = previewById.get(String(u.uploadId || "")) || null;
+            return {
+              mediaId: u.uploadId || "",
+              kind: String(u.mimeType || "").startsWith("image/") ? "image" : "file",
+              name: u.name || "附件",
+              mimeType: u.mimeType || "application/octet-stream",
+              size: Number(u.size) || null,
+              streamUrl: "",
+              previewUrl: previewMeta?.previewUrl || "",
+            };
+          })
+        : [],
+      turnActions: { canEdit: !isTemporary },
+    };
+
+    const isTaskSubmit = payload.mode === "task";
+    if (isTaskSubmit) {
+      activeConvTaskMeta = {
+        ...(activeConvTaskMeta || {}),
+        hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse),
+        planStatusText: activeConvTaskMeta?.planStatusText || "Getting started",
+      };
+    }
+
+    const optimisticModelTurn = {
+      turnIndex: modelTurnIndex,
+      role: "model",
+      markdown: "",
+      isStreaming: true,
+      stopped: false,
+      thinking: isTaskSubmit
+        ? { title: "Thinking it through...", text: "", steps: [], durationSec: 0, isThinking: true }
+        : { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
+      citations: [],
+      richCards: [],
+      media: [],
+      canvases: [],
+      turnActions: { canRedo: true, canModify: true, canShare: true, canListen: true },
+    };
+
+    const nextTurns = [...prevTurns, userTurn, optimisticModelTurn];
+    turnRenderer.setTurns(nextTurns, { cid: initialCid });
+    appStore.setActiveTurns(nextTurns);
+    syncChatEmptyState(nextTurns);
+    syncViewVisibility(appStore.getState());
+    scrollChatToBottom({ force: true });
+
+    appStore.beginStream({
+      userId,
+      cid: initialCid,
+      requestId,
+      statusText: UI_COPY.streaming.generatingReply,
+    });
+
+    let currentStreamCid = initialCid;
+    const chatImgAspectRatio = String(payload.imageAspectRatio || payload.imageOptions?.aspectRatio || "").trim();
+    const rawChatImgFmt = String(payload.imageFormat || payload.imageOptions?.format || "").trim().toLowerCase();
+    const chatImgFormat = rawChatImgFmt === "gif" ? "GIF" : rawChatImgFmt === "image" ? "Image" : rawChatImgFmt;
+
+    const streamFn = payload.useStudioImageEndpoint
+      ? (opts) =>
+          api.generateStudioImage(
+            {
+              ...(payload.studioPayload || {}),
+              requestId,
+              ...(initialCid ? { cid: initialCid } : {}),
+            },
+            opts,
+          )
+      : (opts) =>
+          api.streamChat(
+            {
+              ...payload,
+              cid: initialCid,
+              requestId,
+              temporary: isTemporary,
+              ...(chatImgAspectRatio ? { imageAspectRatio: chatImgAspectRatio } : {}),
+              ...(chatImgFormat ? { imageFormat: chatImgFormat } : {}),
+            },
+            opts,
+          );
+
+    const streamHandle = streamFn({
+      validateEvent: (data) => {
+          // 首次新建会话返回服务端真实 cid 时，先执行原子认领再放行三元组校验
+          if (!currentStreamCid && data?.cid) {
+            const adopted = appStore.adoptActiveStreamCid(data.userId || userId, data.cid, data.requestId || requestId);
+            if (adopted) {
+              currentStreamCid = String(data.cid).trim();
+              if (!isTemporary) {
+                appStore.recordOwnedCid?.(currentStreamCid);
+              }
+              if (activeChatStream && activeChatStream.requestId === requestId) {
+                activeChatStream.cid = currentStreamCid;
+              }
+              composerCtrl?.migrateNewDraftToCid?.(currentStreamCid);
+              turnRenderer?.setTurns?.(turnRenderer.getTurns(), { cid: currentStreamCid });
+              if (!isTemporary) {
+                updateHashSilently(buildAppHash("chat", currentStreamCid));
+              }
+            }
+          }
+          return appStore.isActiveStreamValid(data?.userId, data?.cid, data?.requestId);
+        },
+        onEvent: (frame) => {
+          const ev = String(frame?.event || "").toLowerCase();
+          const data = frame?.data && typeof frame.data === "object" ? frame.data : {};
+          if (ev === "queue") {
+            const pos = Number(data?.position ?? data?.aheadCount ?? 0);
+            const ahead = Number(data?.aheadCount ?? data?.position ?? 0);
+            if (pos <= 0 && ahead <= 0) {
+              appStore.clearQueueState();
+              return;
+            }
+            appStore.setQueueState({
+              userId: data?.userId || userId,
+              cid: data?.cid || currentStreamCid,
+              requestId: data?.requestId || requestId,
+              position: pos,
+              aheadCount: ahead,
+            });
+            return;
+          }
+
+          appStore.clearQueueState();
+
+          if (ev === "status") {
+            const phase = String(data?.phase || "streaming");
+            appStore.updateStreamPhase(phase, String(data?.statusText || data?.message || ""));
+            const nextBadge = String(data?.taskProgressBadge || "").trim();
+            const hasComp = Boolean(data?.hasComputer || data?.remoteBrowserOpen);
+            if (nextBadge || hasComp) {
+              activeConvTaskMeta = {
+                ...(activeConvTaskMeta || {}),
+                hasComputerUse: Boolean(hasComp || activeConvTaskMeta?.hasComputerUse),
+                planStatusText: nextBadge || activeConvTaskMeta?.planStatusText || "",
+              };
+              syncViewVisibility(appStore.getState());
+            }
+          }
+
+          if (ev === "error") {
+            const rawServerMsg = String(data?.message || data?.error || "").trim();
+            const translated = translateError(
+              { status: data?.status || 500, code: data?.code, message: rawServerMsg },
+              { role: appStore.getState().role },
+            );
+            const showDetailedTimeout =
+              String(data?.code || "").toUpperCase() === "UPSTREAM_TIMEOUT" &&
+              rawServerMsg.includes("上游") &&
+              rawServerMsg.length <= 160;
+            handleChatStreamFailure(
+              requestId,
+              modelTurnIndex,
+              showDetailedTimeout ? rawServerMsg : translated.message,
+            );
+            return;
+          }
+
+          turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
+          if (ev === "done") {
+            if (isTaskSubmit || activeConvTaskMeta) {
+              const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
+              const hasSteps =
+                Array.isArray(data?.turn?.thinking?.steps) && data.turn.thinking.steps.length > 0;
+              const prevBadge = String(activeConvTaskMeta?.planStatusText || "").trim();
+              const resolvedDoneBadge =
+                finalGoalLabel ||
+                (prevBadge && !/^getting started$/i.test(prevBadge) ? prevBadge : "Complete");
+              activeConvTaskMeta = {
+                ...(activeConvTaskMeta || {}),
+                hasComputerUse: Boolean(
+                  data?.hasComputer || hasSteps || activeConvTaskMeta?.hasComputerUse || isTaskSubmit,
+                ),
+                planStatusText: resolvedDoneBadge,
+              };
+              syncViewVisibility(appStore.getState());
+            }
+            finishChatStream(requestId, currentStreamCid, isTemporary);
+          } else {
+            scrollChatToBottom({ force: false });
+          }
+        },
+        onError: (err) => {
+          if (err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+            return;
+          }
+          // 若 SSE error 帧已由 onEvent 处理并写入了精确诊断文案，避免 onError 二次覆盖
+          if (activeChatStream?.requestId !== requestId && chatErrorState?.message) {
+            return;
+          }
+          const rawErrMsg = String(err?.adminDetail || err?.message || "").trim();
+          const translated = translateError(err, { role: appStore.getState().role });
+          const showDetailedTimeout =
+            String(err?.code || "").toUpperCase() === "UPSTREAM_TIMEOUT" &&
+            rawErrMsg.includes("上游") &&
+            rawErrMsg.length <= 160;
+          handleChatStreamFailure(
+            requestId,
+            modelTurnIndex,
+            showDetailedTimeout ? rawErrMsg : translated.message,
+          );
+        },
+        onDone: () => {
+          if (activeChatStream?.requestId === requestId) {
+            finishChatStream(requestId, currentStreamCid, isTemporary);
+          }
+        },
+      });
+
+    activeChatStream = {
+      handle: streamHandle,
+      requestId,
+      cid: currentStreamCid,
+      modelTurnIndex,
+      prompt: payload.prompt,
+      lastPayload: { ...payload, requestId },
+    };
+
+    return true;
+  }
+
+  async function handleStudioSubmitToChat(studioPayload) {
+    if (!studioPayload || !studioPayload.prompt) return { ok: false, requestId: "", images: [] };
+    resetToNewChat({ isTemporary: false, tempId: null, keepGem: false });
+    appStore.setMode("chat");
+    if (studioPayload.model) {
+      appStore.setModel(studioPayload.model);
+    }
+
+    const isMobileViewport = typeof window !== "undefined" && Number(window.innerWidth) <= 768;
+    if (isMobileViewport) {
+      autoImageToolActive = false;
+      appStore.setTools?.([]);
+    } else {
+      autoImageToolActive = true;
+      appStore.setTools?.(["image_gen"]);
+      composerCtrl?.setImageOptions?.({
+        aspectRatio: studioPayload.aspectRatio || "1:1",
+        format: studioPayload.outputFormat === "gif" ? "gif" : "image",
+      });
+    }
+
+    activateView("chat");
+    const ok = await handleChatSubmit({
+      cid: "",
+      prompt: studioPayload.prompt,
+      mode: "chat",
+      model: studioPayload.model || appStore.getState().model || "auto",
+      tools: ["image_gen"],
+      uploads: studioPayload.uploads || [],
+      useStudioImageEndpoint: true,
+      studioPayload,
+    });
+    return { ok: Boolean(ok), requestId: activeChatStream?.requestId || "", images: [] };
+  }
+
+  function finishChatStream(requestId, cid, isTemporary) {
+    if (activeChatStream?.requestId === requestId) {
+      activeChatStream = null;
+    }
+    appStore.clearQueueState();
+    appStore.endStream(requestId);
+    const finalTurns = turnRenderer?.getTurns?.() || [];
+    appStore.setActiveTurns(finalTurns);
+    syncChatEmptyState(finalTurns);
+    scrollChatToBottom({ force: false });
+    if (!isTemporary && cid) {
+      void sidebarCtrl?.loadConversations?.({ force: true })?.then?.(() => {
+        // 新建对话刚结束时 Google 异步标题可能仍为 "Untitled Chat"，5 秒后轻量回刷一次自动更新真实标题
+        const list = appStore.getState()?.conversations || [];
+        const match = list.find((c) => c?.cid === cid);
+        if (!match || !match.title || /^untitled chat$/i.test(String(match.title).trim())) {
+          setTimeout(() => {
+            if (!appStore.getState()?.activeStream?.active) {
+              void sidebarCtrl?.loadConversations?.({ force: true });
+            }
+          }, 5000);
+        }
+      });
+    }
+  }
+
+  function handleChatStreamFailure(requestId, modelTurnIndex, message) {
+    if (activeChatStream?.requestId === requestId) {
+      activeChatStream = null;
+    }
+    appStore.clearQueueState();
+    appStore.endStream(requestId);
+
+    // 完整保留已输出的半段内容（含未闭合公式代码平滑渲染与已完成图片），绝不自动重放写请求
+    turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => {
+      const hasRealThinking = Boolean(prev.thinking?.text || prev.thinking?.steps?.length);
+      return {
+        ...prev,
+        isStreaming: false,
+        error: message || UI_COPY.feedback.serviceUnavailable,
+        stopped: Boolean(prev.markdown || hasRealThinking || prev.media?.length),
+        thinking: {
+          ...(prev.thinking || {}),
+          isThinking: false,
+          title: hasRealThinking ? prev.thinking?.title : "",
+          durationSec: hasRealThinking ? prev.thinking?.durationSec : 0,
+        },
+      };
+    });
+
+    chatErrorState = {
+      message: message || UI_COPY.feedback.serviceUnavailable,
+      canRetry: Boolean(lastFailedSubmitPayload),
+      retryAction: () => {
+        if (!lastFailedSubmitPayload) return;
+        const retryPayload = {
+          ...lastFailedSubmitPayload,
+          cid: appStore.getState().cid || lastFailedSubmitPayload.cid || "",
+          requestId: generateRequestId(),
+        };
+        void handleChatSubmit(retryPayload);
+      },
+    };
+    renderChatErrorBar();
+    syncChatEmptyState();
+  }
+
+  async function stopActiveChatStream() {
+    const active = activeChatStream;
+    const st = appStore.getState();
+    const requestId = active?.requestId || st.activeStream?.requestId || "";
+    const cid = st.cid || active?.cid || "";
+
+    if (active?.handle) {
+      try {
+        active.handle.abort("USER_STOP");
+      } catch {}
+    }
+    activeChatStream = null;
+
+    if (active && Number.isInteger(active.modelTurnIndex)) {
+      turnRenderer?.updateTurn?.(active.modelTurnIndex, (prev) => ({
+        ...prev,
+        isStreaming: false,
+        stopped: true,
+        thinking: { ...(prev.thinking || {}), isThinking: false },
+      }));
+    }
+
+    appStore.clearQueueState();
+    if (requestId) {
+      appStore.endStream(requestId);
+    }
+
+    overlayManager.toast(UI_COPY.streaming.stoppedRetained, { type: "info" });
+
+    try {
+      await api.stopGeneration({ requestId, cid });
+    } catch {
+      // 幂等止损接口网络异常不影响本地已保留内容
+    }
+  }
+
+  async function cancelActiveChatQueue() {
+    const active = activeChatStream;
+    const st = appStore.getState();
+    const requestId = active?.requestId || st.queueState?.requestId || st.activeStream?.requestId || "";
+    const cid = st.cid || active?.cid || "";
+
+    if (active?.handle) {
+      try {
+        active.handle.abort("USER_CANCEL_QUEUE");
+      } catch {}
+    }
+    activeChatStream = null;
+    appStore.clearQueueState();
+    if (requestId) {
+      appStore.endStream(requestId);
+    }
+    try {
+      await api.stopGeneration({ requestId, cid });
+    } catch {}
+    overlayManager.toast(UI_COPY.confirmToast.actionCancelled, { type: "info" });
+  }
+
+  function handleCanvasSynced(payload = {}) {
+    if (!payload || !turnRenderer) return;
+    const canvas = payload.canvas || payload;
+    const targetId = canvas?.canvasId || payload?.canvasId;
+    if (!targetId) return;
+    const turns = turnRenderer.getTurns();
+    for (const t of turns) {
+      if (t.role !== "model" || !Array.isArray(t.canvases)) continue;
+      const idx = t.canvases.findIndex((c) => c.canvasId === targetId);
+      if (idx >= 0) {
+        const nextCanvases = t.canvases.map((c, i) => (i === idx ? { ...c, ...canvas } : c));
+        turnRenderer.updateTurn(t.turnIndex, { canvases: nextCanvases });
+        break;
+      }
+    }
+  }
+
+  function handleLogoutComplete() {
+    activeGemName = "";
+    destroyWorkspaceShell();
+    appStore.clearSession();
+    draftStore.clearAllDrafts();
+    updateHashSilently("#/chat");
+    renderLoginScreen();
+  }
+
+  async function mountWorkspaceShell({ initialView = "chat", initialCid = "" } = {}) {
+    destroyRemoteLoginMode({ stopRemote: false });
+    if (currentMode !== "workspace" || !dom) {
+      destroyWorkspaceShell();
+      currentMode = "workspace";
+      await ensureLightboxReady();
+      dom = buildWorkspaceDom();
+
+      sidebarCtrl = createSidebar({
+        store: appStore,
+        drafts: draftStore,
+        overlays: overlayManager,
+        api,
+        autoLoad: false,
+        onSelectConversation: (payload) => {
+          const targetCid = typeof payload === "string" ? payload : payload?.cid;
+          void openConversation(targetCid);
+        },
+        onNewChat: (payload = {}) => {
+          const isTemporary = Boolean(payload?.temporary ?? payload?.isTemporary);
+          const tempId = payload?.tempId ?? null;
+          resetToNewChat({ isTemporary, tempId });
+        },
+        onNavigateView: (arg, maybeParams) => {
+          const view = typeof arg === "string" ? arg : arg?.view;
+          const params = typeof arg === "string" ? (maybeParams || {}) : (arg?.params || {});
+          activateView(view, params);
+        },
+        onBeforeLeaveConversation: () => {
+          taskPanel?.handleRouteLeave?.();
+        },
+        onLogout: () => {
+          handleLogoutComplete();
+        },
+      });
+
+      turnRenderer = createTurnRenderer({
+        store: appStore,
+        overlays: overlayManager,
+        api,
+        lightbox: sharedLightbox,
+        onOpenCanvas: (canvasPayload) => {
+          openCanvasInDrawer(canvasPayload);
+        },
+        onRemixImage: (mediaItem) => {
+          remixMediaInImagesStudio(mediaItem);
+        },
+        onTurnsChange: (turns) => {
+          appStore.setActiveTurns(turns);
+          syncChatEmptyState(turns);
+        },
+        onRetryTurn: (turnIdxOrObj, turnSnapshot) => {
+          let retryPrompt = "";
+          if (turnIdxOrObj && typeof turnIdxOrObj === "object" && turnIdxOrObj.prompt) {
+            retryPrompt = String(turnIdxOrObj.prompt);
+          } else if (turnSnapshot?.role === "user" && turnSnapshot?.markdown) {
+            retryPrompt = String(turnSnapshot.markdown);
+          } else {
+            const turnsList = turnRenderer?.getTurns?.() || [];
+            const targetIdx = Number(turnIdxOrObj);
+            for (let i = turnsList.length - 1; i >= 0; i -= 1) {
+              if (turnsList[i].role === "user" && turnsList[i].turnIndex <= targetIdx) {
+                retryPrompt = String(turnsList[i].markdown || "");
+                break;
+              }
+            }
+          }
+          if (retryPrompt) {
+            void handleChatSubmit({
+              cid: appStore.getState().cid || "",
+              requestId: generateRequestId(),
+              prompt: retryPrompt,
+              mode: appStore.getState().mode || "chat",
+              model: appStore.getState().model || "",
+              thinkingLevel: appStore.getState().thinkingLevel || "balanced",
+              tools: [...(appStore.getState().tools || [])],
+              uploads: [],
+              gemId: appStore.getState().activeGemId || null,
+              temporary: Boolean(appStore.getState().isTemporary),
+            });
+          }
+        },
+      });
+
+      taskPanel = createTaskPanel({
+        store: appStore,
+        overlays: overlayManager,
+        api,
+        onPauseTask: () => {
+          void stopActiveChatStream();
+        },
+        onClose: () => {
+          syncPanelHostVisibility();
+        },
+      });
+
+      composerCtrl = createComposer({
+        store: appStore,
+        drafts: draftStore,
+        overlays: overlayManager,
+        api,
+        onSubmit: (payload) => handleChatSubmit(payload),
+        onStop: () => {
+          void stopActiveChatStream();
+        },
+        onCancelQueue: () => {
+          void cancelActiveChatQueue();
+        },
+        onModeChange: () => {
+          syncChatEmptyState();
+          syncViewVisibility(appStore.getState());
+        },
+      });
+
+      secondaryViewsCtrl = createSecondaryViews({
+        store: appStore,
+        drafts: draftStore,
+        overlays: overlayManager,
+        api,
+        lightbox: sharedLightbox,
+        autoLoad: false,
+        onJumpToChat: (payload) => {
+          const targetCid = typeof payload === "string" ? payload : payload?.cid;
+          void openConversation(targetCid);
+        },
+        onSubmitToChat: (studioPayload) => handleStudioSubmitToChat(studioPayload),
+        onOpenCanvas: (payload) => {
+          void openCanvasFromLibrary(payload);
+        },
+        onBack: () => {
+          activateView("chat");
+        },
+      });
+
+      // 按需懒加载 canvasDrawer / personalizationViewsCtrl / adminConsoleCtrl，加速首屏加载
+      if (!appStore.getState().model) {
+        appStore.setModel(appStore.getState().mode === "task" ? "neon" : "auto");
+      }
+
+      // 全量显式挂载核心工作台控制器至真实 DOM 宿主
+      composerCtrl.mount(dom.composerMountEl, { ambientGlowEl: dom.ambientGlowEl });
+      taskPanel.mount(dom.taskHostEl, dom.workspaceSplitEl);
+      turnRenderer.mount(dom.turnsHostEl);
+      await sidebarCtrl.mount(dom.sidebarHostEl, dom.tempBannerHostEl);
+      await secondaryViewsCtrl.mount(dom.secondaryHostEl);
+
+      unsubscribeWorkspaceStore = appStore.subscribe((nextState) => {
+        setThemeMetaColor(nextState.resolvedTheme);
+        syncViewVisibility(nextState);
+      });
+
+      // 并行拉取初始状态、模型与会话列表（任何单项失败均温和降级，不阻塞工作台展示）
+      void Promise.allSettled([
+        api.getGeminiStatus().then((st) => {
+          if (st) appStore.setSlotStatus(st);
+        }),
+        api.getModels().then((res) => {
+          if (Array.isArray(res?.models) && res.models.length > 0) {
+            appStore.setModels(res.models);
+          }
+          const currentModel = appStore.getState().model;
+          const isTask = appStore.getState().mode === "task";
+          const hasAuto =
+            !Array.isArray(res?.models) ||
+            res.models.length === 0 ||
+            res.models.some((m) => String(m?.id || "").toLowerCase() === "auto");
+          const hasNeon =
+            !Array.isArray(res?.models) ||
+            res.models.length === 0 ||
+            res.models.some((m) => String(m?.id || "").toLowerCase() === "neon");
+          if (!currentModel) {
+            if (isTask) {
+              appStore.setModel(hasNeon ? "neon" : (res?.activeModel || "neon"));
+            } else {
+              appStore.setModel(hasAuto ? "auto" : (hasNeon ? "neon" : (res?.activeModel || "auto")));
+            }
+          }
+        }),
+        sidebarCtrl.loadConversations({ force: true }),
+      ]);
+    }
+
+    syncViewVisibility(appStore.getState());
+
+    if (initialView === "chat" && initialCid) {
+      await openConversation(initialCid);
+    } else if (initialView && initialView !== "chat") {
+      activateView(initialView);
+    } else {
+      if (appStore.getState().view !== "chat") {
+        activateView("chat");
+      }
+      if (appStore.getState().cid && !activeChatStream) {
+        resetToNewChat();
+      } else {
+        syncChatEmptyState();
+      }
+    }
+  }
+
+  async function routeCurrentHash(rawHash = window.location.hash) {
+    const parsed = parseAppHash(rawHash);
+    if (parsed.kind === "remote-login") {
+      if (!parsed.valid) {
+        overlayManager.toast(AUTH_COPY.invalidRemoteLoginRoute, { type: "error" });
+        updateHashSilently("#/chat");
+        await mountWorkspaceShell({ initialView: "chat" });
+        return;
+      }
+      await mountRemoteLoginRoute(parsed.slotId, parsed.slotName);
+      return;
+    }
+
+    await mountWorkspaceShell({
+      initialView: parsed.view,
+      initialCid: parsed.cid,
+    });
+  }
+
+  async function start() {
+    syncViewportHeight();
+    window.addEventListener("resize", syncViewportHeight);
+    window.visualViewport?.addEventListener?.("resize", syncViewportHeight);
+
+    appStore.applyTheme();
+    setThemeMetaColor(appStore.getState().resolvedTheme);
+    appStore.subscribe((st) => setThemeMetaColor(st.resolvedTheme));
+
+    window.addEventListener("hashchange", () => {
+      if (suppressingHashChange) return;
+      if (!appStore.getState().user) {
+        pendingPostLoginHash = window.location.hash || "";
+        return;
+      }
+      void routeCurrentHash(window.location.hash);
+    });
+
+    // 非阻塞探测服务健康与 10808 代理态
+    void api
+      .getHealth()
+      .then((h) => {
+        if (h) {
+          appStore.setRelayMeta({
+            mode: h.relayMode || "local-10808-stream",
+            proxyReachable: Boolean(h.proxyReachable),
+          });
+        }
+      })
+      .catch(() => {});
+
+    try {
+      const me = await api.getMe();
+      if (me?.user) {
+        appStore.setUser(me.user);
+        if (me.relay) {
+          appStore.setRelayMeta(me.relay);
+        }
+        await routeCurrentHash(window.location.hash);
+        return;
+      }
+    } catch {
+      // 未登录或会话已过期
+    }
+
+    pendingPostLoginHash = window.location.hash || "";
+    renderLoginScreen();
+  }
+
+  return { start };
+}
+
+const appController = createAppController();
+void appController.start();

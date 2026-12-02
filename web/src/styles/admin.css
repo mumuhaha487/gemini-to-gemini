@@ -1,0 +1,1137 @@
+/**
+ * 管理控制台与远程登录交互浏览器样式表（M13 Frontend-Admin）。
+ * 严格复用 Luminous（lr26）浅色与 html.dark 深色变量，零覆盖全局基线。
+ * z-index 层级：页面内容 1 < 表单模态框 120 < 二次确认框 200 < 轻提示 220。
+ */
+
+.gem-admin-shell {
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 20px 24px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  color: var(--on-surface);
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.gem-admin-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-title-group {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.gem-admin-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gem-admin-heading-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 12px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.gem-admin-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-tabs {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 999px;
+  background: var(--surface-container);
+  border: 1px solid var(--outline-low);
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.gem-admin-tab {
+  padding: 8px 18px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  white-space: nowrap;
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.gem-admin-tab:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-tab.is-active {
+  background: var(--seg-active-bg);
+  color: var(--on-surface-strong);
+  box-shadow: var(--seg-active-shadow);
+}
+
+.gem-admin-body,
+.gem-admin-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ===== 按钮与图标 ===== */
+.gem-admin-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  flex-shrink: 0;
+}
+
+.gem-admin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.gem-admin-btn.is-sm {
+  padding: 6px 13px;
+  font-size: 13px;
+}
+
+.gem-admin-btn.is-primary {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+html.dark .gem-admin-btn.is-primary {
+  color: #062e6f;
+}
+
+.gem-admin-btn.is-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.gem-admin-btn.is-secondary {
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  border: 1px solid var(--outline-variant);
+}
+
+.gem-admin-btn.is-secondary:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.gem-admin-btn.is-amber {
+  background: rgba(227, 116, 0, 0.14);
+  color: var(--amber);
+  border: 1px solid rgba(227, 116, 0, 0.35);
+}
+
+.gem-admin-btn.is-danger {
+  background: var(--red-bg);
+  color: var(--red);
+  border: 1px solid rgba(217, 48, 37, 0.3);
+}
+
+html.dark .gem-admin-btn.is-danger {
+  border-color: rgba(242, 139, 130, 0.32);
+}
+
+.gem-admin-btn.is-danger:hover:not(:disabled) {
+  background: rgba(217, 48, 37, 0.16);
+}
+
+.gem-admin-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  color: var(--on-surface-variant);
+}
+
+.gem-admin-icon-btn:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface-strong);
+}
+
+/* ===== 状态徽章与圆点 ===== */
+.gem-admin-badge-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.gem-admin-badge.is-green {
+  background: rgba(24, 128, 56, 0.12);
+  color: var(--green);
+}
+
+.gem-admin-badge.is-red {
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.gem-admin-badge.is-amber {
+  background: rgba(227, 116, 0, 0.14);
+  color: var(--amber);
+}
+
+.gem-admin-badge.is-neutral {
+  background: var(--surface-container);
+  color: var(--on-surface-variant);
+}
+
+.gem-admin-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.gem-admin-dot.is-pulse {
+  animation: gem-admin-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes gem-admin-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.8);
+  }
+}
+
+/* ===== 权限拦截卡片 ===== */
+.gem-admin-forbidden-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 360px;
+  padding: 32px 16px;
+  flex: 1 1 auto;
+}
+
+.gem-admin-forbidden-card {
+  width: 100%;
+  max-width: 460px;
+  padding: 32px 28px;
+  border-radius: 24px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  box-shadow: var(--composer-shadow);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.gem-admin-forbidden-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  background: var(--red-bg);
+  color: var(--red);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gem-admin-forbidden-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 500;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-forbidden-desc {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--on-surface-variant);
+}
+
+/* ===== 局部错态重试条与 10808 状态条 ===== */
+.gem-admin-error-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: var(--red-bg);
+  border: 1px solid rgba(217, 48, 37, 0.28);
+  color: var(--red);
+  flex-wrap: wrap;
+}
+
+.gem-admin-error-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13.5px;
+}
+
+.gem-admin-error-detail {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  opacity: 0.9;
+}
+
+.gem-admin-health-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  flex-wrap: wrap;
+}
+
+.gem-admin-health-banner.is-ok {
+  border-color: rgba(24, 128, 56, 0.28);
+  background: rgba(24, 128, 56, 0.05);
+}
+
+.gem-admin-health-banner.is-error {
+  border-color: rgba(217, 48, 37, 0.3);
+  background: var(--red-bg);
+}
+
+.gem-admin-health-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-health-msg {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-health-detail {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--on-surface-muted);
+}
+
+/* ===== 系统概览 KPI 与未登录槽位引导 ===== */
+.gem-admin-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.gem-admin-kpi-card {
+  padding: 18px;
+  border-radius: 20px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gem-admin-kpi-label {
+  font-size: 13px;
+  color: var(--on-surface-muted);
+}
+
+.gem-admin-kpi-value {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-kpi-card.is-green .gem-admin-kpi-value {
+  color: var(--green);
+}
+
+.gem-admin-kpi-card.is-red .gem-admin-kpi-value {
+  color: var(--red);
+}
+
+.gem-admin-kpi-card.is-amber .gem-admin-kpi-value {
+  color: var(--amber);
+}
+
+.gem-admin-kpi-sub {
+  font-size: 12px;
+  color: var(--on-surface-low);
+  word-break: break-word;
+}
+
+.gem-admin-alert-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 18px;
+  border-radius: 18px;
+  background: rgba(227, 116, 0, 0.1);
+  border: 1px solid rgba(227, 116, 0, 0.3);
+  flex-wrap: wrap;
+}
+
+.gem-admin-alert-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13.5px;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ===== 工具栏与通用卡片 ===== */
+.gem-admin-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-section-title {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gem-admin-card {
+  padding: 20px 22px;
+  border-radius: 20px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gem-admin-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-card-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-code-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--surface-container);
+  color: var(--on-surface-variant);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.gem-admin-muted {
+  font-size: 13px;
+  color: var(--on-surface-muted);
+}
+
+.gem-admin-empty-box {
+  padding: 36px 20px;
+  border-radius: 18px;
+  border: 1px dashed var(--outline-variant);
+  text-align: center;
+  color: var(--on-surface-muted);
+  font-size: 14px;
+}
+
+/* ===== 账号槽位网格 ===== */
+.gem-admin-slot-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.gem-admin-slot-card {
+  padding: 18px 20px;
+  border-radius: 20px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gem-admin-slot-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-slot-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-slot-name {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-slot-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+}
+
+.gem-admin-meta-item.is-error {
+  color: var(--red);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.gem-admin-bound-users {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-bound-label {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+}
+
+.gem-admin-user-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--surface-container);
+  color: var(--on-surface);
+  font-size: 12px;
+}
+
+.gem-admin-user-chip.is-disabled {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+.gem-admin-slot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--outline-low);
+}
+
+/* ===== 用户管理表格 ===== */
+.gem-admin-table-wrap {
+  border-radius: 20px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  overflow: hidden;
+}
+
+.gem-admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+.gem-admin-table th,
+.gem-admin-table td {
+  padding: 13px 16px;
+  text-align: left;
+  border-bottom: 1px solid var(--outline-low);
+  vertical-align: middle;
+}
+
+.gem-admin-table th {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--on-surface-muted);
+  background: var(--surface-low);
+}
+
+.gem-admin-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.gem-admin-table-empty {
+  text-align: center;
+  padding: 28px 16px;
+  color: var(--on-surface-muted);
+}
+
+.gem-admin-table-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-self-tag {
+  margin-left: 8px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* ===== 代理与中转面板 & 脱敏密钥卡片 ===== */
+.gem-admin-relay-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.gem-admin-probe-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-probe-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 15px;
+  border-radius: 14px;
+  background: var(--surface-low);
+  border: 1px solid var(--outline-low);
+  font-size: 13.5px;
+}
+
+.gem-admin-probe-result.is-ok {
+  border-color: rgba(24, 128, 56, 0.3);
+  background: rgba(24, 128, 56, 0.06);
+}
+
+.gem-admin-probe-result.is-error {
+  border-color: rgba(217, 48, 37, 0.3);
+  background: var(--red-bg);
+}
+
+.gem-admin-probe-detail {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--on-surface-muted);
+}
+
+.gem-admin-meta-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-secret-code {
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: var(--surface-container);
+  border: 1px solid var(--outline-variant);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  letter-spacing: 0.04em;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-security-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(11, 87, 208, 0.07);
+  border: 1px solid rgba(11, 87, 208, 0.22);
+  color: var(--on-surface);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+html.dark .gem-admin-security-notice {
+  background: rgba(168, 199, 250, 0.1);
+  border-color: rgba(168, 199, 250, 0.25);
+}
+
+/* ===== 表单与 CRUD 模态框（z-index: 120 < M07 二次确认框 200） ===== */
+.gem-admin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gem-admin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gem-admin-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+}
+
+.gem-admin-input,
+.gem-admin-select {
+  width: 100%;
+  min-height: 40px;
+  padding: 9px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface);
+  color: var(--on-surface);
+  font-size: 14px;
+}
+
+.gem-admin-input:focus,
+.gem-admin-select:focus {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+.gem-admin-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--on-surface);
+  cursor: pointer;
+}
+
+.gem-admin-form-error {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--red-bg);
+  color: var(--red);
+  font-size: 13px;
+}
+
+.gem-admin-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: var(--scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.gem-admin-modal-card {
+  width: 100%;
+  max-width: 480px;
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 22px 24px;
+  border-radius: 24px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  box-shadow: var(--menu-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.gem-admin-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gem-admin-modal-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--on-surface-strong);
+}
+
+.gem-admin-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 6px;
+}
+
+/* ===== 远程登录独立交互窗口（单屏自适应，免滚动） ===== */
+.gem-rlogin-shell {
+  width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding: 10px 14px;
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  background: var(--surface);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.gem-rlogin-card {
+  width: 100%;
+  max-width: 1160px;
+  height: 100%;
+  min-height: 0;
+  padding: 12px 16px;
+  border-radius: 20px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  box-shadow: var(--composer-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.gem-rlogin-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.gem-rlogin-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.gem-rlogin-banners:empty {
+  display: none;
+}
+
+.gem-rlogin-title-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.gem-rlogin-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--on-surface-strong);
+  line-height: 1.25;
+}
+
+.gem-rlogin-subtitle {
+  margin: 1px 0 0;
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+  line-height: 1.3;
+}
+
+.gem-rlogin-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gem-rlogin-reconnect-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(227, 116, 0, 0.12);
+  border: 1px solid rgba(227, 116, 0, 0.32);
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.gem-rlogin-success-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(24, 128, 56, 0.12);
+  border: 1px solid rgba(24, 128, 56, 0.32);
+  color: var(--green);
+  font-size: 13.5px;
+}
+
+.gem-rlogin-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.gem-rlogin-nav-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.gem-rlogin-url {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--surface-container);
+  border: 1px solid var(--outline-low);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-rlogin-viewport {
+  position: relative;
+  width: 100%;
+  flex: 1 1 0;
+  min-height: 200px;
+  border-radius: 14px;
+  background: #101113;
+  border: 2px solid var(--outline-variant);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  cursor: pointer;
+}
+
+.gem-rlogin-viewport:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.gem-rlogin-frame {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+}
+
+.gem-rlogin-placeholder {
+  padding: 24px;
+  text-align: center;
+  color: #c4c7c5;
+  font-size: 14px;
+}
+
+.gem-rlogin-ripple {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  margin-top: -9px;
+  border-radius: 50%;
+  border: 2px solid var(--primary);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.4);
+}
+
+.gem-rlogin-ripple.is-active {
+  animation: gem-rlogin-ripple-anim 0.42s ease-out forwards;
+}
+
+@keyframes gem-rlogin-ripple-anim {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.4);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.1);
+  }
+}
+
+.gem-rlogin-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.gem-rlogin-quick-input {
+  flex: 1 1 240px;
+  min-height: 36px;
+  padding: 6px 12px;
+}
+
+/* ===== 响应式适配与减弱动画尊重 ===== */
+@media (max-width: 959px) {
+  .gem-admin-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .gem-admin-slot-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .gem-admin-shell {
+    padding: 14px 14px 36px;
+  }
+
+  .gem-admin-table thead {
+    display: none;
+  }
+
+  .gem-admin-table,
+  .gem-admin-table tbody,
+  .gem-admin-table tr,
+  .gem-admin-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .gem-admin-table tr {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--outline-low);
+  }
+
+  .gem-admin-table td {
+    padding: 6px 0;
+    border-bottom: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .gem-admin-table td::before {
+    content: attr(data-label);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--on-surface-muted);
+    flex-shrink: 0;
+  }
+
+  .gem-rlogin-shell {
+    padding: 10px;
+  }
+
+  .gem-rlogin-card {
+    padding: 14px;
+    border-radius: 18px;
+  }
+}
+
+@media (max-width: 640px) {
+  .gem-admin-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gem-admin-dot.is-pulse,
+  .gem-rlogin-ripple.is-active {
+    animation: none;
+  }
+}

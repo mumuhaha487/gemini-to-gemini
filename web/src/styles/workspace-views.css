@@ -1,0 +1,2539 @@
+/* M12 全站侧边栏、临时对话无痕横幅、四大高频二级工作区与四大个性化视图样式
+ * 严格复用 Luminous (lr26) 浅色与 html.dark 深色设计令牌与全站 z-index 阶梯：
+ * 视图正文(1) < 桌面侧边栏(30) < 移动遮罩(50) < 移动侧边抽屉(60) < 弹出菜单(85) < 模态框(120) < 灯箱(150) < 确认框(200) < 轻提示(220)
+ */
+
+.gem-ws-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.gem-ws-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+}
+
+/* ==================== 侧边栏与折叠轨道（1:1 官方纯白侧栏 + 桌面/移动双端平滑过渡动画） ==================== */
+.gem-ws-sidebar-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: var(--scrim);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 220ms cubic-bezier(0.2, 0, 0, 1), visibility 220ms ease;
+}
+
+.gem-ws-sidebar-scrim.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.gem-ws-sidebar {
+  position: relative;
+  z-index: 30;
+  width: 280px;
+  min-width: 280px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 12px 14px;
+  background: var(--sidebar-bg, #ffffff);
+  color: var(--on-surface);
+  border-right: none;
+  transition:
+    width 240ms cubic-bezier(0.2, 0, 0, 1),
+    min-width 240ms cubic-bezier(0.2, 0, 0, 1),
+    padding 240ms cubic-bezier(0.2, 0, 0, 1),
+    transform 260ms cubic-bezier(0.2, 0, 0, 1);
+  will-change: width, transform;
+  overflow: hidden;
+}
+
+.gem-ws-sidebar.is-collapsed {
+  width: 64px;
+  min-width: 64px;
+  align-items: center;
+  padding: 12px 8px 14px;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-brand-name,
+.gem-ws-sidebar.is-collapsed .gem-ws-nav-label,
+.gem-ws-sidebar.is-collapsed .gem-ws-temp-label,
+.gem-ws-sidebar.is-collapsed .gem-ws-search,
+.gem-ws-sidebar.is-collapsed .gem-ws-conv-scroll,
+.gem-ws-sidebar.is-collapsed .gem-ws-theme-segment,
+.gem-ws-sidebar.is-collapsed .gem-ws-collapse-btn,
+.gem-ws-sidebar.is-collapsed .gem-ws-notebooks-sec {
+  display: none;
+}
+
+.gem-ws-sidebar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-sidebar-top {
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+}
+
+.gem-ws-sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 9999px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--on-surface);
+  transition: background-color 160ms ease;
+}
+
+.gem-ws-sidebar-brand:hover {
+  background: var(--surface-hover);
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-sidebar-brand {
+  display: inline-flex;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  justify-content: center;
+  background: var(--surface-active-pill);
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-top-icons {
+  flex-direction: column;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-footer-actions {
+  flex-direction: column-reverse;
+  align-items: center;
+  gap: 10px;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-profile-left {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  justify-content: center;
+}
+
+.gem-ws-brand-sparkle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gem-ws-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 9999px;
+  color: var(--on-surface-variant);
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.gem-ws-icon-btn:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+
+.gem-ws-primary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-primary-actions {
+  flex-direction: column;
+}
+
+.gem-ws-new-chat-btn {
+  flex: 1;
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--on-surface);
+  border: 0;
+  font-size: 14px;
+  font-weight: 500;
+  transition: background-color 0.16s ease;
+}
+
+.gem-ws-new-chat-btn:hover,
+.gem-ws-new-chat-btn.is-active {
+  background: var(--surface-active-pill, #f0f0f0);
+}
+
+.gem-ws-new-chat-btn.is-active {
+  font-weight: 600;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-new-chat-btn {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.gem-ws-temp-chat-btn {
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  color: var(--on-surface-variant);
+  border: 1px dashed var(--outline-variant);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.gem-ws-temp-chat-btn:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+
+.gem-ws-temp-chat-btn.is-active {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  border-color: var(--primary);
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-temp-chat-btn {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+}
+
+/* ==================== 搜索框 ==================== */
+.gem-ws-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.gem-ws-search-icon {
+  position: absolute;
+  left: 12px;
+  display: inline-flex;
+  color: var(--on-surface-muted);
+  pointer-events: none;
+}
+
+.gem-ws-search-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px 0 36px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.gem-ws-search-input::placeholder {
+  color: var(--on-surface-low);
+}
+
+.gem-ws-search-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-container);
+}
+
+/* ==================== 二级与个性化导航项 ==================== */
+.gem-ws-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+}
+
+.gem-ws-nav-item {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 6px 12px;
+  border-radius: 9999px;
+  color: var(--on-surface-variant);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.gem-ws-nav-item:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+
+.gem-ws-nav-item.is-active {
+  background: var(--surface-active-pill, #f0f0f0);
+  color: var(--on-surface);
+  font-weight: 600;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-nav-item {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* ==================== 历史会话分区与游标分页 ==================== */
+.gem-ws-conv-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+.gem-ws-conv-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gem-ws-section-title {
+  margin: 4px 12px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--on-surface-muted);
+}
+
+.gem-ws-conv-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 9999px;
+  transition: background-color 0.15s ease;
+}
+
+.gem-ws-conv-item:hover {
+  background: var(--surface-hover);
+}
+
+.gem-ws-conv-item.is-active {
+  background: var(--surface-active-pill);
+}
+
+.gem-ws-conv-select {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  text-align: left;
+  color: var(--on-surface);
+  font-size: 13.5px;
+}
+
+.gem-ws-conv-pin-badge {
+  display: inline-flex;
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.gem-ws-conv-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-ws-conv-menu-btn {
+  width: 30px;
+  height: 30px;
+  margin-right: 4px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-muted);
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.gem-ws-conv-item:hover .gem-ws-conv-menu-btn,
+.gem-ws-conv-item:focus-within .gem-ws-conv-menu-btn,
+.gem-ws-conv-item.is-active .gem-ws-conv-menu-btn {
+  opacity: 1;
+}
+
+.gem-ws-conv-menu-btn:hover {
+  background: var(--surface-pressed);
+  color: var(--on-surface);
+}
+
+.gem-ws-conv-empty {
+  margin: 8px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--on-surface-muted);
+}
+
+.gem-ws-load-more-btn {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-bright);
+  color: var(--primary);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 0.15s ease;
+}
+
+.gem-ws-load-more-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.gem-ws-load-more-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ==================== 底部三态主题与退出 ==================== */
+.gem-ws-sidebar-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: none;
+  width: 100%;
+  margin-top: auto;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-sidebar-footer {
+  margin-top: auto;
+  align-items: center;
+  padding-bottom: 2px;
+}
+
+.gem-ws-theme-segment {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9999px;
+  background: var(--seg-track-bg);
+}
+
+.gem-ws-theme-btn {
+  min-height: 28px;
+  padding: 0 6px;
+  border-radius: 9999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gem-ws-theme-btn.is-active {
+  background: var(--seg-active-bg);
+  color: var(--on-surface);
+  box-shadow: var(--seg-active-shadow);
+}
+
+.gem-ws-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-footer-actions {
+  flex-direction: column-reverse;
+  align-items: center;
+  gap: 10px;
+}
+
+.gem-ws-footer-btn {
+  flex: 1;
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  color: var(--on-surface-variant);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.gem-ws-footer-btn:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+
+.gem-ws-footer-btn--logout:hover {
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-footer-btn {
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* ==================== 顶部临时对话隐私无痕横幅 ==================== */
+.gem-ws-temp-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-radius: 16px;
+  border: 1px dashed var(--outline-variant);
+  background: var(--surface-container);
+  color: var(--on-surface);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.gem-ws-temp-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.gem-ws-temp-banner-icon {
+  display: inline-flex;
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.gem-ws-temp-banner-text {
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-temp-banner-close {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  font-size: 12.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease;
+}
+
+.gem-ws-temp-banner-close:hover {
+  background: var(--surface-hover);
+}
+
+.gem-ws-inline-temp-banner-host {
+  width: 100%;
+}
+
+.gem-ws-inline-temp-banner-host[hidden] {
+  display: none;
+}
+
+html.dark .gem-ws-temp-banner {
+  background: var(--surface-low);
+  border-color: var(--outline-variant);
+}
+
+/* ==================== 弹出菜单与模态框（z-index: 85 / 120） ==================== */
+.gem-ws-popover-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  background: transparent;
+}
+
+.gem-ws-popover {
+  position: fixed;
+  min-width: 176px;
+  padding: 6px;
+  border-radius: 16px;
+  background: var(--menu-bg);
+  border: 1px solid var(--outline-low);
+  box-shadow: var(--menu-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gem-ws-popover-item {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border-radius: 10px;
+  color: var(--on-surface);
+  font-size: 13.5px;
+  text-align: left;
+  transition: background-color 0.14s ease;
+}
+
+.gem-ws-popover-item:hover {
+  background: var(--surface-hover);
+}
+
+.gem-ws-popover-item.is-active {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.gem-ws-popover-item--danger {
+  color: var(--red);
+}
+
+.gem-ws-popover-item--danger:hover {
+  background: var(--red-bg);
+}
+
+.gem-ws-popover-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--outline-low);
+}
+
+.gem-ws-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: var(--scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.gem-ws-modal-card {
+  width: 100%;
+  max-width: 520px;
+  max-height: 86vh;
+  overflow-y: auto;
+  border-radius: 24px;
+  padding: 22px 24px;
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  border: 1px solid var(--outline-low);
+  box-shadow: var(--menu-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.gem-ws-modal-card--sm {
+  max-width: 420px;
+}
+
+.gem-ws-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gem-ws-modal-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.gem-ws-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gem-ws-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 6px;
+}
+
+.gem-ws-modal-error {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--red-bg);
+  color: var(--red);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* ==================== 通用二级与个性化工作区壳层 ==================== */
+.gem-ws-view-shell {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 28px 32px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  color: var(--on-surface);
+  min-width: 0;
+}
+
+.gem-ws-view-shell[data-personalization-view="saved-info"],
+.gem-ws-view-shell[data-secondary-view="scheduled"] {
+  max-width: 880px;
+}
+
+.gem-ws-view-shell[data-secondary-view="daily-brief"] {
+  max-width: 840px;
+}
+
+.gem-ws-view-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.gem-ws-view-header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+/* 官网二级页面不展示左上“[ 返回 ]”按钮，保留 DOM 兼容测试并通过样式隐藏 */
+.gem-ws-back-btn {
+  display: none !important;
+}
+
+.gem-ws-view-title-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gem-ws-view-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 400;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: var(--on-surface);
+}
+
+.gem-ws-view-subtitle {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--on-surface-variant);
+  max-width: 620px;
+}
+
+.gem-ws-btn {
+  min-height: 38px;
+  padding: 0 18px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.gem-ws-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.gem-ws-btn--primary {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+html.dark .gem-ws-btn--primary {
+  color: #041e49;
+}
+
+.gem-ws-btn--primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.gem-ws-btn--tonal {
+  background: var(--surface-container);
+  color: var(--on-surface);
+  border: 1px solid transparent;
+}
+
+.gem-ws-btn--tonal:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.gem-ws-btn--ghost {
+  background: transparent;
+  border: 1px solid var(--outline-low);
+  color: var(--on-surface);
+}
+
+.gem-ws-btn--ghost:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.gem-ws-btn--danger {
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.gem-ws-btn--danger:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.gem-ws-input,
+.gem-ws-textarea {
+  width: 100%;
+  border-radius: 14px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-low);
+  color: var(--on-surface);
+  padding: 10px 14px;
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.5;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gem-ws-input:focus,
+.gem-ws-textarea:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-container);
+}
+
+.gem-ws-textarea {
+  resize: vertical;
+}
+
+/* ==================== 温和中文错态条与空态引导卡片 ==================== */
+.gem-ws-error-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--red-bg);
+  border: 1px solid rgba(217, 48, 37, 0.22);
+  color: var(--on-surface);
+  font-size: 13px;
+}
+
+html.dark .gem-ws-error-strip {
+  border-color: rgba(242, 139, 130, 0.3);
+}
+
+.gem-ws-error-strip--compact {
+  padding: 8px 10px;
+  flex-wrap: wrap;
+}
+
+.gem-ws-error-text {
+  color: var(--red);
+  line-height: 1.45;
+}
+
+.gem-ws-retry-btn {
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-variant);
+  color: var(--primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.gem-ws-retry-btn:hover {
+  background: var(--primary-container);
+}
+
+.gem-ws-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 14px;
+  padding: 44px 24px;
+  border-radius: 24px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-bright);
+}
+
+.gem-ws-empty-card--embedded {
+  margin-top: 8px;
+  padding: 20px 16px 4px;
+  border: none;
+  background: transparent;
+}
+
+.gem-ws-empty-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-container);
+  color: var(--primary);
+}
+
+.gem-ws-empty-message {
+  margin: 0;
+  max-width: 420px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--on-surface-variant);
+}
+
+/* ==================== 筛选胶囊条与卡片通用 ==================== */
+.gem-ws-filter-bar,
+.gem-ws-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gem-ws-chip {
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background: var(--surface-container);
+  color: var(--on-surface-variant);
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.gem-ws-chip:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+
+.gem-ws-chip.is-active {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  border-color: transparent;
+}
+
+.gem-ws-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 20px 22px;
+  border-radius: 22px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.02);
+  min-width: 0;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.gem-ws-card:hover {
+  border-color: var(--outline-variant);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.04);
+}
+
+.gem-ws-card-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+
+.gem-ws-card-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-meta-sub {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+}
+
+.gem-ws-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.gem-ws-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-dim);
+  color: var(--on-surface-variant);
+  width: fit-content;
+}
+
+.gem-ws-badge--active {
+  background: rgba(24, 128, 56, 0.12);
+  color: var(--green);
+}
+
+html.dark .gem-ws-badge--active {
+  background: rgba(129, 201, 149, 0.16);
+}
+
+.gem-ws-badge--paused {
+  background: var(--surface-dim);
+  color: var(--on-surface-muted);
+}
+
+/* ==================== 资料库网格与媒体原对话跳转条 ==================== */
+.gem-ws-library-media-host {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+}
+
+.gem-ws-library-jump-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: var(--surface-low);
+  border: 1px solid var(--outline-low);
+}
+
+html.dark .gem-ws-library-jump-bar {
+  background: var(--surface-container);
+  border-color: var(--outline-variant);
+}
+
+.gem-ws-library-jump-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-library-jump-btn {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.gem-ws-doc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
+}
+
+/* ==================== 图像创作工作台 ==================== */
+.gem-ws-studio-workbench {
+  display: grid;
+  grid-template-columns: minmax(320px, 400px) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.gem-ws-studio-gallery {
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gem-ws-studio-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px;
+  border-radius: 22px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+}
+
+.gem-ws-control-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gem-ws-control-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-ref-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gem-ws-ref-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gem-ws-ref-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-container);
+  font-size: 12.5px;
+}
+
+.gem-ws-ref-pill.is-error {
+  border-color: var(--red);
+  background: var(--red-bg);
+}
+
+.gem-ws-ref-name {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-ws-ref-progress {
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.gem-ws-ref-error {
+  color: var(--red);
+}
+
+.gem-ws-ref-action {
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.gem-ws-studio-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.gem-ws-studio-status {
+  font-size: 13px;
+  color: var(--primary);
+}
+
+.gem-ws-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 10px;
+}
+
+.gem-ws-picker-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-low);
+  text-align: left;
+}
+
+.gem-ws-picker-tile:hover {
+  border-color: var(--primary);
+}
+
+.gem-ws-picker-thumb {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  border-radius: 8px;
+  background: var(--surface-dim);
+}
+
+.gem-ws-picker-caption {
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==================== 定时任务与每日简报 ==================== */
+.gem-ws-official-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gem-ws-beta-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-size: 12px;
+  font-weight: 600;
+  width: fit-content;
+}
+
+.gem-ws-hero-sub {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-quick-task-pill {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 18px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.gem-ws-quick-task-placeholder {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14.5px;
+  color: var(--on-surface-muted);
+}
+
+.gem-ws-sug-heading {
+  margin: 8px 0 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-sug-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.gem-ws-sug-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 18px 20px;
+  border-radius: 20px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  text-align: left;
+  min-width: 0;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.gem-ws-sug-card:hover {
+  background: var(--surface-hover);
+  border-color: var(--outline-variant);
+}
+
+.gem-ws-sug-card-title {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+
+.gem-ws-sug-card-desc {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--on-surface-variant);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.gem-ws-sug-card-meta {
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--primary);
+}
+
+.gem-ws-brief-showcase {
+  max-width: 600px;
+  width: 100%;
+  margin: 8px auto 0;
+  padding: 36px 32px 28px;
+  border-radius: 28px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+}
+
+.gem-ws-brief-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.gem-ws-brief-app-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  background: var(--surface-low);
+  border: 1px solid var(--outline-low);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
+}
+
+.gem-ws-brief-showcase-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 400;
+  color: var(--on-surface);
+}
+
+.gem-ws-brief-showcase-sub {
+  margin: 0;
+  max-width: 440px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-brief-feature-list {
+  margin: 4px 0 0;
+  padding: 0 0 0 18px;
+  max-width: 440px;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-scheduled-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gem-ws-scheduled-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gem-ws-scheduled-card.is-paused {
+  opacity: 0.84;
+}
+
+.gem-ws-brief-hero {
+  background: var(--surface-low);
+}
+
+.gem-ws-brief-summary {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.7;
+  color: var(--on-surface);
+}
+
+.gem-ws-brief-sections {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+
+.gem-ws-brief-citations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gem-ws-cite-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-bright);
+  color: var(--primary);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+
+.gem-ws-cite-pill:hover {
+  background: var(--primary-container);
+}
+
+/* ==================== 个性化视图（Gems / 已保存信息 / 扩展 / 笔记本） ==================== */
+.gem-ws-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gem-ws-section-heading {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-gem-grid,
+.gem-ws-ext-grid,
+.gem-ws-notebook-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
+}
+
+.gem-ws-gem-grid--builtin {
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+}
+
+.gem-ws-gem-card--blue {
+  background: #f3f7fe;
+  border-color: rgba(11, 87, 208, 0.1);
+}
+
+.gem-ws-gem-card--amber {
+  background: #fdf8ec;
+  border-color: rgba(176, 96, 0, 0.1);
+}
+
+.gem-ws-gem-card--pink {
+  background: #fcf3f8;
+  border-color: rgba(180, 35, 115, 0.1);
+}
+
+.gem-ws-gem-card--rose {
+  background: #fdf3f2;
+  border-color: rgba(197, 34, 31, 0.1);
+}
+
+html.dark .gem-ws-gem-card--blue,
+html.dark .gem-ws-gem-card--amber,
+html.dark .gem-ws-gem-card--pink,
+html.dark .gem-ws-gem-card--rose {
+  background: var(--surface-bright);
+  border-color: var(--outline-low);
+}
+
+.gem-ws-gem-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(11, 87, 208, 0.12);
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.gem-ws-gem-badge--amber {
+  background: rgba(232, 113, 10, 0.14);
+  color: #b06000;
+}
+
+.gem-ws-gem-badge--pink {
+  background: rgba(194, 24, 91, 0.12);
+  color: #ad1457;
+}
+
+.gem-ws-gem-badge--rose {
+  background: rgba(217, 48, 37, 0.12);
+  color: #c5221f;
+}
+
+.gem-ws-ext-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gem-ws-ext-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.gem-ws-ext-icon-box {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--surface-container);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-surface);
+}
+
+.gem-ws-ext-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gem-ws-saved-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gem-ws-saved-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+}
+
+.gem-ws-saved-row.is-disabled {
+  opacity: 0.72;
+}
+
+.gem-ws-saved-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gem-ws-saved-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--on-surface);
+}
+
+.gem-ws-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.gem-ws-switch {
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-dim);
+  color: var(--on-surface-variant);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.gem-ws-switch.is-on {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  border-color: var(--primary);
+}
+
+.gem-ws-notebook-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--outline-low);
+}
+
+.gem-ws-source-item {
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--surface-low);
+  font-size: 13px;
+}
+
+.gem-ws-source-item p {
+  margin: 4px 0 0;
+  color: var(--on-surface-variant);
+  line-height: 1.45;
+}
+
+/* ==================== 响应式断点 ==================== */
+@media (max-width: 959px) {
+  .gem-ws-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 60;
+    width: min(304px, 84vw);
+    min-width: min(304px, 84vw);
+    background: var(--sidebar-bg);
+    transform: translateX(-105%);
+    box-shadow: var(--menu-shadow);
+  }
+
+  .gem-ws-sidebar.is-mobile-open {
+    transform: translateX(0);
+  }
+
+  .gem-ws-sidebar.is-collapsed {
+    width: min(304px, 84vw);
+    min-width: min(304px, 84vw);
+    align-items: stretch;
+    padding: 12px 12px 14px;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-brand-name,
+  .gem-ws-sidebar.is-collapsed .gem-ws-nav-label,
+  .gem-ws-sidebar.is-collapsed .gem-ws-temp-label {
+    display: inline;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-sidebar-brand {
+    display: inline-flex;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-search,
+  .gem-ws-sidebar.is-collapsed .gem-ws-conv-scroll {
+    display: flex;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-theme-segment {
+    display: grid;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-sidebar-top {
+    justify-content: flex-start;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-primary-actions,
+  .gem-ws-sidebar.is-collapsed .gem-ws-footer-actions {
+    flex-direction: row;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-new-chat-btn {
+    width: auto;
+    height: auto;
+    flex: 1;
+    padding: 0 14px;
+    justify-content: flex-start;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-temp-chat-btn {
+    width: auto;
+    height: auto;
+    padding: 0 12px;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-nav-item {
+    width: 100%;
+    height: auto;
+    padding: 6px 12px;
+    justify-content: flex-start;
+  }
+
+  .gem-ws-sidebar.is-collapsed .gem-ws-footer-btn {
+    flex: 1;
+    width: auto;
+    height: auto;
+    padding: 0 10px;
+    justify-content: flex-start;
+  }
+
+  .gem-ws-studio-workbench {
+    grid-template-columns: 1fr;
+  }
+
+  .gem-ws-view-shell {
+    padding: 20px 18px 36px;
+  }
+}
+
+@media (max-width: 768px) {
+  .gem-ws-filter-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    scrollbar-width: none;
+  }
+
+  .gem-ws-filter-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .gem-ws-doc-grid,
+  .gem-ws-gem-grid,
+  .gem-ws-gem-grid--builtin,
+  .gem-ws-ext-grid,
+  .gem-ws-notebook-grid,
+  .gem-ws-brief-sections,
+  .gem-ws-sug-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .gem-ws-brief-showcase {
+    padding: 26px 18px 20px;
+    border-radius: 22px;
+  }
+
+  .gem-ws-quick-task-pill {
+    padding: 8px 10px 8px 14px;
+    gap: 8px;
+  }
+
+  .gem-ws-saved-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .gem-ws-row-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .gem-ws-view-title {
+    font-size: 22px;
+  }
+}
+
+@media (max-width: 480px) {
+  .gem-ws-view-shell {
+    padding: 14px 12px 28px;
+    gap: 14px;
+  }
+
+  .gem-ws-temp-banner {
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 10px 12px;
+  }
+
+  .gem-ws-modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .gem-ws-modal-card {
+    max-width: 100%;
+    border-radius: 22px 22px 0 0;
+    padding: 18px 16px 22px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gem-ws-sidebar,
+  .gem-ws-sidebar-scrim,
+  .gem-ws-btn,
+  .gem-ws-chip,
+  .gem-ws-card,
+  .gem-ws-switch,
+  .gem-ws-conv-menu-btn {
+    transition: none;
+  }
+}
+
+/* ==================== 1:1 官网 Library（我的内容）样式 ==================== */
+.gem-ws-library-official {
+  max-width: 740px;
+  margin: 0 auto;
+  padding: 28px 24px 64px !important;
+  gap: 24px !important;
+}
+
+.gem-lib-page-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 400;
+  color: var(--on-surface);
+  letter-spacing: -0.015em;
+}
+
+.gem-lib-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gem-lib-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.gem-lib-section-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+.gem-lib-doc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gem-lib-doc-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 18px;
+  border-radius: 16px;
+  border: 0;
+  background: var(--surface-container, #f3f4f6);
+  color: var(--on-surface);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 150ms ease;
+}
+
+.gem-lib-doc-row:hover {
+  background: var(--surface-active-pill, #e9ebee);
+}
+
+.gem-lib-doc-ico {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
+}
+
+.gem-lib-doc-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.gem-lib-doc-title {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-lib-doc-sub {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+}
+
+.gem-lib-media-grid-wrap .gem-media-grid {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 168px)) !important;
+  gap: 6px !important;
+}
+
+.gem-lib-media-grid-wrap .gem-media-card {
+  border-radius: 16px !important;
+  overflow: hidden !important;
+  border: 0 !important;
+  background: var(--surface-container, #f3f4f6) !important;
+  aspect-ratio: 1 / 1;
+}
+
+.gem-lib-media-grid-wrap .gem-media-card img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* ==================== 1:1 官网 Create images（图像创作）样式 ==================== */
+.gem-ws-images-official {
+  position: relative;
+  max-width: 780px;
+  min-height: calc(100% - 12px);
+  margin: 0 auto;
+  padding: 48px 20px 36px !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 26px !important;
+  background: radial-gradient(ellipse 68% 54% at 50% 48%, rgba(162, 210, 255, 0.34) 0%, rgba(206, 232, 255, 0.14) 55%, transparent 100%);
+}
+
+html.dark .gem-ws-images-official {
+  background: radial-gradient(ellipse 68% 54% at 50% 48%, rgba(66, 133, 244, 0.16) 0%, transparent 72%);
+}
+
+.gem-img-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.gem-img-hero-ico {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface);
+}
+
+.gem-img-hero-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 32px;
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--on-surface);
+}
+
+.gem-img-hero-sub {
+  margin: 0;
+  max-width: 520px;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--on-surface-variant);
+}
+
+.gem-img-stage {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 28px;
+}
+
+.gem-img-composer-card {
+  order: 1;
+  width: min(650px, 100%);
+  padding: 12px 14px 10px;
+  border-radius: 26px;
+  background: var(--composer-bg, #ffffff);
+  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.08), 0 0 2px rgba(0, 0, 0, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gem-img-badge-row {
+  display: none;
+}
+
+.gem-img-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 0;
+  background: var(--surface-active-pill, #eceef0);
+  color: var(--on-surface);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.gem-img-mode-pill-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.8);
+}
+
+.gem-img-composer-ta {
+  width: 100%;
+  min-height: 32px;
+  max-height: 140px;
+  resize: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--on-surface);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.5;
+  padding: 2px 4px;
+}
+
+.gem-img-composer-ta::placeholder {
+  color: var(--on-surface-low, #727676);
+}
+
+.gem-img-mid-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gem-img-mid-left,
+.gem-img-mid-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gem-img-icon-btn,
+.gem-img-submit-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 9999px;
+  border: 0;
+  background: transparent;
+  color: var(--on-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 150ms ease;
+}
+
+.gem-img-icon-btn:hover,
+.gem-img-submit-btn:hover {
+  background: var(--surface-hover);
+}
+
+.gem-img-submit-btn.is-ready {
+  background: var(--on-surface, #1f1f1f);
+  color: var(--surface-bright, #ffffff);
+}
+
+.gem-img-submit-btn.is-ready:hover {
+  opacity: 0.9;
+  background: var(--on-surface, #1f1f1f);
+}
+
+.gem-img-submit-btn.is-stop {
+  background: var(--surface-active-pill, #f0f0f0);
+}
+
+.gem-img-desk-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  padding: 6px 10px;
+  border-radius: 9999px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.gem-img-desk-model:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+
+.gem-img-opt-pill.is-selected {
+  border-color: var(--on-surface, #1f1f1f);
+  background: var(--surface-active-pill, #f3f4f6);
+}
+
+.gem-ws-ref-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex: 0 0 auto;
+}
+
+.gem-ws-tpl-chip {
+  background: var(--surface-active-pill, #eef3ff);
+}
+
+.gem-img-tpl-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+.gem-img-result-stage {
+  order: 2;
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gem-img-gen-skeleton {
+  width: 100%;
+  max-height: 440px;
+  min-height: 220px;
+  border-radius: 24px;
+  background: linear-gradient(110deg, #f3f4f6 20%, #e7ebf3 48%, #f3f4f6 76%);
+  background-size: 220% 100%;
+  animation: gem-skel-shimmer 1.6s ease-in-out infinite;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--outline-low, #e5e7eb);
+}
+
+html.dark .gem-img-gen-skeleton {
+  background: linear-gradient(110deg, #242629 20%, #2f3339 48%, #242629 76%);
+  background-size: 220% 100%;
+}
+
+.gem-img-gen-skeleton-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  padding: 20px;
+}
+
+.gem-img-gen-spinner {
+  width: 30px;
+  height: 30px;
+  border-radius: 9999px;
+  border: 3px solid rgba(26, 115, 232, 0.22);
+  border-top-color: #1a73e8;
+  animation: gem-spin 0.85s linear infinite;
+}
+
+@keyframes gem-spin {
+  to { transform: rotate(360deg); }
+}
+
+.gem-img-gen-label {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+
+.gem-img-gen-meta {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+}
+
+.gem-img-result-card {
+  border-radius: 24px;
+  overflow: hidden;
+  border: 1px solid var(--outline-low, #e5e7eb);
+  background: var(--surface-bright, #ffffff);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.06);
+}
+
+.gem-img-result-preview-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: #0f1115;
+  cursor: zoom-in;
+  line-height: 0;
+}
+
+.gem-img-result-img {
+  display: block;
+  width: 100%;
+  max-height: 520px;
+  object-fit: contain;
+  margin: 0 auto;
+}
+
+.gem-img-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--outline-low, #e5e7eb);
+}
+
+.gem-img-result-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low, #d8dce0);
+  background: var(--surface-bright, #ffffff);
+  color: var(--on-surface);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.gem-img-result-btn:hover {
+  background: var(--surface-hover);
+}
+
+.gem-img-result-btn--primary {
+  background: var(--on-surface, #1f1f1f);
+  border-color: var(--on-surface, #1f1f1f);
+  color: var(--surface-bright, #ffffff);
+}
+
+.gem-img-result-btn--primary:hover {
+  opacity: 0.9;
+  background: var(--on-surface, #1f1f1f);
+}
+
+.gem-img-result-text {
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--surface-hover, #f6f8fa);
+  color: var(--on-surface);
+  font-size: 14px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.gem-img-opt-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.gem-img-opt-pill {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low, #e5e7eb);
+  background: var(--surface-bright, #ffffff);
+  color: var(--on-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.gem-img-opt-pill:hover {
+  background: var(--surface-hover);
+}
+
+.gem-img-template-carousel {
+  order: 3;
+  width: 100%;
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 4px 2px 8px;
+  scrollbar-width: none;
+  justify-content: flex-start;
+}
+
+.gem-img-template-carousel::-webkit-scrollbar {
+  display: none;
+}
+
+.gem-img-tpl-card {
+  position: relative;
+  flex: 0 0 124px;
+  height: 158px;
+  border-radius: 36px;
+  border: 0;
+  overflow: hidden;
+  padding: 14px 12px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1), box-shadow 180ms ease;
+}
+
+.gem-img-tpl-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, transparent 48%, rgba(0, 0, 0, 0.48) 100%);
+  pointer-events: none;
+}
+
+.gem-img-tpl-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.14);
+}
+
+.gem-img-tpl-card.is-active {
+  outline: 2.5px solid var(--on-surface);
+  outline-offset: 2px;
+}
+
+.gem-img-tpl-label {
+  position: relative;
+  z-index: 1;
+  color: #ffffff;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 600;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.gem-studio-opt-popover {
+  min-width: 184px;
+  padding: 8px 6px !important;
+  border-radius: 18px !important;
+}
+
+.gem-studio-opt-title {
+  padding: 6px 12px 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--on-surface-muted);
+}
+
+.gem-studio-opt-row {
+  gap: 10px !important;
+  padding: 9px 12px !important;
+  border-radius: 10px !important;
+}
+
+.gem-studio-ratio-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+
+.gem-studio-opt-check {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--on-surface);
+}
+
+.gem-lib-loading-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.gem-lib-skel-row {
+  height: 62px;
+  border-radius: 16px;
+  background: linear-gradient(90deg, #f3f4f6 25%, #eaecef 50%, #f3f4f6 75%);
+  background-size: 200% 100%;
+  animation: gem-skel-shimmer 1.4s ease-in-out infinite;
+}
+
+html.dark .gem-lib-skel-row {
+  background: linear-gradient(90deg, #252628 25%, #2f3134 50%, #252628 75%);
+  background-size: 200% 100%;
+}
+
+@keyframes gem-skel-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (max-width: 768px) {
+  .gem-ws-library-official {
+    padding: 16px 16px 40px !important;
+  }
+
+  .gem-lib-media-grid-wrap .gem-mg-grid,
+  .gem-lib-media-grid-wrap .gem-mg-grid-row {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+
+  .gem-lib-media-grid-wrap .gem-mg-tile {
+    aspect-ratio: 1 / 1 !important;
+    border-radius: 16px !important;
+  }
+
+  .gem-ws-images-official {
+    padding: 20px 14px 16px !important;
+    justify-content: space-between;
+    gap: 18px !important;
+  }
+
+  .gem-img-hero-title {
+    font-size: 28px;
+  }
+
+  .gem-img-stage {
+    flex: 1 1 auto;
+    justify-content: space-between;
+    gap: 20px;
+  }
+
+  /* 移动端 1:1 复刻 off_mob_images.png 与用户图 2：模板横向画廊在上方，白色圆角输入卡在底部 */
+  .gem-img-template-carousel {
+    order: 1;
+  }
+
+  .gem-img-composer-card {
+    order: 3;
+    width: 100%;
+    border-radius: 24px;
+    padding: 10px 12px;
+    gap: 6px;
+  }
+
+  .gem-img-result-stage {
+    order: 2;
+  }
+
+  .gem-img-badge-row {
+    display: flex;
+    align-items: center;
+  }
+
+  .gem-img-mode-pill--desk,
+  .gem-img-desk-model {
+    display: none;
+  }
+
+  .gem-img-opt-pill .gem-img-opt-label:first-of-type {
+    font-size: 13px;
+  }
+
+  .gem-img-tpl-card {
+    flex: 0 0 116px;
+    height: 152px;
+    border-radius: 34px;
+  }
+}

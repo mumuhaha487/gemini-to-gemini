@@ -1,0 +1,3948 @@
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+import { execFile, spawn } from "node:child_process";
+import { chromium } from "playwright";
+import { createX11FocusLock } from "./x11-native-input.mjs";
+import { db as defaultDb, getConfig as defaultGetConfig, setConfig as defaultSetConfig, getAllConfig as defaultGetAllConfig } from "./db.mjs";
+import {
+  isDirectProxy,
+  maskProxyUrl,
+  normalizeProxyUrl,
+  reclaimProfileLock,
+  sanitizeBrowserError,
+  testProxyUpstream,
+  toChromiumProxyConfig,
+} from "./proxy-net.mjs";
+import {
+  DEFAULT_LOCAL_PROXY_URL,
+  RELAY_ERROR_CODES,
+  createRelayError,
+  isAllowedGoogleUrl,
+  signMediaToken as relaySignMediaToken,
+  verifyMediaToken as relayVerifyMediaToken,
+} from "./relay-provider.mjs";
+import {
+  invalidateConversationCache,
+  normalizeCid,
+  listConversations,
+  getConversation,
+  getConversationMediaUrls,
+  pinConversation,
+  renameConversation,
+  deleteConversation,
+  enterTempChat,
+  disposeTempChat,
+  refreshMediaTokens,
+} from "./slot-conversations.mjs";
+import { createLocalTextCacheStore } from "./local-text-cache.mjs";
+import {
+  streamChatMessage,
+  stopGeneration,
+  editUserTurn,
+  regenerateTurn,
+  switchDraft,
+  modifyResponse,
+  submitFeedback,
+  createShareLink,
+  openCanvas,
+  syncCanvasEdit,
+  exportCanvas,
+  approveDeepResearch,
+} from "./slot-chat-actions.mjs";
+import {
+  getLibrary,
+  getImagesStudio,
+  generateStudioImage,
+  listScheduledTasks,
+  createScheduledTask,
+  updateScheduledTask,
+  deleteScheduledTask,
+  getDailyBrief,
+  refreshDailyBrief,
+  listGems,
+  createGem,
+  updateGem,
+  deleteGem,
+  listSavedInfo,
+  upsertSavedInfo,
+  createSavedInfo,
+  updateSavedInfo,
+  deleteSavedInfo,
+  listExtensions,
+  toggleExtension,
+  listNotebooks,
+  createNotebook,
+  attachNotebookSource,
+} from "./slot-workspace-features.mjs";
+import {
+  DEFAULT_TASK_LEASE_TTL_MS,
+  attachTaskStream,
+  takeoverTask,
+  releaseTask,
+  forwardTaskInput,
+  getTaskBrowserState,
+  forceReleaseTaskForSlot,
+  disposeTaskBrowser,
+} from "./slot-task-browser.mjs";
+
+/**
+ * M06B Modular Slot Pool Orchestration Foundation:
+ * - Decoupled from admin/login modules via dependency injection and the locked SlotPool operational
+ *   contract (listSlotStatuses, getAdminOverview, suspendSlotForLogin, resumeSlotAfterLogin,
+ *   resetSlot, stopSlot, reloadSlots, shutdownAll).
+ * - Exposes the full 17-item SlotRuntimeContext contract to M03, M04, and M05.
+ * - Launches every Chromium instance strictly via proxy-net.mjs toChromiumProxyConfig(proxyUrl) over
+ *   local 10808 with RAM tmpfs cache /dev/shm/gemini-chrome-cache-<slotId>.
+ * - Pure streaming architecture: zero in-RAM base64 media caches, zero whole-body RPC buffering,
+ *   zero disk writes for business data.
+ * - Maintains a 60-second in-memory Google cookie snapshot (zero disk) for lock-free concurrent M01 media
+ *   and upload streaming relays.
+ * - Upgraded FIFO enqueue() queue with real-time { userId, cid, requestId } aheadCount broadcasts,
+ *   immediate AbortSignal dequeue cancellation, and Task takeover non-holder navigation freeze.
+ * - Unified 8-enum error classification mapper that redacts stacks, paths, and credentials.
+ */
+
+export const GEMINI_APP_URL = "https://gemini.google.com/app";
+export const DEFAULT_COOKIE_SNAPSHOT_TTL_MS = 60_000;
+export const DEFAULT_HEALTH_CACHE_TTL_MS = 60_000;
+export const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
+export const DEFAULT_MAX_SLOT_QUEUE = 30;
+export const DEFAULT_TASK_LEASE_MIN_TTL_MS = 5_000;
+export const DEFAULT_TASK_LEASE_MAX_TTL_MS = 10 * 60_000;
+export const MAX_TEMP_SESSION_IDS = 256;
+export const MAX_OWNERSHIP_ENTRIES = 2000;
+export const SLOT_ERROR_CODES = RELAY_ERROR_CODES;
+
+const KNOWN_ERROR_CODES = new Set(SLOT_ERROR_CODES);
+
+export const DEFAULT_ULTRA_MODELS = Object.freeze([
+  { id: "auto", triggerLabel: "Auto", title: "Auto", subtitle: "Adapts to your needs", taskAllowed: false },
+  { id: "hydrogen", triggerLabel: "Hydrogen", title: "Everyday help", subtitle: "4 Hydrogen", taskAllowed: true },
+  { id: "neon", triggerLabel: "Neon", title: "Deeper analysis", subtitle: "4 Neon", taskAllowed: true },
+  { id: "carbon", triggerLabel: "Carbon", title: "Code & complex work", subtitle: "4 Carbon", taskAllowed: true },
+]);
+
+export const DEFAULT_THINKING_LEVELS = Object.freeze([
+  { id: "fast", label: "快速", labelEn: "Fast", subtitle: "Fast and efficient" },
+  { id: "balanced", label: "均衡", labelEn: "Balanced", subtitle: "Balanced depth" },
+  { id: "deep", label: "深度思考", labelEn: "Deep", subtitle: "Extra thorough" },
+]);
+
+const COOKIE_SNAPSHOT_URLS = Object.freeze([
+  "https://gemini.google.com",
+  "https://google.com",
+  "https://accounts.google.com",
+  "https://googleusercontent.com",
+  "https://lh3.googleusercontent.com",
+  "https://ggpht.com",
+  "https://gstatic.com",
+  "https://gvt1.com",
+  "https://youtube.com",
+  "https://ytimg.com",
+  "https://googleapis.com",
+  "https://push.clients6.google.com",
+  "https://clients6.google.com",
+]);
+
+const ERROR_DEFAULT_STATUS = Object.freeze({
+  PROXY_10808_ERROR: 502,
+  SLOT_AUTH_EXPIRED: 401,
+  MEDIA_TOKEN_EXPIRED: 410,
+  UPSTREAM_TIMEOUT: 504,
+  UPSTREAM_BUSY: 503,
+  UNSUPPORTED_FILE: 400,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+});
+
+const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
+  PROXY_10808_ERROR: "服务通道暂时不可用，请稍后重试",
+  SLOT_AUTH_EXPIRED: "当前绑定账号登录已失效，请联系管理员重新验证",
+  MEDIA_TOKEN_EXPIRED: "媒体链接已过期，正在为你重新拉取…",
+  UPSTREAM_TIMEOUT: "本次响应超时，点击即可原地重试",
+  UPSTREAM_BUSY: "上游服务暂时繁忙，请稍后再试",
+  UNSUPPORTED_FILE: "文件格式不支持或超出当前限制，请更换后重试",
+  FORBIDDEN: "当前账号无权执行该操作",
+  NOT_FOUND: "未找到请求的内容，可能已被删除",
+});
+
+const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
+  PROXY_10808_ERROR: "本机 10808 中转通道连接异常，请管理员检查代理服务",
+  SLOT_AUTH_EXPIRED: "当前绑定账号登录已失效，请联系管理员重新验证",
+  MEDIA_TOKEN_EXPIRED: "媒体链接已过期，正在为你重新拉取…",
+  UPSTREAM_TIMEOUT: "本次响应超时，点击即可原地重试",
+  UPSTREAM_BUSY: "上游服务暂时繁忙，请稍后再试",
+  UNSUPPORTED_FILE: "文件格式不支持或超出当前限制，请更换后重试",
+  FORBIDDEN: "当前账号无权执行该操作",
+  NOT_FOUND: "未找到请求的内容，可能已被删除",
+});
+
+function createAbortError(reason = "REQUEST_ABORTED") {
+  if (reason instanceof Error && (reason.name === "AbortError" || reason.code === "ABORT_ERR")) {
+    if (!Number.isInteger(reason.status)) reason.status = 499;
+    return reason;
+  }
+  const err = new Error(typeof reason === "string" && reason ? reason : "请求已取消");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  err.status = 499;
+  return err;
+}
+
+function isAbortLikeError(err) {
+  return Boolean(
+    err &&
+      (err.name === "AbortError" ||
+        err.code === "ABORT_ERR" ||
+        err.code === "ERR_STREAM_PREMATURE_CLOSE" ||
+        err.code === "ERR_STREAM_DESTROYED")
+  );
+}
+
+function isTargetClosedError(err) {
+  const msg = String(err?.message || "");
+  return /Target page, context or browser has been closed|Browser has been closed|Page crashed|Session closed|Execution context was destroyed/i.test(
+    msg
+  );
+}
+
+function clamp(value, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, n));
+}
+
+function sanitizeSlotIdForPath(slotId) {
+  const raw = String(slotId ?? "").trim();
+  if (!raw || !/^[a-zA-Z0-9_-]{2,80}$/.test(raw)) return "";
+  return raw;
+}
+
+function resolveDefaultCacheBaseDir() {
+  try {
+    if (process.platform !== "win32" && fs.existsSync("/dev/shm") && fs.statSync("/dev/shm").isDirectory()) {
+      return "/dev/shm";
+    }
+  } catch {}
+  return os.tmpdir();
+}
+
+function resolveDefaultChromeExecutable() {
+  const envBin = String(process.env.CHROME_EXECUTABLE_PATH || "").trim();
+  if (envBin) return envBin;
+  if (process.platform === "win32") {
+    const candidates = [
+      path.join(process.env.PROGRAMFILES || "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe"),
+    ];
+    for (const c of candidates) {
+      try {
+        if (c && fs.existsSync(c)) return c;
+      } catch {}
+    }
+    return "chrome";
+  }
+  if (process.platform === "darwin") {
+    return "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  }
+  return "/usr/bin/google-chrome-stable";
+}
+
+function resolveCacheDirForSlot(cacheBaseDir, slotId) {
+  const safeId = sanitizeSlotIdForPath(slotId);
+  if (!safeId) return "";
+  const baseResolved = path.resolve(String(cacheBaseDir || resolveDefaultCacheBaseDir()));
+  const candidate = path.resolve(baseResolved, `gemini-chrome-cache-${safeId}`);
+  if (!candidate.startsWith(baseResolved + path.sep)) return "";
+  return candidate;
+}
+
+function removeSlotCacheDir(cacheBaseDir, slotId) {
+  const cacheDir = resolveCacheDirForSlot(cacheBaseDir, slotId);
+  if (!cacheDir) return false;
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSlotStorageStatePath(profileDir) {
+  const clean = String(profileDir || "").trim();
+  if (!clean) return "";
+  const resolved = path.resolve(clean);
+  if (path.basename(resolved) === "profile") {
+    return path.join(path.dirname(resolved), "storage-state.json");
+  }
+  return path.join(resolved, "storage-state.json");
+}
+
+function isValidStorageStateFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && typeof parsed === "object" && Array.isArray(parsed.cookies));
+  } catch {
+    return false;
+  }
+}
+
+function createConfigStoreFromDb(dbHandle, overrides = {}) {
+  const getConfigFn =
+    typeof overrides.getConfig === "function"
+      ? overrides.getConfig
+      : (key, fallback = "") => {
+          try {
+            const row = dbHandle.prepare("SELECT value FROM system_config WHERE key = ?").get(key);
+            return row ? row.value : fallback;
+          } catch {
+            return fallback;
+          }
+        };
+  const setConfigFn =
+    typeof overrides.setConfig === "function"
+      ? overrides.setConfig
+      : (key, value) => {
+          dbHandle
+            .prepare(
+              "INSERT INTO system_config(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+            .run(key, String(value));
+        };
+  const getAllConfigFn =
+    typeof overrides.getAllConfig === "function"
+      ? overrides.getAllConfig
+      : () => {
+          const rows = dbHandle.prepare("SELECT key, value FROM system_config").all();
+          const out = {};
+          for (const r of rows) out[r.key] = r.value;
+          return out;
+        };
+  return {
+    getConfig: getConfigFn,
+    setConfig: setConfigFn,
+    getAllConfig: getAllConfigFn,
+  };
+}
+
+/**
+ * Redacts credentials, cookies, tokens, internal file paths, and JS stack traces
+ * so no internal secret or stack ever leaks across HTTP/SSE responses.
+ */
+export function redactSensitiveErrorText(rawText) {
+  let text = String(rawText ?? "").trim();
+  if (!text) return "";
+
+  // Drop multi-line stack traces completely
+  const stackIdx = text.search(/\n\s+at\s+/);
+  if (stackIdx !== -1) {
+    text = text.slice(0, stackIdx).trim();
+  }
+  const firstLine = text.split(/\r?\n/)[0].trim();
+  text = firstLine;
+
+  // Strip secrets, cookies, bearer tokens, Cloudflare/R2 keys, 64-hex secrets, and file paths
+  text = text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:cfat_[A-Za-z0-9_-]+)\b/gi, "[REDACTED]")
+    .replace(/\b(?:__Secure-1PSID(?:TS|CC)?|SAPISID|SID|HSID|SSID|APISID|g_session)\s*=\s*[^;\s,'"]+/gi, "$1=[REDACTED]")
+    .replace(/\b(?:cookie|authorization|set-cookie|relay_secret|tunnel_token|password|passwd|secret_access_key|access_key_id)\s*[:=]\s*[^\s,;"'}]+/gi, "[REDACTED]")
+    .replace(/\b[0-9a-f]{48,128}\b/gi, "[REDACTED]")
+    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, "[PATH]")
+    .replace(/[A-Za-z]:\\[^\s'"]+/g, "[PATH]");
+
+  if (text.length > 220) {
+    text = `${text.slice(0, 217)}...`;
+  }
+  return text;
+}
+
+export function createSlotError(status, code, message, cause = null) {
+  const safeCode = KNOWN_ERROR_CODES.has(code) ? code : "PROXY_10808_ERROR";
+  const safeStatus = Number.isInteger(status) ? status : ERROR_DEFAULT_STATUS[safeCode] || 500;
+  return createRelayError(safeStatus, safeCode, String(message || USER_FRIENDLY_ERROR_MESSAGES[safeCode]), cause);
+}
+
+/**
+ * Unified 8-enum error classification mapper:
+ * Maps any Playwright, proxy-net, M01-M05, or runtime error into one of the exact 8 contract codes
+ * while completely stripping internal stack traces and sensitive tokens.
+ */
+export function classifySlotError(err, fallback = {}) {
+  const fallbackCode = KNOWN_ERROR_CODES.has(fallback?.code) ? fallback.code : "PROXY_10808_ERROR";
+  const fallbackStatus = Number.isInteger(fallback?.status)
+    ? fallback.status
+    : ERROR_DEFAULT_STATUS[fallbackCode] || 502;
+  const fallbackMessage = String(fallback?.message || USER_FRIENDLY_ERROR_MESSAGES[fallbackCode]);
+
+  if (!err) {
+    return {
+      status: fallbackStatus,
+      code: fallbackCode,
+      message: fallbackMessage,
+      adminMessage: ADMIN_FRIENDLY_ERROR_MESSAGES[fallbackCode] || fallbackMessage,
+    };
+  }
+
+  const rawCode = String(err.code || "").trim().toUpperCase();
+  const rawStatus = Number.isInteger(err.status) ? err.status : Number.isInteger(err.statusCode) ? err.statusCode : 0;
+  const rawMessage = String(err.message || err || "").trim();
+  const lower = rawMessage.toLowerCase();
+
+  let code = "";
+  let status = rawStatus;
+
+  if (KNOWN_ERROR_CODES.has(rawCode)) {
+    code = rawCode;
+    if (!status || status < 400 || status > 599) {
+      status = ERROR_DEFAULT_STATUS[code] || 500;
+    }
+  } else if (
+    rawStatus === 410 ||
+    lower.includes("media_token_expired") ||
+    lower.includes("token expired") ||
+    rawMessage.includes("媒体链接已过期")
+  ) {
+    code = "MEDIA_TOKEN_EXPIRED";
+    status = 410;
+  } else if (
+    rawStatus === 401 ||
+    lower.includes("slot_auth_expired") ||
+    lower.includes("accounts.google.com") ||
+    lower.includes("unauthorized") ||
+    lower.includes("not signed in") ||
+    rawMessage.includes("登录已失效") ||
+    rawMessage.includes("未登录")
+  ) {
+    code = "SLOT_AUTH_EXPIRED";
+    status = 401;
+  } else if (
+    rawStatus === 413 ||
+    err.type === "entity.too.large" ||
+    lower.includes("inlinefiles") ||
+    lower.includes("unsupported_file") ||
+    lower.includes("unsupported file") ||
+    lower.includes("invalid mime") ||
+    rawMessage.includes("文件格式不支持") ||
+    rawMessage.includes("超出大小限制") ||
+    rawMessage.includes("废除 inlineFiles")
+  ) {
+    code = "UNSUPPORTED_FILE";
+    status = rawStatus === 413 ? 413 : 400;
+  } else if (
+    rawStatus === 403 ||
+    rawCode === "ERR_REDIRECT_BLOCKED" ||
+    lower.includes("forbidden") ||
+    lower.includes("cross-slot") ||
+    lower.includes("cross-user") ||
+    lower.includes("allowlist") ||
+    rawMessage.includes("无权") ||
+    rawMessage.includes("越权") ||
+    rawMessage.includes("白名单")
+  ) {
+    code = "FORBIDDEN";
+    status = 403;
+  } else if (
+    rawStatus === 404 ||
+    lower.includes("not_found") ||
+    lower.includes("not found") ||
+    rawMessage.includes("不存在") ||
+    rawMessage.includes("未找到")
+  ) {
+    code = "NOT_FOUND";
+    status = 404;
+  } else if (
+    rawStatus === 504 ||
+    rawStatus === 499 ||
+    rawCode === "ETIMEDOUT" ||
+    rawCode === "ESOCKETTIMEDOUT" ||
+    err.name === "TimeoutError" ||
+    isAbortLikeError(err) ||
+    /timed?\s*out|timeout|超时/i.test(rawMessage)
+  ) {
+    code = "UPSTREAM_TIMEOUT";
+    status = rawStatus === 499 || isAbortLikeError(err) ? 499 : 504;
+  } else if (
+    rawStatus === 429 ||
+    rawStatus === 503 ||
+    rawStatus === 409 ||
+    rawStatus === 423 ||
+    /google\.com\/sorry|captcha|too many requests|rate.?limit|busy|locked|takeover|队列繁忙|远程登录验证|接管/i.test(
+      rawMessage
+    )
+  ) {
+    code = "UPSTREAM_BUSY";
+    status = rawStatus === 409 ? 409 : rawStatus === 423 ? 423 : rawStatus === 429 ? 429 : 503;
+  } else if (
+    rawStatus === 502 ||
+    rawCode === "ECONNREFUSED" ||
+    rawCode === "ECONNRESET" ||
+    rawCode === "ENOTFOUND" ||
+    rawCode === "EHOSTUNREACH" ||
+    rawCode === "ERR_TOO_MANY_REDIRECTS" ||
+    /socks|10808|proxy|err_proxy|err_tunnel|net::err_|browser.*closed|singletonlock|chromium/i.test(rawMessage)
+  ) {
+    code = "PROXY_10808_ERROR";
+    status = 502;
+  } else if (rawStatus === 400) {
+    code = "FORBIDDEN";
+    status = 400;
+  } else {
+    code = fallbackCode;
+    status = fallbackStatus;
+  }
+
+  // Keep safe domain-authored Chinese messages from known contract errors, never leaking raw stacks/secrets
+  const isCleanDomainError =
+    KNOWN_ERROR_CODES.has(rawCode) &&
+    rawMessage.length > 0 &&
+    rawMessage.length <= 200 &&
+    !/\n\s+at\s+/.test(rawMessage) &&
+    !/\/workspace\/|\/root\/|cfat_|__Secure-1PSID|Bearer\s+/i.test(rawMessage);
+
+  const safeRedacted = redactSensitiveErrorText(rawMessage);
+  const userMessage = isCleanDomainError ? safeRedacted : USER_FRIENDLY_ERROR_MESSAGES[code] || fallbackMessage;
+  const adminMessage = isCleanDomainError
+    ? safeRedacted
+    : ADMIN_FRIENDLY_ERROR_MESSAGES[code] || safeRedacted || fallbackMessage;
+
+  return {
+    status,
+    code,
+    message: userMessage,
+    adminMessage,
+  };
+}
+
+export function formatSafeErrorResponse(err, { isAdmin = false, fallbackStatus, fallbackCode, fallbackMessage } = {}) {
+  const mapped = classifySlotError(err, {
+    status: fallbackStatus,
+    code: fallbackCode,
+    message: fallbackMessage,
+  });
+  const body = {
+    ok: false,
+    code: mapped.code,
+    error: isAdmin ? mapped.adminMessage : mapped.message,
+  };
+  if (isAdmin && mapped.adminMessage && mapped.adminMessage !== mapped.message) {
+    body.detail = mapped.adminMessage;
+  }
+  return {
+    status: mapped.status,
+    code: mapped.code,
+    body,
+  };
+}
+
+function cookieMatchesUrl(cookie, targetUrlObj, nowSec) {
+  if (!cookie || !cookie.name || cookie.value === undefined) return false;
+  if (Number.isFinite(Number(cookie.expires)) && Number(cookie.expires) > 0 && Number(cookie.expires) <= nowSec) {
+    return false;
+  }
+  if (cookie.secure && targetUrlObj.protocol !== "https:") return false;
+
+  const host = targetUrlObj.hostname.toLowerCase();
+  const domain = String(cookie.domain || "").trim().toLowerCase().replace(/^\./, "");
+  if (!domain) return false;
+
+  const exactOrSubdomain = host === domain || host.endsWith(`.${domain}`);
+  // Google auth cookies on .google.com are also attached to googleusercontent.com / ggpht.com media hops
+  const googleAuthCrossDomain =
+    (domain === "google.com" || domain === "googleusercontent.com") &&
+    (host.endsWith(".googleusercontent.com") ||
+      host === "googleusercontent.com" ||
+      host.endsWith(".ggpht.com") ||
+      host === "ggpht.com" ||
+      host.endsWith(".google.com") ||
+      host === "google.com");
+
+  if (!exactOrSubdomain && !googleAuthCrossDomain) {
+    return false;
+  }
+
+  const cookiePath = String(cookie.path || "/");
+  if (exactOrSubdomain && cookiePath !== "/" && !targetUrlObj.pathname.startsWith(cookiePath)) {
+    return false;
+  }
+  return true;
+}
+
+export class GeminiSlotRuntime {
+  constructor(slotRow, pool) {
+    this.slotId = String(slotRow.id).trim();
+    this.name = String(slotRow.name || this.slotId);
+    this.description = String(slotRow.description || "");
+    this.profileDir = String(slotRow.profile_dir || "");
+    this.proxyOverride = String(slotRow.proxy_override || "");
+    this.enabled = Boolean(slotRow.enabled !== 0 && slotRow.enabled !== false);
+    this.pool = pool;
+
+    this.context = null;
+    this.page = null;
+    this.launching = null;
+    this.disposed = false;
+    this._loginLocked = false;
+    this._invalidatingConvCache = false;
+
+    // Expose configStore for M01/M05 helpers when running in isolated test DBs
+    this.configStore = pool.configStore;
+    this.store = pool.configStore;
+
+    // Bounded in-memory caches (ZERO business data on disk, ZERO image base64 buffers!)
+    this.convCache = new Map();
+    this._tempSessions = new Set();
+
+    // 60-second in-memory Google cookie snapshot for lock-free concurrent M01 media/upload relays
+    this._cookieSnapshot = {
+      cookies: [],
+      fetchedAt: 0,
+      refreshing: null,
+    };
+
+    // Active abort controllers keyed by requestId
+    this._abortControllers = new Map();
+
+    // Single-owner Task takeover lease
+    this._taskLease = null;
+
+    // Upgraded FIFO queue with real-time position broadcasting & AbortSignal immediate dequeue
+    this._queueWaiters = [];
+    this._runningEntry = null;
+    this._queueSeq = 0;
+    this.queueEmitter = new EventEmitter();
+    this.queueEmitter.setMaxListeners(100);
+
+    // Multi-tab concurrent page pool (zero user queueing up to pool.maxConcurrentTabs!)
+    this._extraIdlePages = [];
+    this._checkedOutPages = new Set();
+    this._primaryPageInUse = false;
+    this._cidPageMap = new Map();
+    this._cidSerialChains = new Map();
+    this._tabPoolWaiters = [];
+
+    // Zero-tampering Node-side blob: -> Google HTTPS media mapper (for Nano Banana generated images)
+    this._recentGoogleImages = [];
+    this._blobMediaMap = new Map();
+
+    // Health & models lightweight metadata caches (zero binary blobs)
+    this._inFlight = {
+      health: null,
+      models: null,
+    };
+    this.lastHealthAt = 0;
+    this.lastModels = null;
+    this.lastModelsAt = 0;
+    this.lastActivityAt = pool.nowFn();
+    this._lastStateSavedAt = 0;
+    this._launchedProxyUrl = "";
+    this._usesSharedBrowser = false;
+    this._usesNativeChromeX11 = false;
+    this._nativeChromeChild = null;
+    this._nativeCdpBrowser = null;
+    this._nativeCdpPort = 0;
+    this.cachedGoogleProfile = { displayName: "", tier: "" };
+    this.lastRunningCids = [];
+    this.lastHealth = {
+      online: false,
+      captchaBlocked: false,
+      browserPid: null,
+      proxyUrl: maskProxyUrl(this.getProxyUrl()),
+      proxyLatencyMs: null,
+      proxyOk: false,
+      googleSignedIn: false,
+      googleAccount: "",
+      googleDisplayName: "",
+      googleTier: "",
+      runningCids: [],
+      taskModeAvailable: false,
+      currentModel: "",
+      availableModels: DEFAULT_ULTRA_MODELS,
+      thinkingLevels: DEFAULT_THINKING_LEVELS,
+      lastCheckedAt: null,
+      error: null,
+    };
+  }
+
+  // ================= 17-ITEM SlotRuntimeContext CONTRACT =================
+
+  getProxyUrl() {
+    const raw =
+      this.proxyOverride ||
+      this.pool?.configStore?.getConfig?.("default_proxy", DEFAULT_LOCAL_PROXY_URL) ||
+      DEFAULT_LOCAL_PROXY_URL;
+    return normalizeProxyUrl(raw);
+  }
+
+  getEffectiveProxy() {
+    return this.getProxyUrl();
+  }
+
+  isLoginLocked() {
+    return Boolean(this._loginLocked || this.pool?.isLoginLocked?.(this.slotId));
+  }
+
+  get nativeX11Display() {
+    return this._usesNativeChromeX11 && process.platform === "linux"
+      ? String(this.pool?.nativeChromeDisplay || "").trim()
+      : "";
+  }
+
+  withX11InputLock(fn, opts = {}) {
+    if (this.pool && typeof this.pool.withX11InputLock === "function") {
+      return this.pool.withX11InputLock(fn, opts);
+    }
+    return Promise.resolve().then(fn);
+  }
+
+  get queueDepth() {
+    return this._queueWaiters.length;
+  }
+
+  get pendingCount() {
+    return (
+      this._queueWaiters.length +
+      (this._runningEntry ? 1 : 0) +
+      this._checkedOutPages.size +
+      this._tabPoolWaiters.length
+    );
+  }
+
+  get busy() {
+    return Boolean(this._runningEntry || this._checkedOutPages.size > 0);
+  }
+
+  _isSpecificPageClosed(page) {
+    if (!page) return true;
+    try {
+      return typeof page.isClosed === "function" ? Boolean(page.isClosed()) : false;
+    } catch {
+      return true;
+    }
+  }
+
+  bindCidPage(cid, page) {
+    const normCid = normalizeCid(cid);
+    if (!normCid || !page) return;
+    this._cidPageMap.set(normCid, page);
+  }
+
+  unbindCidPage(cid, page = null) {
+    const normCid = normalizeCid(cid);
+    if (!normCid) return;
+    if (!page || this._cidPageMap.get(normCid) === page) {
+      this._cidPageMap.delete(normCid);
+    }
+  }
+
+  getPageForCid(cid) {
+    const normCid = normalizeCid(cid);
+    if (normCid) {
+      const mapped = this._cidPageMap.get(normCid);
+      if (mapped && !this._isSpecificPageClosed(mapped)) {
+        return mapped;
+      }
+    }
+    return this.page;
+  }
+
+  async _acquirePooledPage({ signal = null } = {}) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason || "USER_STOP");
+    }
+    if (this.disposed) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启");
+    }
+    if (this.isLoginLocked()) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+    }
+    if (!this.context || !this.page || this._isPageClosed()) {
+      await this.ensureReady();
+    }
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason || "USER_STOP");
+    }
+
+    // 1. Primary warm page if completely free and not under another user's Task takeover lease
+    if (!this._primaryPageInUse && !this._runningEntry && this.page && !this._isSpecificPageClosed(this.page)) {
+      this._primaryPageInUse = true;
+      this._checkedOutPages.add(this.page);
+      return this.page;
+    }
+
+    // 2. Reuse a pre-warmed idle extra tab if available
+    while (this._extraIdlePages.length > 0) {
+      const candidate = this._extraIdlePages.pop();
+      if (candidate && !this._isSpecificPageClosed(candidate)) {
+        this._checkedOutPages.add(candidate);
+        return candidate;
+      }
+    }
+
+    // 3. Open a fresh concurrent tab inside the same authenticated BrowserContext (zero queueing!)
+    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
+    if (this._checkedOutPages.size < maxTabs && this.context && typeof this.context.newPage === "function") {
+      const tab = await this.context.newPage();
+      if (typeof tab.setDefaultTimeout === "function") {
+        tab.setDefaultTimeout(30_000);
+      }
+      this._checkedOutPages.add(tab);
+      return tab;
+    }
+
+    // 4. All maxTabs are simultaneously busy: wait for next released tab (cancellable via signal)
+    return await new Promise((resolve, reject) => {
+      const waiter = {
+        resolve,
+        reject,
+        settled: false,
+        signal,
+        onAbort: null,
+      };
+      if (signal && typeof signal.addEventListener === "function") {
+        waiter.onAbort = () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          const idx = this._tabPoolWaiters.indexOf(waiter);
+          if (idx !== -1) this._tabPoolWaiters.splice(idx, 1);
+          reject(createAbortError(signal.reason || "QUEUE_CANCELLED"));
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      this._tabPoolWaiters.push(waiter);
+    });
+  }
+
+  _releasePooledPage(page, { recycle = true } = {}) {
+    if (!page) return;
+    this._checkedOutPages.delete(page);
+    if (page === this.page) {
+      this._primaryPageInUse = false;
+    }
+    for (const [k, v] of Array.from(this._cidPageMap.entries())) {
+      if (v === page) this._cidPageMap.delete(k);
+    }
+
+    const pageUsable = !this.disposed && !this.isLoginLocked() && !this._isSpecificPageClosed(page);
+    if (page === this.page && pageUsable && this._queueWaiters.length > 0) {
+      this._pumpQueue();
+      if (this._runningEntry) {
+        return;
+      }
+    }
+    if (pageUsable && recycle) {
+      while (this._tabPoolWaiters.length > 0) {
+        const waiter = this._tabPoolWaiters.shift();
+        if (!waiter || waiter.settled) continue;
+        waiter.settled = true;
+        if (waiter.onAbort && waiter.signal) {
+          try {
+            waiter.signal.removeEventListener("abort", waiter.onAbort);
+          } catch {}
+        }
+        if (page === this.page) this._primaryPageInUse = true;
+        this._checkedOutPages.add(page);
+        waiter.resolve(page);
+        return;
+      }
+    }
+
+    if (page !== this.page) {
+      if (pageUsable && recycle && this._extraIdlePages.length < 2) {
+        this._extraIdlePages.push(page);
+      } else {
+        try {
+          void page.close?.().catch?.(() => {});
+        } catch {}
+      }
+    }
+  }
+
+  async runConcurrentPageTask(taskFn, opts = {}) {
+    this.lastActivityAt = this.pool.nowFn();
+    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
+    if (maxTabs <= 1) {
+      return await this.enqueue(() => taskFn(this), opts);
+    }
+    if (typeof taskFn !== "function") {
+      throw createSlotError(400, "FORBIDDEN", "任务必须为可执行函数");
+    }
+    if (this.disposed) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启");
+    }
+    if (this.isLoginLocked()) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+    }
+    const signal = opts?.signal || null;
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason || "QUEUE_CANCELLED");
+    }
+
+    const normCid = normalizeCid(opts?.cid);
+    const runBody = async () => {
+      const page = await this._acquirePooledPage({ signal });
+      if (normCid) this.bindCidPage(normCid, page);
+      const scopedRuntime = new Proxy(this, {
+        get(target, prop) {
+          if (prop === "page") return page;
+          const val = Reflect.get(target, prop, target);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+      const timeoutMs = opts?.timeoutMs !== undefined ? Number(opts.timeoutMs) : 180_000;
+      let timer = null;
+      let recycle = true;
+      try {
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+          return await taskFn(scopedRuntime);
+        }
+        return await Promise.race([
+          Promise.resolve().then(() => taskFn(scopedRuntime)),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              recycle = false;
+              reject(createSlotError(504, "UPSTREAM_TIMEOUT", `槽位操作超时 (${Math.round(timeoutMs / 1000)}s)`));
+            }, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } catch (err) {
+        if (signal?.aborted || isTargetClosedError(err)) {
+          recycle = false;
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+        this.lastActivityAt = this.pool.nowFn();
+        this._releasePooledPage(page, { recycle });
+      }
+    };
+
+    // Only serialize requests targeting the exact same non-empty cid; all new chats and distinct cids run 100% concurrently!
+    if (!normCid) {
+      return await runBody();
+    }
+    const prev = this._cidSerialChains.get(normCid) || Promise.resolve();
+    const next = prev.catch(() => {}).then(runBody);
+    const tracked = next.finally(() => {
+      if (this._cidSerialChains.get(normCid) === tracked) {
+        this._cidSerialChains.delete(normCid);
+      }
+    });
+    this._cidSerialChains.set(normCid, tracked);
+    return await next;
+  }
+
+  async ensureReady() {
+    if (this.disposed) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启");
+    }
+    if (this.isLoginLocked()) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+    }
+    if (this.context && this.page && !this._isPageClosed()) {
+      return { slotId: this.slotId, page: this.page, context: this.context, online: true };
+    }
+    if (this.launching) {
+      await this.launching;
+      return { slotId: this.slotId, page: this.page, context: this.context, online: Boolean(this.page && !this._isPageClosed()) };
+    }
+    this.launching = this._launch().finally(() => {
+      this.launching = null;
+    });
+    await this.launching;
+    return {
+      slotId: this.slotId,
+      page: this.page,
+      context: this.context,
+      online: Boolean(this.context && this.page && !this._isPageClosed()),
+    };
+  }
+
+  async ensureStarted() {
+    return this.ensureReady();
+  }
+
+  recordMediaRedirectUrl(fromUrl, toUrl) {
+    const src = String(fromUrl ?? "").trim();
+    const dst = String(toUrl ?? "").trim();
+    if (!src || !dst || src === dst) return;
+    if (!isAllowedGoogleUrl(src) || !isAllowedGoogleUrl(dst)) return;
+    if (!this._mediaRedirectMap) {
+      this._mediaRedirectMap = new Map();
+    }
+    this._mediaRedirectMap.delete(src);
+    this._mediaRedirectMap.set(src, {
+      url: dst,
+      recordedAt: this.pool?.nowFn?.() ?? Date.now(),
+    });
+    // Force lock-free cookie snapshot refresh on next media relay so fresh lh3 cookies match /rd-gg/
+    if (this._cookieSnapshot) {
+      this._cookieSnapshot.fetchedAt = 0;
+    }
+    if (this._mediaRedirectMap.size > 512) {
+      const oldest = this._mediaRedirectMap.keys().next().value;
+      if (oldest) this._mediaRedirectMap.delete(oldest);
+    }
+  }
+
+  resolveMediaRedirectUrl(rawUrl) {
+    const src = String(rawUrl ?? "").trim();
+    if (!src || !this._mediaRedirectMap) return src;
+    const entry = this._mediaRedirectMap.get(src);
+    if (!entry) return src;
+    const url = typeof entry === "string" ? entry : entry.url;
+    const recordedAt = typeof entry === "object" && entry ? Number(entry.recordedAt) || 0 : 0;
+    const now = this.pool?.nowFn?.() ?? Date.now();
+    if (recordedAt > 0 && now - recordedAt > 90_000) {
+      this._mediaRedirectMap.delete(src);
+      return src;
+    }
+    return url && isAllowedGoogleUrl(url) ? url : src;
+  }
+
+  recordBlobMediaUrl(blobUrl, upstreamUrl, mimeType = "") {
+    const bUrl = String(blobUrl ?? "").trim();
+    const uUrl = String(upstreamUrl ?? "").trim();
+    if (!bUrl.startsWith("blob:") || !uUrl || !isAllowedGoogleUrl(uUrl)) return;
+    if (!this._blobMediaMap) {
+      this._blobMediaMap = new Map();
+    }
+    const cleanMime = String(mimeType || "").split(";")[0].trim().toLowerCase();
+    this._blobMediaMap.delete(bUrl);
+    this._blobMediaMap.set(bUrl, {
+      url: uUrl,
+      mimeType: cleanMime,
+      recordedAt: this.pool?.nowFn?.() ?? Date.now(),
+    });
+    if (this._cookieSnapshot) {
+      this._cookieSnapshot.fetchedAt = 0;
+    }
+    while (this._blobMediaMap.size > 512) {
+      const oldest = this._blobMediaMap.keys().next().value;
+      if (!oldest) break;
+      this._blobMediaMap.delete(oldest);
+    }
+  }
+
+  resolveBlobMediaMeta(rawUrl) {
+    const src = String(rawUrl ?? "").trim();
+    if (!src || !src.startsWith("blob:") || !this._blobMediaMap) return null;
+    const entry = this._blobMediaMap.get(src);
+    if (!entry) return null;
+    const url = typeof entry === "string" ? entry : String(entry.url || "").trim();
+    const mimeType = typeof entry === "object" && entry ? String(entry.mimeType || "").trim() : "";
+    if (!url || !isAllowedGoogleUrl(url)) return null;
+    return {
+      url: this.resolveMediaRedirectUrl(url),
+      mimeType,
+    };
+  }
+
+  resolveBlobMediaUrl(rawUrl) {
+    return this.resolveBlobMediaMeta(rawUrl)?.url || "";
+  }
+
+  signMediaToken(userId, meta = {}) {
+    const uid = String(userId ?? "").trim();
+    if (!uid) {
+      throw createSlotError(403, "FORBIDDEN", "签发媒体令牌缺少用户标识");
+    }
+    const resolvedUrl = meta?.url ? this.resolveMediaRedirectUrl(meta.url) : meta?.url;
+    return relaySignMediaToken({
+      ...meta,
+      url: resolvedUrl,
+      userId: uid,
+      slotId: this.slotId,
+      store: this.pool?.configStore,
+    });
+  }
+
+  verifyMediaToken(token, opts = {}) {
+    return relayVerifyMediaToken(token, {
+      store: this.pool?.configStore,
+      ...opts,
+    });
+  }
+
+  isUserAuthorized(userId, cid = "") {
+    if (!this.pool || typeof this.pool.isUserAuthorizedForSlot !== "function") {
+      return true;
+    }
+    return this.pool.isUserAuthorizedForSlot(userId, this.slotId, cid);
+  }
+
+  registerAbort(requestId, controller) {
+    const reqId = String(requestId ?? "").trim();
+    if (!reqId || !controller) return false;
+    this._abortControllers.set(reqId, controller);
+    return true;
+  }
+
+  abortRequest(requestId, reason = "USER_STOP") {
+    const reqId = String(requestId ?? "").trim();
+    if (!reqId) return false;
+    const ctrl = this._abortControllers.get(reqId);
+    if (!ctrl) return false;
+    this._abortControllers.delete(reqId);
+    try {
+      if (typeof ctrl.abort === "function" && !ctrl.signal?.aborted) {
+        ctrl.abort(reason);
+      } else if (typeof ctrl === "function") {
+        ctrl(reason);
+      }
+    } catch {}
+    return true;
+  }
+
+  clearAbort(requestId) {
+    const reqId = String(requestId ?? "").trim();
+    if (!reqId) return false;
+    return this._abortControllers.delete(reqId);
+  }
+
+  invalidateConvCache(cid = null) {
+    if (this._invalidatingConvCache) return;
+    this._invalidatingConvCache = true;
+    try {
+      const cleanCid = cid !== null && cid !== undefined && String(cid).trim() !== "" ? normalizeCid(cid) : null;
+      if (cleanCid) {
+        this.convCache.delete(cleanCid);
+      } else {
+        this.convCache.clear();
+      }
+      invalidateConversationCache(this, cleanCid);
+    } finally {
+      this._invalidatingConvCache = false;
+    }
+  }
+
+  markTempSession(tempId) {
+    const clean = normalizeCid(tempId);
+    if (!clean) return false;
+    if (this._tempSessions.has(clean)) {
+      this._tempSessions.delete(clean);
+    }
+    this._tempSessions.add(clean);
+    while (this._tempSessions.size > MAX_TEMP_SESSION_IDS) {
+      const oldest = this._tempSessions.values().next().value;
+      if (oldest === undefined) break;
+      this._tempSessions.delete(oldest);
+    }
+    this.convCache.delete(clean);
+    invalidateConversationCache(this, clean);
+    return true;
+  }
+
+  isTempSession(cid) {
+    const clean = normalizeCid(cid);
+    if (!clean) return false;
+    return this._tempSessions.has(clean);
+  }
+
+  getTaskLease() {
+    if (!this._taskLease) return null;
+    const now = this.pool.nowFn();
+    if (Number.isFinite(this._taskLease.expiresAt) && this._taskLease.expiresAt <= now) {
+      this._taskLease = null;
+      return null;
+    }
+    return { ...this._taskLease };
+  }
+
+  acquireTaskLease(userId, cid = "", ttlMs = DEFAULT_TASK_LEASE_TTL_MS) {
+    if (this.disposed) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用");
+    }
+    if (this.isLoginLocked()) {
+      throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位正在执行远程登录验证，暂无法接管任务");
+    }
+    const uid = String(userId ?? "").trim();
+    if (!uid) {
+      throw createSlotError(403, "FORBIDDEN", "缺少有效的用户身份标识");
+    }
+    const now = this.pool.nowFn();
+    const existing = this.getTaskLease();
+    if (existing && existing.userId !== uid) {
+      throw createSlotError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
+    }
+    const effectiveTtlMs = clamp(
+      Number(ttlMs) || DEFAULT_TASK_LEASE_TTL_MS,
+      DEFAULT_TASK_LEASE_MIN_TTL_MS,
+      DEFAULT_TASK_LEASE_MAX_TTL_MS
+    );
+    const resolvedCid = normalizeCid(cid) || existing?.cid || "";
+    this._taskLease = {
+      active: true,
+      slotId: this.slotId,
+      userId: uid,
+      cid: resolvedCid,
+      acquiredAt: existing ? existing.acquiredAt : now,
+      renewedAt: now,
+      expiresAt: now + effectiveTtlMs,
+      ttlMs: effectiveTtlMs,
+    };
+    return {
+      ok: true,
+      ...this._taskLease,
+    };
+  }
+
+  releaseTaskLease(userId = "", cid = "", force = false) {
+    const existing = this.getTaskLease();
+    if (!existing) {
+      this._taskLease = null;
+      return {
+        ok: true,
+        slotId: this.slotId,
+        cid: normalizeCid(cid),
+        released: true,
+        alreadyReleased: true,
+      };
+    }
+    const uid = String(userId ?? "").trim();
+    if (!force && (!uid || existing.userId !== uid)) {
+      throw createSlotError(403, "FORBIDDEN", "无权释放其他用户的任务接管锁");
+    }
+    const releasedCid = existing.cid || normalizeCid(cid);
+    this._taskLease = null;
+    return {
+      ok: true,
+      slotId: this.slotId,
+      cid: releasedCid,
+      released: true,
+      alreadyReleased: false,
+    };
+  }
+
+  // ================= 60s LOCK-FREE MEMORY COOKIE SNAPSHOT =================
+
+  updateCookieSnapshot(cookies) {
+    if (!Array.isArray(cookies)) return;
+    this._cookieSnapshot.cookies = cookies.map((c) => ({
+      name: String(c.name || ""),
+      value: String(c.value ?? ""),
+      domain: String(c.domain || ".google.com"),
+      path: String(c.path || "/"),
+      expires: Number(c.expires || 0),
+      secure: c.secure !== false,
+    }));
+    this._cookieSnapshot.fetchedAt = this.pool.nowFn();
+  }
+
+  clearCookieSnapshot() {
+    this._cookieSnapshot.cookies = [];
+    this._cookieSnapshot.fetchedAt = 0;
+    this._cookieSnapshot.refreshing = null;
+  }
+
+  async _refreshCookieSnapshotFromContext() {
+    if (!this.context || typeof this.context.cookies !== "function") {
+      return this._cookieSnapshot.cookies;
+    }
+    if (this._cookieSnapshot.refreshing) {
+      return this._cookieSnapshot.refreshing;
+    }
+    const ctxRef = this.context;
+    const p = (async () => {
+      try {
+        const list = await ctxRef.cookies(COOKIE_SNAPSHOT_URLS);
+        if (this.context === ctxRef && Array.isArray(list)) {
+          this.updateCookieSnapshot(list);
+          if (this._usesSharedBrowser && list.some((c) => c.name === "__Secure-1PSID" && String(c.value || "").length > 10)) {
+            await this.persistStorageState({ force: false }).catch(() => {});
+          }
+        }
+      } catch {
+        // Keep last valid in-memory snapshot if transient CDP read fails
+      }
+      return this._cookieSnapshot.cookies;
+    })().finally(() => {
+      if (this._cookieSnapshot.refreshing === p) {
+        this._cookieSnapshot.refreshing = null;
+      }
+    });
+    this._cookieSnapshot.refreshing = p;
+    return p;
+  }
+
+  async persistStorageState({ force = false } = {}) {
+    if (!this.context || typeof this.context.storageState !== "function") return false;
+    const statePath = resolveSlotStorageStatePath(this.profileDir);
+    if (!statePath) return false;
+    const now = this.pool.nowFn();
+    if (!force && this._lastStateSavedAt > 0 && now - this._lastStateSavedAt < 60_000) {
+      return false;
+    }
+    try {
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      const tmpPath = `${statePath}.tmp`;
+      await this.context.storageState({ path: tmpPath });
+      fs.renameSync(tmpPath, statePath);
+      try {
+        fs.chmodSync(statePath, 0o600);
+      } catch {}
+      this._lastStateSavedAt = now;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Lock-free concurrent Google cookie header lookup backed by a 60s in-memory snapshot (ZERO disk,
+   * NEVER calls enqueue()). Safe to invoke concurrently by M01 mediaStreamRelay / uploadStreamRelay
+   * even while the slot queue is saturated by a long chat/task stream.
+   */
+  async getGoogleCookieHeader(targetUrl = "https://gemini.google.com") {
+    if (this.disposed || this.isLoginLocked()) {
+      return "";
+    }
+    const cleanUrl = String(targetUrl || "https://gemini.google.com").trim();
+    if (!isAllowedGoogleUrl(cleanUrl)) {
+      return "";
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(cleanUrl);
+    } catch {
+      return "";
+    }
+
+    const now = this.pool.nowFn();
+    const ttlMs = this.pool.cookieTtlMs;
+    const isFresh =
+      this._cookieSnapshot.fetchedAt > 0 &&
+      now - this._cookieSnapshot.fetchedAt < ttlMs &&
+      this._cookieSnapshot.cookies.length > 0;
+
+    if (!isFresh && this.context && !this.disposed && !this.isLoginLocked()) {
+      await this._refreshCookieSnapshotFromContext();
+    }
+
+    const nowSec = Math.floor(this.pool.nowFn() / 1000);
+    const dedup = new Map();
+    for (const c of this._cookieSnapshot.cookies) {
+      if (cookieMatchesUrl(c, parsedUrl, nowSec)) {
+        dedup.set(c.name, c.value);
+      }
+    }
+    return Array.from(dedup.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join("; ");
+  }
+
+  // ================= UPGRADED FIFO ENQUEUE WITH REAL-TIME QUEUE BROADCAST & ABORT =================
+
+  _assertTaskLeaseAllowsEnqueue(opts = {}) {
+    if (opts.allowDuringTakeover === true) return;
+    const lease = this.getTaskLease();
+    if (!lease) return;
+
+    const callerUserId = String(opts.userId ?? "").trim();
+    const callerCid = normalizeCid(opts.cid);
+    const leaseCid = normalizeCid(lease.cid);
+    const requiresNav = opts.mutatesPage === true || opts.requiresPageNavigation !== false;
+    if (!requiresNav) return;
+
+    // Non-holder page navigation is strictly frozen during active Task takeover
+    if (callerUserId && callerUserId !== lease.userId) {
+      throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位处于任务远程接管中，非接管用户页面导航已冻结");
+    }
+    if (!callerUserId && opts.mutatesPage === true) {
+      throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位处于任务远程接管中，页面导航已冻结");
+    }
+    if (leaseCid && callerCid && callerCid !== leaseCid) {
+      throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位正在执行另一会话的远程任务接管，请稍后再试");
+    }
+  }
+
+  _emitQueuePositionForEntry(entry, aheadCount, { force = false } = {}) {
+    if (!entry || entry.settled) return;
+    const safeAhead = Math.max(0, Math.floor(Number(aheadCount) || 0));
+    if (!force && entry.lastReportedAhead === safeAhead) return;
+    entry.lastReportedAhead = safeAhead;
+
+    const payload = {
+      slotId: this.slotId,
+      userId: entry.userId,
+      cid: entry.cid,
+      requestId: entry.requestId,
+      position: safeAhead,
+      aheadCount: safeAhead,
+      ahead: safeAhead,
+      queueLength: this._queueWaiters.length,
+    };
+
+    try {
+      if (typeof entry.onQueuePosition === "function") {
+        entry.onQueuePosition(payload);
+      }
+    } catch {}
+    try {
+      if (typeof entry.onQueueUpdate === "function") {
+        entry.onQueueUpdate(payload);
+      }
+    } catch {}
+    try {
+      if (typeof entry.onQueue === "function") {
+        entry.onQueue(payload);
+      }
+    } catch {}
+    try {
+      this.queueEmitter.emit("queue", payload);
+    } catch {}
+    try {
+      this.pool?.emit?.("queue", payload);
+    } catch {}
+  }
+
+  _broadcastQueuePositions() {
+    const runningOffset = this._runningEntry ? 1 : 0;
+    for (let idx = 0; idx < this._queueWaiters.length; idx += 1) {
+      const waiter = this._queueWaiters[idx];
+      if (!waiter || waiter.settled) continue;
+      waiter.waited = true;
+      this._emitQueuePositionForEntry(waiter, idx + runningOffset);
+    }
+  }
+
+  _detachWaiterAbort(entry) {
+    if (entry.signal && entry.onWaitAbort) {
+      try {
+        entry.signal.removeEventListener("abort", entry.onWaitAbort);
+      } catch {}
+      entry.onWaitAbort = null;
+    }
+  }
+
+  enqueue(taskFn, opts = {}) {
+    this.lastActivityAt = this.pool.nowFn();
+    if (typeof taskFn !== "function") {
+      return Promise.reject(createSlotError(400, "FORBIDDEN", "队列任务必须为可执行函数"));
+    }
+    if (this.disposed) {
+      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启"));
+    }
+    if (this.isLoginLocked()) {
+      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试"));
+    }
+
+    const signal = opts?.signal || null;
+    if (signal?.aborted) {
+      return Promise.reject(createAbortError(signal.reason || "QUEUE_CANCELLED"));
+    }
+
+    try {
+      this._assertTaskLeaseAllowsEnqueue(opts);
+    } catch (leaseErr) {
+      return Promise.reject(leaseErr);
+    }
+
+    if (this._queueWaiters.length >= this.pool.maxQueueSize) {
+      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "当前槽位并发队列繁忙，请稍候重试"));
+    }
+
+    return new Promise((resolve, reject) => {
+      const rawPrio = String(opts?.priority || "normal").trim().toLowerCase();
+      const priorityRank = rawPrio === "high" ? 0 : rawPrio === "low" ? 2 : 1;
+      const entry = {
+        id: ++this._queueSeq,
+        priorityRank,
+        taskFn,
+        opts,
+        signal,
+        timeoutMs: opts?.timeoutMs !== undefined ? Number(opts.timeoutMs) : 180_000,
+        retryOnCrash: opts?.retryOnCrash !== false,
+        userId: String(opts?.userId ?? "").trim(),
+        cid: normalizeCid(opts?.cid),
+        requestId: String(opts?.requestId ?? "").trim(),
+        onQueuePosition: typeof opts?.onQueuePosition === "function" ? opts.onQueuePosition : null,
+        onQueueUpdate: typeof opts?.onQueueUpdate === "function" ? opts.onQueueUpdate : null,
+        onQueue: typeof opts?.onQueue === "function" ? opts.onQueue : null,
+        resolve,
+        reject,
+        settled: false,
+        waited: false,
+        lastReportedAhead: -1,
+        onWaitAbort: null,
+      };
+
+      if (signal && typeof signal.addEventListener === "function") {
+        entry.onWaitAbort = () => {
+          const idx = this._queueWaiters.indexOf(entry);
+          if (idx !== -1) {
+            this._queueWaiters.splice(idx, 1);
+            entry.settled = true;
+            this._detachWaiterAbort(entry);
+            this._broadcastQueuePositions();
+            entry.reject(createAbortError(signal.reason || "QUEUE_CANCELLED"));
+          }
+        };
+        signal.addEventListener("abort", entry.onWaitAbort, { once: true });
+      }
+
+      // Priority-aware FIFO insertion: high (chat/conv) jumps ahead of queued low (background health/list),
+      // while preserving strict FIFO ordering among entries of the same priority.
+      let insertIdx = this._queueWaiters.length;
+      if (priorityRank < 2) {
+        for (let i = 0; i < this._queueWaiters.length; i += 1) {
+          if ((this._queueWaiters[i]?.priorityRank ?? 1) > priorityRank) {
+            insertIdx = i;
+            break;
+          }
+        }
+      }
+      this._queueWaiters.splice(insertIdx, 0, entry);
+
+      if (this._runningEntry || this._primaryPageInUse) {
+        // Slot primary page is busy -> broadcast queue positions if waiting behind another queued entry
+        if (this._runningEntry) {
+          this._broadcastQueuePositions();
+        }
+      } else {
+        this._pumpQueue();
+      }
+    });
+  }
+
+  _pumpQueue() {
+    if (this._runningEntry || this._primaryPageInUse) return;
+    while (this._queueWaiters.length > 0) {
+      const next = this._queueWaiters.shift();
+      if (!next || next.settled) continue;
+      this._detachWaiterAbort(next);
+
+      if (this.disposed) {
+        next.settled = true;
+        next.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启"));
+        continue;
+      }
+      if (this.isLoginLocked()) {
+        next.settled = true;
+        next.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试"));
+        continue;
+      }
+      if (next.signal?.aborted) {
+        next.settled = true;
+        next.reject(createAbortError(next.signal.reason || "QUEUE_CANCELLED"));
+        continue;
+      }
+      try {
+        this._assertTaskLeaseAllowsEnqueue(next.opts);
+      } catch (leaseErr) {
+        next.settled = true;
+        next.reject(leaseErr);
+        continue;
+      }
+
+      this._runningEntry = next;
+      if (next.waited) {
+        this._emitQueuePositionForEntry(next, 0, { force: true });
+      }
+      // Notify remaining waiters of their updated aheadCount
+      this._broadcastQueuePositions();
+
+      this._executeQueueEntry(next)
+        .then(
+          (val) => {
+            if (!next.settled) {
+              next.settled = true;
+              next.resolve(val);
+            }
+          },
+          (err) => {
+            if (!next.settled) {
+              next.settled = true;
+              next.reject(err);
+            }
+          }
+        )
+        .finally(() => {
+          if (this._runningEntry === next) {
+            this._runningEntry = null;
+          }
+          this._pumpQueue();
+          if (
+            !this._runningEntry &&
+            !this._primaryPageInUse &&
+            this._tabPoolWaiters.length > 0 &&
+            this.page &&
+            !this.disposed &&
+            !this.isLoginLocked() &&
+            !this._isSpecificPageClosed(this.page)
+          ) {
+            while (this._tabPoolWaiters.length > 0) {
+              const waiter = this._tabPoolWaiters.shift();
+              if (!waiter || waiter.settled) continue;
+              waiter.settled = true;
+              if (waiter.onAbort && waiter.signal) {
+                try {
+                  waiter.signal.removeEventListener("abort", waiter.onAbort);
+                } catch {}
+              }
+              this._primaryPageInUse = true;
+              this._checkedOutPages.add(this.page);
+              waiter.resolve(this.page);
+              break;
+            }
+          }
+        });
+      return;
+    }
+  }
+
+  async _executeQueueEntry(entry) {
+    const execOnce = async () => {
+      const timeoutMs = entry.timeoutMs;
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return await entry.taskFn();
+      }
+      let timer = null;
+      let timedOut = false;
+      const fnPromise = Promise.resolve().then(() => entry.taskFn());
+      try {
+        return await Promise.race([
+          fnPromise,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              reject(createSlotError(504, "UPSTREAM_TIMEOUT", `槽位操作超时 (${Math.round(timeoutMs / 1000)}s)`));
+            }, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (timedOut) {
+          if (entry.requestId) {
+            try {
+              const regCtrl = this._abortControllers.get(entry.requestId);
+              if (regCtrl && typeof regCtrl.abort === "function" && !regCtrl.signal?.aborted) {
+                regCtrl.abort("SLOT_OP_TIMEOUT");
+              }
+            } catch {}
+          }
+          let graceTimer = null;
+          const settledInGrace = await Promise.race([
+            fnPromise.then(
+              () => true,
+              () => true
+            ),
+            new Promise((r) => {
+              graceTimer = setTimeout(() => r(false), 2000);
+              graceTimer.unref?.();
+            }),
+          ]);
+          if (graceTimer) clearTimeout(graceTimer);
+          if (!settledInGrace && !this.disposed && !this.isLoginLocked()) {
+            await this._closeBrowserOnly({ reclaimLock: false }).catch(() => {});
+            let postCloseTimer = null;
+            await Promise.race([
+              fnPromise.catch(() => {}),
+              new Promise((r) => {
+                postCloseTimer = setTimeout(r, 3000);
+                postCloseTimer.unref?.();
+              }),
+            ]);
+            if (postCloseTimer) clearTimeout(postCloseTimer);
+          }
+        }
+      }
+    };
+
+    try {
+      return await execOnce();
+    } catch (err) {
+      if (
+        entry.retryOnCrash &&
+        !this.disposed &&
+        !this.isLoginLocked() &&
+        !entry.signal?.aborted &&
+        isTargetClosedError(err)
+      ) {
+        await this._closeBrowserOnly({ reclaimLock: false }).catch(() => {});
+        await this.ensureReady();
+        return await execOnce();
+      }
+      throw err;
+    }
+  }
+
+  abortAllActiveRequests(reason = "SLOT_SUSPENDED") {
+    let abortedCount = 0;
+
+    // 1. Cancel all queued waiters immediately
+    const waiters = this._queueWaiters.splice(0, this._queueWaiters.length);
+    for (const waiter of waiters) {
+      if (!waiter || waiter.settled) continue;
+      this._detachWaiterAbort(waiter);
+      waiter.settled = true;
+      abortedCount += 1;
+      try {
+        waiter.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在切换状态，请求已中止"));
+      } catch {}
+    }
+
+    // 2. Abort all registered request AbortControllers
+    const entries = Array.from(this._abortControllers.entries());
+    this._abortControllers.clear();
+    for (const [, ctrl] of entries) {
+      abortedCount += 1;
+      try {
+        if (typeof ctrl?.abort === "function" && !ctrl.signal?.aborted) {
+          ctrl.abort(reason);
+        } else if (typeof ctrl === "function") {
+          ctrl(reason);
+        }
+      } catch {}
+    }
+
+    return abortedCount;
+  }
+
+  // ================= CHROMIUM LIFECYCLE (/dev/shm + 10808 REMOTE DNS) =================
+
+  _isPageClosed() {
+    if (!this.page) return true;
+    try {
+      return typeof this.page.isClosed === "function" ? Boolean(this.page.isClosed()) : false;
+    } catch {
+      return true;
+    }
+  }
+
+  async _findBrowserPid() {
+    if (this._nativeChromeChild && Number.isInteger(this._nativeChromeChild.pid) && this._nativeChromeChild.pid > 0) {
+      try {
+        process.kill(this._nativeChromeChild.pid, 0);
+        return this._nativeChromeChild.pid;
+      } catch {}
+    }
+    if (this._usesSharedBrowser && this.context && typeof this.context.browser === "function") {
+      try {
+        const proc = this.context.browser()?.process?.();
+        if (proc && Number.isInteger(proc.pid) && proc.pid > 0) return proc.pid;
+      } catch {}
+      return null;
+    }
+    if (!this.profileDir) return null;
+    try {
+      const lockTarget = fs.readlinkSync(path.join(this.profileDir, "SingletonLock"));
+      const m = lockTarget.match(/-(\d+)$/);
+      if (m) {
+        const pid = Number(m[1]);
+        process.kill(pid, 0);
+        return pid;
+      }
+    } catch {}
+    if (process.platform === "win32") return null;
+    return await new Promise((resolve) => {
+      execFile("pgrep", ["-f", "--", `--user-data-dir=${this.profileDir}`], { timeout: 1500 }, (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        const first = Number(stdout.trim().split(/\s+/)[0]);
+        resolve(Number.isFinite(first) && first > 0 ? first : null);
+      });
+    });
+  }
+
+  async _launch() {
+    if (this.disposed) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或已销毁");
+    }
+    if (this.isLoginLocked()) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+    }
+
+    const proxyUrl = this.getProxyUrl();
+    await this.pool.withLifecycleLock(this.slotId, async () => {
+      if (this.disposed) {
+        throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或已销毁");
+      }
+      if (this.isLoginLocked()) {
+        throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+      }
+
+      await this._closeBrowserOnly({ reclaimLock: true });
+      if (this.profileDir) {
+        fs.mkdirSync(this.profileDir, { recursive: true });
+      }
+
+      const ramCacheDir = resolveCacheDirForSlot(this.pool.cacheBaseDir, this.slotId);
+      if (ramCacheDir) {
+        fs.mkdirSync(ramCacheDir, { recursive: true });
+      }
+
+      const { proxy, resolverRule, direct } = toChromiumProxyConfig(proxyUrl);
+      const useShared = Boolean(this.pool.sharedBrowserMode && !this.pool._hasCustomLauncher);
+      const canUseNativeX11 = Boolean(
+        this.pool.nativeChromeX11 &&
+          !useShared &&
+          !this.pool._hasCustomLauncher &&
+          this.profileDir &&
+          !proxy?.username &&
+          !proxy?.password &&
+          this.pool.nativeChromeDisplay &&
+          this.pool.nativeChromeExecutable &&
+          fs.existsSync(this.pool.nativeChromeExecutable)
+      );
+      this._usesSharedBrowser = useShared;
+      this._usesNativeChromeX11 = false;
+
+      let ctx;
+      let launchedNativeChild = null;
+      let launchedNativeBrowser = null;
+      let launchedNativePort = 0;
+
+      if (useShared) {
+        try {
+          const sharedBrowser = await this.pool.getOrLaunchSharedBrowser(!direct);
+          const statePath = resolveSlotStorageStatePath(this.profileDir);
+          const hasState = isValidStorageStateFile(statePath);
+          ctx = await sharedBrowser.newContext({
+            viewport: { width: 1440, height: 900 },
+            locale: "zh-CN",
+            timezoneId: "Asia/Shanghai",
+            reducedMotion: "reduce",
+            acceptDownloads: true,
+            ...(proxy ? { proxy } : {}),
+            ...(hasState ? { storageState: statePath } : {}),
+          });
+        } catch (err) {
+          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "共享浏览器上下文启动失败"), err);
+        }
+      } else if (canUseNativeX11) {
+        try {
+          // Mark profile clean exit so Chrome never opens the "Restore pages?" focus-stealing bubble
+          try {
+            const prefPath = path.join(this.profileDir, "Default", "Preferences");
+            if (fs.existsSync(prefPath)) {
+              const pref = JSON.parse(fs.readFileSync(prefPath, "utf8"));
+              if (pref && typeof pref === "object") {
+                pref.profile = pref.profile && typeof pref.profile === "object" ? pref.profile : {};
+                pref.profile.exit_type = "Normal";
+                pref.profile.exited_cleanly = true;
+                fs.writeFileSync(prefPath, JSON.stringify(pref));
+              }
+            }
+          } catch {}
+
+          // Allocate free loopback CDP port on 127.0.0.1
+          launchedNativePort = await new Promise((resolve, reject) => {
+            const srv = net.createServer();
+            srv.unref();
+            srv.on("error", reject);
+            srv.listen(0, "127.0.0.1", () => {
+              const addr = srv.address();
+              const p = typeof addr === "object" && addr ? addr.port : 0;
+              srv.close(() => resolve(p));
+            });
+          });
+
+          const nativeProxyArg = !direct && proxy?.server ? proxy.server : "";
+
+          const chromeArgs = [
+            `--user-data-dir=${this.profileDir}`,
+            ...(nativeProxyArg ? [`--proxy-server=${nativeProxyArg}`] : []),
+            ...(nativeProxyArg && resolverRule ? [resolverRule] : []),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--remote-debugging-address=127.0.0.1",
+            `--remote-debugging-port=${launchedNativePort}`,
+            "--window-size=1280,800",
+            "--window-position=0,0",
+            ...(ramCacheDir ? [`--disk-cache-dir=${ramCacheDir}`] : []),
+            "--disk-cache-size=67108864",
+            GEMINI_APP_URL,
+          ];
+
+          const nativeEnv =
+            process.platform === "linux"
+              ? { ...process.env, DISPLAY: this.pool.nativeChromeDisplay }
+              : { ...process.env };
+          launchedNativeChild = spawn(this.pool.nativeChromeExecutable, chromeArgs, {
+            env: nativeEnv,
+            stdio: "ignore",
+          });
+
+          // Wait for loopback CDP endpoint to become reachable
+          const deadline = Date.now() + 18_000;
+          let cdpReady = false;
+          while (Date.now() < deadline) {
+            if (launchedNativeChild.exitCode !== null) {
+              throw new Error(`Native Chrome exited prematurely (code=${launchedNativeChild.exitCode})`);
+            }
+            try {
+              const r = await fetch(`http://127.0.0.1:${launchedNativePort}/json/version`);
+              if (r.ok) {
+                cdpReady = true;
+                break;
+              }
+            } catch {}
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          if (!cdpReady) {
+            throw new Error("等待桌面 Chrome CDP 调试端口就绪超时");
+          }
+
+          launchedNativeBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${launchedNativePort}`);
+          const dlTmp = path.join(this.pool.cacheBaseDir || os.tmpdir(), "gemini-dl-tmp");
+          try {
+            fs.mkdirSync(dlTmp, { recursive: true });
+            const cdpSession = await launchedNativeBrowser.newBrowserCDPSession();
+            await cdpSession
+              .send("Browser.setDownloadBehavior", {
+                behavior: "allowAndName",
+                downloadPath: dlTmp,
+                eventsEnabled: true,
+              })
+              .catch(() => {});
+            await cdpSession.detach().catch(() => {});
+          } catch {}
+
+          const contexts = launchedNativeBrowser.contexts();
+          ctx = contexts.length > 0 ? contexts[0] : await launchedNativeBrowser.newContext({ acceptDownloads: true });
+          this._usesNativeChromeX11 = true;
+          this._nativeChromeChild = launchedNativeChild;
+          this._nativeCdpBrowser = launchedNativeBrowser;
+          this._nativeCdpPort = launchedNativePort;
+          launchedNativeChild.once("exit", () => {
+            if (this._nativeChromeChild === launchedNativeChild) {
+              this._nativeChromeChild = null;
+              this._nativeCdpBrowser = null;
+              this._usesNativeChromeX11 = false;
+              this.context = null;
+              this.page = null;
+              this.lastHealth.online = false;
+              this.lastHealth.browserPid = null;
+            }
+          });
+        } catch (err) {
+          if (launchedNativeBrowser) {
+            try {
+              await launchedNativeBrowser.close();
+            } catch {}
+          }
+          if (launchedNativeChild && launchedNativeChild.exitCode === null) {
+            try {
+              launchedNativeChild.kill("SIGTERM");
+            } catch {}
+          }
+          if (this.profileDir) {
+            await this.pool.reclaimProfileLockFn(this.profileDir).catch(() => {});
+          }
+          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "桌面 Chrome 槽位启动失败"), err);
+        }
+      } else {
+        const launchOptions = {
+          headless: true,
+          channel: "chromium",
+          ...(proxy ? { proxy } : {}),
+          viewport: { width: 1440, height: 900 },
+          userAgent:
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+          locale: "zh-CN",
+          timezoneId: "Asia/Shanghai",
+          ignoreDefaultArgs: ["--enable-automation"],
+          acceptDownloads: true,
+          args: [
+            ...(resolverRule ? [resolverRule] : []),
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            ...(ramCacheDir ? [`--disk-cache-dir=${ramCacheDir}`] : []),
+            "--disk-cache-size=67108864",
+            "--media-cache-size=1",
+          ],
+        };
+
+        try {
+          ctx = await this.pool.launchContextFn(this.profileDir, launchOptions, this);
+        } catch (err) {
+          if (this.profileDir) {
+            await this.pool.reclaimProfileLockFn(this.profileDir).catch(() => {});
+          }
+          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "后台槽位浏览器启动失败"), err);
+        }
+      }
+      this._launchedProxyUrl = proxyUrl;
+
+      if (this.disposed || this.isLoginLocked()) {
+        if (this._usesNativeChromeX11) {
+          await this._closeBrowserOnly({ reclaimLock: true }).catch(() => {});
+        } else {
+          try {
+            await ctx.close?.();
+          } catch {}
+          if (this.profileDir) {
+            await this.pool.reclaimProfileLockFn(this.profileDir).catch(() => {});
+          }
+        }
+        throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或切换至远程登录");
+      }
+
+      this.context = ctx;
+      // Keep native desktop Chrome completely pristine (ZERO JS prototype tampering on navigator/fetch/XHR/Blob)
+      if (!this._usesNativeChromeX11 && typeof this.context.addInitScript === "function") {
+        await this.context
+          .addInitScript(() => {
+            Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+            // 2C2G CPU Optimization: neutralize Gemini's 60fps decorative ambient CSS/blur animations in headless mode
+            // without touching DOM visibility, transitions needed by menus, or user-visible output.
+            try {
+              const injectPerfStyle = () => {
+                if (document.getElementById("__gem-headless-perf-css")) return;
+                if (!/gemini\.google\.com$/i.test(String(location.hostname || ""))) return;
+                const st = document.createElement("style");
+                st.id = "__gem-headless-perf-css";
+                st.textContent =
+                  "*, *::before, *::after { animation-iteration-count: 1 !important; scroll-behavior: auto !important; } " +
+                  "bard-sidenav .ambient-glow, .ambient-background, .background-gradient, .luminous-ambient-bg, lottie-player, dotlottie-player { animation: none !important; filter: none !important; backdrop-filter: none !important; }";
+                (document.head || document.documentElement)?.appendChild(st);
+              };
+              if (document.readyState === "loading") {
+                document.addEventListener("DOMContentLoaded", injectPerfStyle, { once: true });
+              } else {
+                injectPerfStyle();
+              }
+            } catch {}
+            if (!window.__gemBlobUrlMap) {
+              window.__gemBlobUrlMap = new Map();
+            }
+            const blobMap = window.__gemBlobUrlMap;
+            const upstreamByPart = new WeakMap();
+            const recordBlobMapping = (blobUrl, upstreamUrl) => {
+              if (typeof blobUrl !== "string" || typeof upstreamUrl !== "string") return;
+              if (!blobUrl.startsWith("blob:") || !upstreamUrl.startsWith("https://")) return;
+              if (blobMap.has(blobUrl)) blobMap.delete(blobUrl);
+              blobMap.set(blobUrl, upstreamUrl);
+              while (blobMap.size > 512) {
+                const oldest = blobMap.keys().next().value;
+                if (oldest === undefined) break;
+                blobMap.delete(oldest);
+              }
+            };
+
+            if (typeof window.fetch === "function" && !window.__gemFetchWrapped) {
+              window.__gemFetchWrapped = true;
+              const origFetch = window.fetch;
+              window.fetch = async function (...args) {
+                let reqUrl = "";
+                try {
+                  reqUrl = typeof args[0] === "string" ? args[0] : String(args[0]?.url || "");
+                } catch {}
+                const res = await origFetch.apply(this, args);
+                try {
+                  const finalUrl = String(res?.url || reqUrl || "").trim();
+                  if (finalUrl.startsWith("https://") && res && typeof res === "object") {
+                    if (typeof res.blob === "function") {
+                      const origBlob = res.blob.bind(res);
+                      res.blob = async () => {
+                        const b = await origBlob();
+                        if (b && typeof b === "object") upstreamByPart.set(b, finalUrl);
+                        return b;
+                      };
+                    }
+                    if (typeof res.arrayBuffer === "function") {
+                      const origAb = res.arrayBuffer.bind(res);
+                      res.arrayBuffer = async () => {
+                        const ab = await origAb();
+                        if (ab && typeof ab === "object") upstreamByPart.set(ab, finalUrl);
+                        return ab;
+                      };
+                    }
+                  }
+                } catch {}
+                return res;
+              };
+            }
+
+            if (typeof window.XMLHttpRequest === "function" && !window.__gemXhrWrapped) {
+              window.__gemXhrWrapped = true;
+              const origOpen = window.XMLHttpRequest.prototype.open;
+              const origSend = window.XMLHttpRequest.prototype.send;
+              window.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+                try {
+                  this.__gemReqUrl = String(url || "");
+                } catch {}
+                return origOpen.call(this, method, url, ...rest);
+              };
+              window.XMLHttpRequest.prototype.send = function (...args) {
+                try {
+                  this.addEventListener("load", function () {
+                    try {
+                      const finalUrl = String(this.responseURL || this.__gemReqUrl || "").trim();
+                      if (finalUrl.startsWith("https://") && this.response && typeof this.response === "object") {
+                        upstreamByPart.set(this.response, finalUrl);
+                      }
+                    } catch {}
+                  });
+                } catch {}
+                return origSend.apply(this, args);
+              };
+            }
+
+            if (typeof window.Blob === "function" && !window.__gemBlobCtorWrapped) {
+              window.__gemBlobCtorWrapped = true;
+              const OrigBlob = window.Blob;
+              window.Blob = new Proxy(OrigBlob, {
+                construct(target, argArray, newTarget) {
+                  const instance = Reflect.construct(target, argArray, newTarget);
+                  try {
+                    const parts = argArray?.[0];
+                    if (Array.isArray(parts)) {
+                      for (const part of parts) {
+                        const key =
+                          part && typeof part === "object"
+                            ? part.buffer instanceof ArrayBuffer
+                              ? part.buffer
+                              : part
+                            : null;
+                        const mapped = key ? upstreamByPart.get(key) : null;
+                        if (mapped) {
+                          upstreamByPart.set(instance, mapped);
+                          break;
+                        }
+                      }
+                    }
+                  } catch {}
+                  return instance;
+                },
+              });
+            }
+
+            if (typeof URL === "function" && typeof URL.createObjectURL === "function" && !window.__gemCreateObjWrapped) {
+              window.__gemCreateObjWrapped = true;
+              const origCreateObjectURL = URL.createObjectURL.bind(URL);
+              URL.createObjectURL = function (obj) {
+                const blobUrl = origCreateObjectURL(obj);
+                try {
+                  const mapped = obj && typeof obj === "object" ? upstreamByPart.get(obj) : null;
+                  if (mapped) {
+                    recordBlobMapping(blobUrl, mapped);
+                  }
+                } catch {}
+                return blobUrl;
+              };
+            }
+          })
+          .catch(() => {});
+      }
+
+      if (typeof this.context.on === "function") {
+        this.context.on("response", (resp) => {
+          try {
+            if (!resp || typeof resp.status !== "function") return;
+            const st = resp.status();
+            if (st !== 200 && st !== 206 && st !== 304) return;
+            const finalUrl = String(resp.url?.() || "").trim();
+            if (!finalUrl) return;
+
+            let headers = {};
+            try {
+              headers = typeof resp.headers === "function" ? resp.headers() || {} : {};
+            } catch {}
+            const ct = String(headers["content-type"] || headers["Content-Type"] || "")
+              .split(";")[0]
+              .trim()
+              .toLowerCase();
+            const cl = Number.parseInt(String(headers["content-length"] || headers["Content-Length"] || "0"), 10) || 0;
+            let respPage = null;
+            try {
+              respPage = typeof resp.frame === "function" ? resp.frame()?.page?.() || null : null;
+            } catch {}
+
+            // Bind browser-rendered blob:https://gemini.google.com/... generated images back to their Google HTTPS origin URL
+            if (finalUrl.startsWith("blob:https://gemini.google.com/")) {
+              if (
+                st === 200 &&
+                ct.startsWith("image/") &&
+                Array.isArray(this._recentGoogleImages) &&
+                this._recentGoogleImages.length > 0
+              ) {
+                const now = this.pool?.nowFn?.() ?? Date.now();
+                const fresh = this._recentGoogleImages.filter((item) => now - item.recordedAt <= 120_000);
+                this._recentGoogleImages = fresh;
+                let matched = null;
+                if (cl > 0) {
+                  matched =
+                    fresh.find(
+                      (item) =>
+                        item.usedCount === 0 &&
+                        item.page &&
+                        respPage &&
+                        item.page === respPage &&
+                        item.ct === ct &&
+                        item.cl === cl
+                    ) ||
+                    fresh.find((item) => item.usedCount === 0 && item.ct === ct && item.cl === cl) ||
+                    fresh.find((item) => item.ct === ct && item.cl === cl) ||
+                    null;
+                }
+                if (!matched) {
+                  for (let idx = fresh.length - 1; idx >= 0; idx -= 1) {
+                    const item = fresh[idx];
+                    if (now - item.recordedAt > 15_000) continue;
+                    if (item.usedCount > 0 || !item.isGenPath) continue;
+                    if (respPage && item.page && item.page !== respPage) continue;
+                    matched = item;
+                    break;
+                  }
+                }
+                if (matched && matched.url) {
+                  matched.usedCount += 1;
+                  this.recordBlobMediaUrl(finalUrl, matched.url, ct || matched.ct);
+                }
+              }
+              return;
+            }
+
+            if (!isAllowedGoogleUrl(finalUrl)) return;
+
+            if (st === 200 && ct.startsWith("image/")) {
+              const isAvatarOrIcon =
+                /\/(?:a|ogw)\//i.test(finalUrl) ||
+                /favicon|sprite|avatar|profile/i.test(finalUrl) ||
+                /=s(?:16|24|32|36|40|48|64|72|96)(?:-|$)/i.test(finalUrl);
+              const isGenPath = /\/(?:rd-gg|rd-gg-dl|gg|gg-dl)\//i.test(finalUrl);
+              if (!isAvatarOrIcon && (isGenPath || cl >= 8192)) {
+                if (!Array.isArray(this._recentGoogleImages)) {
+                  this._recentGoogleImages = [];
+                }
+                this._recentGoogleImages.push({
+                  url: finalUrl,
+                  ct,
+                  cl,
+                  isGenPath,
+                  page: respPage,
+                  usedCount: 0,
+                  recordedAt: this.pool?.nowFn?.() ?? Date.now(),
+                });
+                if (this._recentGoogleImages.length > 128) {
+                  this._recentGoogleImages.splice(0, this._recentGoogleImages.length - 128);
+                }
+              }
+            }
+
+            let req = typeof resp.request === "function" ? resp.request() : null;
+            let hops = 0;
+            while (req && hops < 8) {
+              const u = String(req.url?.() || "").trim();
+              if (u && u !== finalUrl && isAllowedGoogleUrl(u)) {
+                this.recordMediaRedirectUrl(u, finalUrl);
+              }
+              req = typeof req.redirectedFrom === "function" ? req.redirectedFrom() : null;
+              hops += 1;
+            }
+          } catch {}
+        });
+        this.context.on("close", () => {
+          if (this.context === ctx) {
+            this.context = null;
+            this.page = null;
+            this.lastHealth.online = false;
+            this.lastHealth.browserPid = null;
+          }
+        });
+      }
+
+      const pages = typeof this.context.pages === "function" ? this.context.pages() : [];
+      this.page = pages.length > 0 ? pages[0] : await this.context.newPage();
+      if (typeof this.page.setDefaultTimeout === "function") {
+        this.page.setDefaultTimeout(30_000);
+      }
+      if (typeof this.page.on === "function") {
+        this.page.on("crash", () => {
+          this._closeBrowserOnly({ reclaimLock: false }).catch(() => {});
+        });
+      }
+    });
+
+    if (this.disposed || !this.page || this._isPageClosed()) {
+      return;
+    }
+
+    let gotoOk = true;
+    try {
+      const curUrl = typeof this.page.url === "function" ? String(this.page.url() || "") : "";
+      if (!this._usesNativeChromeX11 || !/gemini\.google\.com/i.test(curUrl)) {
+        await this.page.goto(GEMINI_APP_URL, { waitUntil: "domcontentloaded", timeout: 35_000 });
+      }
+      if (typeof this.page.waitForSelector === "function") {
+        await this.page
+          .waitForSelector('.ql-editor, [contenteditable="true"][role="textbox"], a[href*="accounts.google.com"]', {
+            timeout: 15_000,
+          })
+          .catch(() => {});
+      }
+    } catch {
+      if (this.disposed || this.isLoginLocked()) return;
+      gotoOk = false;
+    }
+
+    if (this.disposed || this.isLoginLocked()) return;
+    await this._refreshCookieSnapshotFromContext().catch(() => {});
+    this.lastHealth.online = Boolean(this.context && this.page && !this._isPageClosed());
+    this.lastHealth.proxyUrl = maskProxyUrl(proxyUrl);
+    this.lastHealth.browserPid = await this._findBrowserPid();
+    if (!gotoOk) {
+      this.lastHealth.error = "初始页面加载超时，将在下次请求自动恢复";
+    }
+  }
+
+  async _closeBrowserOnly({ reclaimLock = false, saveState = true } = {}) {
+    const ctxRef = this.context;
+    const wasShared = this._usesSharedBrowser;
+    const wasNativeX11 = this._usesNativeChromeX11;
+    const nativeBrowserRef = this._nativeCdpBrowser;
+    const nativeChildRef = this._nativeChromeChild;
+    if (ctxRef && wasShared && saveState) {
+      const hasPsid = this._cookieSnapshot.cookies.some(
+        (c) => c.name === "__Secure-1PSID" && String(c.value || "").length > 10
+      );
+      if (hasPsid) {
+        await this.persistStorageState({ force: true }).catch(() => {});
+      }
+    }
+    this.context = null;
+    this.page = null;
+    this._launchedProxyUrl = "";
+    this._usesNativeChromeX11 = false;
+    this._nativeCdpBrowser = null;
+    this._nativeChromeChild = null;
+    this._nativeCdpPort = 0;
+    this._primaryPageInUse = false;
+    this._checkedOutPages.clear();
+    this._cidPageMap.clear();
+    this._recentGoogleImages = [];
+    this._blobMediaMap?.clear?.();
+    const idleExtras = this._extraIdlePages.splice(0, this._extraIdlePages.length);
+    for (const extraPage of idleExtras) {
+      try {
+        void extraPage?.close?.().catch?.(() => {});
+      } catch {}
+    }
+    const tabWaiters = this._tabPoolWaiters.splice(0, this._tabPoolWaiters.length);
+    for (const w of tabWaiters) {
+      if (!w || w.settled) continue;
+      w.settled = true;
+      try {
+        w.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在切换状态，请求已中止"));
+      } catch {}
+    }
+    if (wasNativeX11) {
+      if (nativeBrowserRef) {
+        try {
+          await nativeBrowserRef.close?.();
+        } catch {}
+      }
+      if (nativeChildRef && nativeChildRef.exitCode === null) {
+        try {
+          nativeChildRef.kill("SIGTERM");
+        } catch {}
+        await Promise.race([
+          new Promise((resolve) => nativeChildRef.once("exit", resolve)),
+          new Promise((resolve) => setTimeout(resolve, 1800)),
+        ]);
+        if (nativeChildRef.exitCode === null) {
+          try {
+            nativeChildRef.kill("SIGKILL");
+          } catch {}
+        }
+      }
+    } else if (ctxRef) {
+      try {
+        await ctxRef.close?.();
+      } catch {}
+    }
+    this.clearCookieSnapshot();
+    this.lastHealth.online = false;
+    this.lastHealth.browserPid = null;
+    if (reclaimLock && this.profileDir && !wasShared) {
+      await this.pool.reclaimProfileLockFn(this.profileDir).catch(() => {});
+    }
+    removeSlotCacheDir(this.pool.cacheBaseDir, this.slotId);
+  }
+
+  async close({ dispose = true, reclaimLock = true } = {}) {
+    if (dispose) this.disposed = true;
+    this.abortAllActiveRequests("SLOT_CLOSED");
+    try {
+      await this.pool.taskBrowser.forceReleaseTaskForSlot(this, "slot_closed");
+    } catch {}
+    try {
+      await this.pool.taskBrowser.disposeTaskBrowser(this);
+    } catch {}
+    try {
+      this.releaseTaskLease("", "", true);
+    } catch {}
+    this.invalidateConvCache(null);
+    this._tempSessions.clear();
+    await this._closeBrowserOnly({ reclaimLock });
+  }
+
+  // ================= STATUS & MODELS =================
+
+  async checkHealth({ force = false, signal = null } = {}) {
+    if (this.isLoginLocked()) {
+      return {
+        ...this.lastHealth,
+        online: false,
+        loginLocked: true,
+        queueDepth: this.queueDepth,
+        busy: this.busy,
+        taskTakeoverActive: Boolean(this.getTaskLease()),
+        lastCheckedAt: new Date().toISOString(),
+        error: "当前账号槽位正在进行远程登录验证，请稍后再试",
+      };
+    }
+
+    // Never block status checks behind a busy stream, queued interactive request, or active task takeover
+    if (!force && (this.busy || this.queueDepth > 0 || this.getTaskLease())) {
+      return {
+        ...this.lastHealth,
+        loginLocked: false,
+        queueDepth: this.queueDepth,
+        busy: this.busy,
+        taskTakeoverActive: Boolean(this.getTaskLease()),
+      };
+    }
+
+    const now = this.pool.nowFn();
+    if (!force && this.lastHealthAt && this.lastHealth.online) {
+      const age = now - this.lastHealthAt;
+      if (age >= this.pool.healthTtlMs && !this._inFlight.health) {
+        // Stale-while-revalidate: serve warm cached status immediately (<2ms) and refresh in background
+        const bg = this.enqueue(async () => this._inspectHealthUnlocked(), {
+          priority: "low",
+          timeoutMs: 45_000,
+          mutatesPage: false,
+          requiresPageNavigation: false,
+          allowDuringTakeover: true,
+        })
+          .catch(() => {})
+          .finally(() => {
+            if (this._inFlight.health === bg) this._inFlight.health = null;
+          });
+        this._inFlight.health = bg;
+      }
+      return {
+        ...this.lastHealth,
+        loginLocked: false,
+        queueDepth: this.queueDepth,
+        busy: this.busy,
+        taskTakeoverActive: Boolean(this.getTaskLease()),
+      };
+    }
+
+    if (this._inFlight.health) {
+      return this._inFlight.health;
+    }
+
+    const p = this.enqueue(async () => this._inspectHealthUnlocked(), {
+      priority: force ? "normal" : "low",
+      signal,
+      timeoutMs: 45_000,
+      mutatesPage: false,
+      requiresPageNavigation: false,
+      allowDuringTakeover: true,
+    }).finally(() => {
+      if (this._inFlight.health === p) this._inFlight.health = null;
+    });
+    this._inFlight.health = p;
+    return p;
+  }
+
+  async _inspectHealthUnlocked() {
+    const proxyUrl = this.getProxyUrl();
+    const proxyTest = await this.pool
+      .testProxyUpstreamFn(proxyUrl, "https://www.google.com/generate_204")
+      .catch((err) => ({ ok: false, latencyMs: null, error: redactSensitiveErrorText(err?.message || "代理检测失败") }));
+
+    try {
+      await this.ensureReady();
+    } catch (err) {
+      const mapped = classifySlotError(err);
+      this.lastHealth = {
+        ...this.lastHealth,
+        online: false,
+        captchaBlocked: false,
+        proxyUrl: maskProxyUrl(proxyUrl),
+        proxyLatencyMs: proxyTest?.latencyMs ?? null,
+        proxyOk: Boolean(proxyTest?.ok),
+        error: mapped.adminMessage,
+        lastCheckedAt: new Date().toISOString(),
+      };
+      this.lastHealthAt = this.pool.nowFn();
+      return this.lastHealth;
+    }
+
+    const curUrl = String(this.page?.url?.() || "");
+    if (!curUrl.includes("gemini.google.com") && !curUrl.includes("/sorry/") && !this.getTaskLease()) {
+      await this.page.goto(GEMINI_APP_URL, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+    }
+
+    const cookies = await this._refreshCookieSnapshotFromContext();
+    const hasPsid = cookies.some((c) => c.name === "__Secure-1PSID" && String(c.value || "").length > 10);
+
+    const domInfo = await this.page
+      .evaluate(() => {
+        const url = location.href;
+        const isSorry = url.includes("/sorry/") || /unusual traffic|异常流量/i.test(document.body?.innerText || "");
+        const signInLink = Array.from(document.querySelectorAll("a, button")).find((el) => {
+          const t = (el.textContent || "").trim();
+          return (t === "Sign in" || t === "登录") && el.offsetParent !== null;
+        });
+        const acctBtn = document.querySelector(
+          'a[aria-label*="Google Account"], button[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"]'
+        );
+        const acctLabel = acctBtn ? acctBtn.getAttribute("aria-label") || "" : "";
+        const nameEl = document.querySelector(".mavatar-user-name, bard-sidenav .user-name");
+        const tierEl = document.querySelector(".mavatar-tier-label, bard-sidenav .tier-label");
+        const avatarImg =
+          document.querySelector(
+            'img[src*="googleusercontent.com/a/"], img[src*="googleusercontent.com/ogw/"], img.mavatar-image[src*="googleusercontent.com"], a[aria-label*="Google Account"] img[src*="googleusercontent.com"], a[aria-label*="Google 账号"] img[src*="googleusercontent.com"], img.gb_Q[src*="googleusercontent.com"]'
+          ) ||
+          Array.from(document.querySelectorAll('bard-sidenav img[src*="googleusercontent.com"]')).find((im) => {
+            const s = String(im.currentSrc || im.src || "");
+            return s.includes("/a/") || s.includes("/ogw/") || (!s.includes("ring") && !s.includes("badge") && !s.includes("ultra"));
+          });
+        const avatarUrl = avatarImg ? String(avatarImg.currentSrc || avatarImg.src || "").trim() : "";
+        const modelBtn = document.querySelector(
+          '[data-test-id="bard-mode-menu-button"], button[aria-label*="model"], button[aria-label*="模型"]'
+        );
+        const currentModel = modelBtn ? (modelBtn.textContent || "").trim().replace(/\s+/g, " ") : "";
+        return {
+          url,
+          isSorry,
+          hasSignInButton: Boolean(signInLink),
+          googleAccount: acctLabel,
+          displayName: (nameEl?.textContent || "").trim(),
+          tier: (tierEl?.textContent || "").trim(),
+          avatarUrl,
+          currentModel,
+        };
+      })
+      .catch(() => ({}));
+
+    const captchaBlocked = Boolean(domInfo.isSorry || String(domInfo.url || "").includes("/sorry/"));
+    const signedIn = Boolean((hasPsid || domInfo.googleAccount) && !domInfo.hasSignInButton);
+    if (signedIn) {
+      if (domInfo.displayName) this.cachedGoogleProfile.displayName = domInfo.displayName;
+      if (domInfo.tier) this.cachedGoogleProfile.tier = domInfo.tier;
+      if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
+        this.cachedGoogleProfile.avatarUrl = domInfo.avatarUrl;
+      }
+    } else {
+      this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "" };
+      this.invalidateConvCache(null);
+    }
+
+    this.lastHealth = {
+      online: true,
+      captchaBlocked,
+      browserPid: await this._findBrowserPid(),
+      proxyUrl: maskProxyUrl(proxyUrl),
+      proxyLatencyMs: proxyTest?.latencyMs ?? null,
+      proxyOk: Boolean(proxyTest?.ok),
+      googleSignedIn: signedIn,
+      googleAccount: domInfo.googleAccount || (signedIn ? "Google Account Active" : "Not Signed In"),
+      googleDisplayName: signedIn ? this.cachedGoogleProfile.displayName || "" : "",
+      googleTier: signedIn ? this.cachedGoogleProfile.tier || "Ultra" : "",
+      googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
+      runningCids: signedIn ? Array.from(new Set(this.lastRunningCids)) : [],
+      taskModeAvailable: signedIn && !captchaBlocked,
+      currentModel: domInfo.currentModel || this.lastModels?.triggerText || "Neon",
+      availableModels: this.lastModels?.models || DEFAULT_ULTRA_MODELS,
+      thinkingLevels: this.lastModels?.thinkingLevels || DEFAULT_THINKING_LEVELS,
+      loginLocked: this.isLoginLocked(),
+      queueDepth: this.queueDepth,
+      busy: this.busy,
+      taskTakeoverActive: Boolean(this.getTaskLease()),
+      lastCheckedAt: new Date().toISOString(),
+      error: captchaBlocked
+        ? "代理出口触发了人机验证，请在管理后台完成远程浏览器验证"
+        : proxyTest?.ok
+          ? null
+          : redactSensitiveErrorText(proxyTest?.error || "本机 10808 中转通道连接异常"),
+    };
+    this.lastHealthAt = this.pool.nowFn();
+    return this.lastHealth;
+  }
+
+  async getModels({ force = false, signal = null } = {}) {
+    const now = this.pool.nowFn();
+    const effectiveModelsTtl = Math.max(Number(this.pool.modelsTtlMs) || 600_000, 600_000);
+    if (!force && this.lastModels && this.lastModelsAt && now - this.lastModelsAt < effectiveModelsTtl) {
+      return this.lastModels;
+    }
+    if (!force && this.lastModels && (this._runningEntry || this._queueWaiters.length > 0)) {
+      return this.lastModels;
+    }
+    if (this.isLoginLocked() || this.getTaskLease()) {
+      return (
+        this.lastModels || {
+          syncedFromUpstream: false,
+          triggerText: "Neon",
+          models: DEFAULT_ULTRA_MODELS,
+          thinkingLevels: DEFAULT_THINKING_LEVELS,
+          activeModel: "neon",
+          activeThinkingLevel: "balanced",
+        }
+      );
+    }
+    if (this._inFlight.models) {
+      return this._inFlight.models;
+    }
+
+    const p = this.enqueue(
+      async () => {
+        await this.ensureReady();
+        if (!this.page || this._isPageClosed()) {
+          return {
+            syncedFromUpstream: false,
+            triggerText: "Carbon",
+            models: DEFAULT_ULTRA_MODELS,
+            thinkingLevels: DEFAULT_THINKING_LEVELS,
+            activeModel: "carbon",
+            activeThinkingLevel: "balanced",
+          };
+        }
+        const scraped = await this.page
+          .evaluate(async () => {
+            const trigger =
+              document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
+              Array.from(document.querySelectorAll("button")).find(
+                (b) =>
+                  /\b(Auto|Carbon|Neon|Hydrogen|Gemini)\b/i.test((b.textContent || "").trim()) &&
+                  b.closest("input-area-v2, .input-area-container, main")
+              );
+            if (!trigger) return null;
+            const triggerText = (trigger.textContent || "").trim().replace(/\s+/g, " ");
+            trigger.click();
+            await new Promise((r) => setTimeout(r, 350));
+
+            const menuRoot = document.querySelector('[data-test-id="gem-mode-menu"]') || document;
+            let modelEls = Array.from(menuRoot.querySelectorAll("gem-menu-item[data-mode-id]"));
+            if (modelEls.length === 0) {
+              modelEls = Array.from(menuRoot.querySelectorAll('[role="menuitemradio"]')).filter(
+                (el) => !el.closest(".cdk-overlay-popover") && !/^(low|medium|high|fast|balanced|deep|低|中|高|快速|均衡|深度)\b/i.test((el.innerText || "").trim())
+              );
+            }
+            const models = [];
+            let activeModel = "";
+            for (const el of modelEls) {
+              const modeId = el.getAttribute("data-mode-id") || "";
+              const lines = (el.innerText || "")
+                .split("\n")
+                .map((s) => s.trim())
+                .filter(Boolean);
+              if (!lines.length) continue;
+              const title = lines[0];
+              const subtitle = lines[1] || "";
+              const radio = el.matches('[role="menuitemradio"]') ? el : el.querySelector('[role="menuitemradio"]');
+              const checked =
+                el.getAttribute("aria-checked") === "true" ||
+                radio?.getAttribute("aria-checked") === "true" ||
+                el.classList.contains("selected");
+              const lowSub = `${subtitle} ${title}`.toLowerCase();
+              let id = title.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+              let triggerLabel = title;
+              let taskAllowed = true;
+              if (lowSub.includes("auto")) {
+                id = "auto";
+                triggerLabel = "Auto";
+                taskAllowed = false;
+              } else if (lowSub.includes("hydrogen")) {
+                id = "hydrogen";
+                triggerLabel = "Hydrogen";
+              } else if (lowSub.includes("neon")) {
+                id = "neon";
+                triggerLabel = "Neon";
+              } else if (lowSub.includes("carbon")) {
+                id = "carbon";
+                triggerLabel = "Carbon";
+              }
+              if (checked) activeModel = id;
+              models.push({ id, modeId, triggerLabel, title, subtitle, taskAllowed });
+            }
+            return { triggerText, models, activeModel };
+          })
+          .catch(() => null);
+
+        await this.page.keyboard?.press?.("Escape").catch(() => {});
+
+        const result =
+          scraped && Array.isArray(scraped.models) && scraped.models.length >= 2
+            ? {
+                syncedFromUpstream: true,
+                triggerText: scraped.triggerText || "Carbon",
+                models: scraped.models,
+                thinkingLevels: DEFAULT_THINKING_LEVELS,
+                activeModel: scraped.activeModel || scraped.models[scraped.models.length - 1].id,
+                activeThinkingLevel: "balanced",
+              }
+            : {
+                syncedFromUpstream: false,
+                triggerText: "Carbon",
+                models: DEFAULT_ULTRA_MODELS,
+                thinkingLevels: DEFAULT_THINKING_LEVELS,
+                activeModel: "carbon",
+                activeThinkingLevel: "balanced",
+              };
+
+        if (result.syncedFromUpstream) {
+          this.lastModels = result;
+          this.lastModelsAt = this.pool.nowFn();
+          this.lastHealth.availableModels = result.models;
+          this.lastHealth.thinkingLevels = result.thinkingLevels;
+        }
+        return result;
+      },
+      { priority: "low", signal, timeoutMs: 30_000, mutatesPage: false, requiresPageNavigation: false }
+    ).finally(() => {
+      if (this._inFlight.models === p) this._inFlight.models = null;
+    });
+    this._inFlight.models = p;
+    return p;
+  }
+
+  getStatusSnapshot() {
+    const lease = this.getTaskLease();
+    return {
+      id: this.slotId,
+      slotId: this.slotId,
+      name: this.name,
+      description: this.description,
+      enabled: this.enabled,
+      proxyOverride: this.proxyOverride ? maskProxyUrl(this.proxyOverride) : "",
+      effectiveProxy: maskProxyUrl(this.getProxyUrl()),
+      online: Boolean(this.lastHealth.online && this.context && this.page && !this._isPageClosed()),
+      ready: Boolean(this.context && this.page && !this._isPageClosed() && !this.isLoginLocked()),
+      googleSignedIn: Boolean(this.lastHealth.googleSignedIn),
+      signedIn: Boolean(this.lastHealth.googleSignedIn),
+      googleAccount: this.lastHealth.googleAccount || "",
+      googleDisplayName: this.lastHealth.googleDisplayName || "",
+      googleTier: this.lastHealth.googleTier || "",
+      loginLocked: this.isLoginLocked(),
+      loginInProgress: this.isLoginLocked(),
+      queueDepth: this.queueDepth,
+      waitingCount: this.queueDepth,
+      pendingCount: this.pendingCount,
+      busy: this.busy,
+      taskTakeoverActive: Boolean(lease),
+      taskLeaseOwner: lease?.userId || null,
+      taskLeaseCid: lease?.cid || "",
+      browserPid: this.lastHealth.browserPid || null,
+      proxyLatencyMs: this.lastHealth.proxyLatencyMs ?? null,
+      lastCheckedAt: this.lastHealth.lastCheckedAt || null,
+      lastError: this.lastHealth.error || null,
+      health: { ...this.lastHealth },
+    };
+  }
+}
+
+export class SlotPoolManager extends EventEmitter {
+  constructor(options = {}) {
+    super();
+    this.setMaxListeners(100);
+
+    this.db = options.db || defaultDb;
+    this.configStore = createConfigStoreFromDb(this.db, {
+      getConfig: options.getConfig || (options.db ? undefined : defaultGetConfig),
+      setConfig: options.setConfig || (options.db ? undefined : defaultSetConfig),
+      getAllConfig: options.getAllConfig || (options.db ? undefined : defaultGetAllConfig),
+    });
+
+    this.cacheBaseDir = String(options.cacheBaseDir || resolveDefaultCacheBaseDir());
+    this.maxQueueSize = clamp(options.maxQueueSize ?? DEFAULT_MAX_SLOT_QUEUE, 1, 200);
+    this.cookieTtlMs = clamp(options.cookieTtlMs ?? DEFAULT_COOKIE_SNAPSHOT_TTL_MS, 1000, 10 * 60_000);
+    this.healthTtlMs = clamp(options.healthTtlMs ?? DEFAULT_HEALTH_CACHE_TTL_MS, 500, 5 * 60_000);
+    this.modelsTtlMs = clamp(options.modelsTtlMs ?? DEFAULT_MODELS_CACHE_TTL_MS, 1000, 30 * 60_000);
+    this.nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
+
+    this._hasCustomLauncher = typeof options.launchContextFn === "function";
+    this.sharedBrowserMode =
+      options.sharedBrowser !== undefined
+        ? Boolean(options.sharedBrowser)
+        : process.env.SHARED_BROWSER === "1";
+    this.idleHibernateMs = Math.max(
+      0,
+      Number(options.idleHibernateMs ?? process.env.SLOT_IDLE_HIBERNATE_MS ?? 0) || 0
+    );
+    this._sharedBrowsers = new Map();
+    this._sharedBrowserLaunches = new Map();
+    this._idleTimer = null;
+
+    this.launchContextFn =
+      this._hasCustomLauncher
+        ? options.launchContextFn
+        : (profileDir, launchOptions) => chromium.launchPersistentContext(profileDir, launchOptions);
+    this.launchBrowserFn =
+      typeof options.launchBrowserFn === "function"
+        ? options.launchBrowserFn
+        : (launchOptions) => chromium.launch(launchOptions);
+    this.testProxyUpstreamFn =
+      typeof options.testProxyUpstreamFn === "function" ? options.testProxyUpstreamFn : testProxyUpstream;
+    this.reclaimProfileLockFn =
+      typeof options.reclaimProfileLockFn === "function" ? options.reclaimProfileLockFn : reclaimProfileLock;
+
+    const bindMethod = (obj, methodName, fallbackFn) =>
+      obj && typeof obj[methodName] === "function" ? obj[methodName].bind(obj) : fallbackFn;
+
+    this.taskBrowser = {
+      attachTaskStream: bindMethod(options.taskBrowser, "attachTaskStream", attachTaskStream),
+      takeoverTask: bindMethod(options.taskBrowser, "takeoverTask", takeoverTask),
+      releaseTask: bindMethod(options.taskBrowser, "releaseTask", releaseTask),
+      forwardTaskInput: bindMethod(options.taskBrowser, "forwardTaskInput", forwardTaskInput),
+      getTaskBrowserState: bindMethod(options.taskBrowser, "getTaskBrowserState", getTaskBrowserState),
+      forceReleaseTaskForSlot: bindMethod(options.taskBrowser, "forceReleaseTaskForSlot", forceReleaseTaskForSlot),
+      disposeTaskBrowser: bindMethod(options.taskBrowser, "disposeTaskBrowser", disposeTaskBrowser),
+    };
+
+    // Integrated M03 / M04 / M05 module hooks (zero direct import of M06A)
+    this.modules = Object.freeze({
+      conversations: {
+        invalidateConversationCache,
+        listConversations,
+        getConversation,
+        pinConversation,
+        renameConversation,
+        deleteConversation,
+        enterTempChat,
+        disposeTempChat,
+        refreshMediaTokens,
+      },
+      chatActions: {
+        streamChatMessage,
+        stopGeneration,
+        editUserTurn,
+        regenerateTurn,
+        switchDraft,
+        modifyResponse,
+        submitFeedback,
+        createShareLink,
+        openCanvas,
+        syncCanvasEdit,
+        exportCanvas,
+        approveDeepResearch,
+      },
+      workspaceFeatures: {
+        getLibrary,
+        getImagesStudio,
+        generateStudioImage,
+        listScheduledTasks,
+        createScheduledTask,
+        updateScheduledTask,
+        deleteScheduledTask,
+        getDailyBrief,
+        refreshDailyBrief,
+        listGems,
+        createGem,
+        updateGem,
+        deleteGem,
+        listSavedInfo,
+        upsertSavedInfo,
+        createSavedInfo,
+        updateSavedInfo,
+        deleteSavedInfo,
+        listExtensions,
+        toggleExtension,
+        listNotebooks,
+        createNotebook,
+        attachNotebookSource,
+      },
+      taskBrowser: this.taskBrowser,
+    });
+
+    this.runtimes = new Map();
+    this.loginLocks = new Set();
+    this.lifecycleChains = new Map();
+    this._shuttingDown = false;
+    const envMaxTabs = Number(process.env.SLOT_MAX_CONCURRENT_TABS);
+    this.maxConcurrentTabs =
+      Number.isInteger(Number(options.maxConcurrentTabs)) && Number(options.maxConcurrentTabs) >= 1
+        ? Number(options.maxConcurrentTabs)
+        : !this.sharedBrowserMode && !this._hasCustomLauncher
+          ? Math.max(1, Number.isInteger(envMaxTabs) && envMaxTabs >= 1 ? envMaxTabs : 6)
+          : 1;
+
+    this.nativeChromeX11 =
+      options.nativeChromeX11 !== undefined
+        ? Boolean(options.nativeChromeX11)
+        : process.env.CHROME_NATIVE_X11 === "1";
+    this.nativeChromeDisplay = String(options.nativeChromeDisplay || process.env.DISPLAY || ":77").trim();
+    this.nativeChromeExecutable = String(
+      options.nativeChromeExecutable || resolveDefaultChromeExecutable()
+    ).trim();
+    this._x11FocusLock = createX11FocusLock();
+
+    // Persistent SQLite + bounded RAM cache for strict per-user conversation ID isolation (IDs ONLY, zero chat text on disk)
+    this.strictCidIsolation = options.strictCidIsolation !== false;
+    this._cidOwners = new Map(); // cid -> { slotId, userId, isTemp, updatedAt }
+    this._requestOwners = new Map(); // requestId -> { slotId, userId, cid, updatedAt }
+    this._ensureOwnershipSchema();
+
+    // Optional Ubuntu LAN local text-only conversation cache & continuous background sync (ZERO binary media/ZIP on disk!)
+    const enableLocalTextCache =
+      options.localTextCache !== undefined
+        ? Boolean(options.localTextCache)
+        : process.env.LOCAL_TEXT_CACHE === "1";
+    this.localTextCache = createLocalTextCacheStore(this.db, {
+      enabled: enableLocalTextCache,
+      nowFn: this.nowFn,
+    });
+    this._localSyncIntervalMs = Math.max(
+      15_000,
+      Number(options.localSyncIntervalMs ?? process.env.LOCAL_TEXT_SYNC_INTERVAL_MS ?? 90_000) || 90_000
+    );
+    this._localSyncTimer = null;
+    this._localSyncRunning = new Set();
+    if (this.localTextCache.enabled && options.autoStartLocalSync !== false) {
+      this._localSyncTimer = setInterval(() => {
+        void this._runPeriodicLocalTextSync().catch(() => {});
+      }, this._localSyncIntervalMs);
+      this._localSyncTimer.unref?.();
+    }
+
+    if (this.sharedBrowserMode && this.idleHibernateMs > 0) {
+      this._idleTimer = setInterval(() => {
+        void this._hibernateIdleSlots().catch(() => {});
+      }, 60_000);
+      this._idleTimer.unref?.();
+    }
+  }
+
+  /**
+   * 2C2G Memory Optimization: launches ONE shared Chromium process and isolates each Google account
+   * slot inside its own BrowserContext (with per-context proxy + lightweight storage-state.json).
+   */
+  async getOrLaunchSharedBrowser(isProxied = false) {
+    const key = isProxied ? "proxied" : "direct";
+    const existing = this._sharedBrowsers.get(key);
+    if (existing && (typeof existing.isConnected !== "function" || existing.isConnected())) {
+      return existing;
+    }
+    const inFlight = this._sharedBrowserLaunches.get(key);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const launchPromise = (async () => {
+      const dlTmp = path.join(this.cacheBaseDir || resolveDefaultCacheBaseDir(), "gemini-dl-tmp");
+      const ramHttpCacheDir = path.join(this.cacheBaseDir || resolveDefaultCacheBaseDir(), `gemini-shared-cache-${key}`);
+      try {
+        fs.mkdirSync(dlTmp, { recursive: true });
+        fs.mkdirSync(ramHttpCacheDir, { recursive: true });
+      } catch {}
+      const args = [
+        "--headless=new",
+        "--disable-blink-features=AutomationControlled",
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-webgl",
+        "--disable-webgl2",
+        "--disable-3d-apis",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--metrics-recording-only",
+        "--no-first-run",
+        "--mute-audio",
+        // Keep Gemini's ~15MB JS/CSS bundles cached in RAM tmpfs (/dev/shm) with ZERO disk writes!
+        `--disk-cache-dir=${ramHttpCacheDir}`,
+        "--disk-cache-size=67108864",
+        "--media-cache-size=1",
+        "--renderer-process-limit=3",
+        "--js-flags=--max-old-space-size=384",
+      ];
+      const launchOptions = {
+        headless: true,
+        ignoreDefaultArgs: ["--enable-automation", "--enable-unsafe-swiftshader"],
+        downloadsPath: dlTmp,
+        args,
+        ...(isProxied ? { proxy: { server: "http://per-context" } } : {}),
+      };
+      const browser = await this.launchBrowserFn(launchOptions);
+      this._sharedBrowsers.set(key, browser);
+      if (typeof browser.on === "function") {
+        browser.on("disconnected", () => {
+          if (this._sharedBrowsers.get(key) === browser) {
+            this._sharedBrowsers.delete(key);
+          }
+        });
+      }
+      return browser;
+    })().finally(() => {
+      if (this._sharedBrowserLaunches.get(key) === launchPromise) {
+        this._sharedBrowserLaunches.delete(key);
+      }
+    });
+
+    this._sharedBrowserLaunches.set(key, launchPromise);
+    return launchPromise;
+  }
+
+  async _closeUnusedSharedBrowsers() {
+    for (const [key, browser] of Array.from(this._sharedBrowsers.entries())) {
+      const activeCount = typeof browser.contexts === "function" ? browser.contexts().length : 0;
+      if (activeCount === 0) {
+        this._sharedBrowsers.delete(key);
+        await browser.close?.().catch(() => {});
+      }
+    }
+  }
+
+  async _hibernateIdleSlots() {
+    if (this._shuttingDown || this.idleHibernateMs <= 0) return;
+    const now = this.nowFn();
+    for (const [slotId, rt] of Array.from(this.runtimes.entries())) {
+      if (
+        !rt ||
+        rt.disposed ||
+        !rt.context ||
+        !rt._usesSharedBrowser ||
+        rt.busy ||
+        rt.queueDepth > 0 ||
+        rt.isLoginLocked() ||
+        rt.getTaskLease()
+      ) {
+        continue;
+      }
+      if (now - (rt.lastActivityAt || 0) >= this.idleHibernateMs) {
+        await this.withLifecycleLock(slotId, async () => {
+          if (!rt.busy && rt.queueDepth === 0 && !rt.isLoginLocked() && !rt.getTaskLease()) {
+            await rt._closeBrowserOnly({ reclaimLock: false, saveState: true });
+          }
+        }).catch(() => {});
+      }
+    }
+    await this._closeUnusedSharedBrowsers().catch(() => {});
+  }
+
+  _ensureOwnershipSchema() {
+    if (!this.db || typeof this.db.exec !== "function") return;
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS user_conversations (
+          slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
+          cid TEXT NOT NULL,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (slot_id, cid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_conversations_user_slot
+          ON user_conversations(user_id, slot_id, updated_at DESC);
+      `);
+    } catch {
+      // Read-only or mock DB handles fall back cleanly to in-memory map
+    }
+  }
+
+  withX11InputLock(fn, opts = {}) {
+    return this._x11FocusLock(fn, opts);
+  }
+
+  withLifecycleLock(slotId, fn) {
+    const key = String(slotId || "").trim();
+    const prev = this.lifecycleChains.get(key) || Promise.resolve();
+    let release;
+    const next = new Promise((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    this.lifecycleChains.set(key, chained);
+
+    return prev
+      .catch(() => {})
+      .then(() => fn())
+      .finally(() => {
+        release();
+        if (this.lifecycleChains.get(key) === chained) {
+          this.lifecycleChains.delete(key);
+        }
+      });
+  }
+
+  isLoginLocked(slotId) {
+    return this.loginLocks.has(String(slotId ?? "").trim());
+  }
+
+  isLoginInProgress(slotId) {
+    return this.isLoginLocked(slotId);
+  }
+
+  getSlotRow(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id) return null;
+    try {
+      return this.db.prepare("SELECT * FROM gemini_slots WHERE id = ?").get(id) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  getSlotRuntime(slotId, { allowDuringLogin = false, createIfMissing = true } = {}) {
+    const id = String(slotId ?? "").trim();
+    if (!id) {
+      throw createSlotError(403, "FORBIDDEN", "缺少有效的槽位标识");
+    }
+    if (!allowDuringLogin && this.loginLocks.has(id)) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+    }
+    const row = this.getSlotRow(id);
+    if (!row) {
+      throw createSlotError(404, "NOT_FOUND", "指定的账号槽位不存在");
+    }
+    if (!row.enabled) {
+      throw createSlotError(403, "FORBIDDEN", "指定的账号槽位已停用");
+    }
+
+    let rt = this.runtimes.get(id);
+    if (!rt || rt.disposed) {
+      if (!createIfMissing) return null;
+      rt = new GeminiSlotRuntime(row, this);
+      rt._loginLocked = this.loginLocks.has(id);
+      this.runtimes.set(id, rt);
+    } else {
+      rt.name = String(row.name || id);
+      rt.description = String(row.description || "");
+      rt.profileDir = String(row.profile_dir || rt.profileDir);
+      rt.proxyOverride = String(row.proxy_override || "");
+      rt.enabled = Boolean(row.enabled);
+      rt._loginLocked = this.loginLocks.has(id);
+    }
+    return rt;
+  }
+
+  getOrCreateRuntime(slotId) {
+    return this.getSlotRuntime(slotId, { allowDuringLogin: false, createIfMissing: true });
+  }
+
+  /**
+   * Lock-free slot context accessor for M01 mediaStreamRelay and uploadStreamRelay.
+   * Returns SlotRuntimeContext without throwing if missing/disabled (returns null -> 404)
+   * and NEVER blocks on slot.enqueue().
+   */
+  getSlotContext(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id) return null;
+    const row = this.getSlotRow(id);
+    if (!row || !row.enabled) return null;
+    let rt = this.runtimes.get(id);
+    if (!rt || rt.disposed) {
+      rt = new GeminiSlotRuntime(row, this);
+      rt._loginLocked = this.loginLocks.has(id);
+      this.runtimes.set(id, rt);
+    }
+    return rt;
+  }
+
+  // ================= PER-USER CONVERSATION ID OWNERSHIP & ISOLATION =================
+
+  _pruneBoundedMap(map, maxSize = MAX_OWNERSHIP_ENTRIES) {
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  registerConversationOwner(cid, { slotId = "", userId = "", isTemp = false } = {}) {
+    const normCid = normalizeCid(cid);
+    const sid = String(slotId ?? "").trim();
+    const uid = String(userId ?? "").trim();
+    if (!normCid || !sid) return false;
+
+    const existing = this.getConversationOwner(normCid, sid);
+    if (existing && existing.userId && uid && existing.userId !== uid) {
+      // Never allow another account on the same slot to hijack an already-bound conversation ID
+      return false;
+    }
+
+    const now = this.nowFn();
+    const resolvedUserId = uid || existing?.userId || "";
+    const resolvedTemp = Boolean(isTemp || existing?.isTemp);
+    const next = {
+      slotId: sid,
+      userId: resolvedUserId,
+      isTemp: resolvedTemp,
+      updatedAt: now,
+    };
+    this._cidOwners.delete(normCid);
+    this._cidOwners.set(normCid, next);
+    this._pruneBoundedMap(this._cidOwners);
+
+    if (!resolvedTemp && resolvedUserId && this.db && typeof this.db.prepare === "function") {
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(slot_id, cid) DO UPDATE SET updated_at = excluded.updated_at
+             WHERE user_conversations.user_id = excluded.user_id`
+          )
+          .run(sid, normCid, resolvedUserId, now, now);
+      } catch {
+        // Ignore if userId is synthetic in unit tests without a matching users FK row
+      }
+    }
+    return true;
+  }
+
+  recordSlotConversations(slotId, cids = [], userId = "") {
+    const sid = String(slotId ?? "").trim();
+    const uid = String(userId ?? "").trim();
+    if (!sid || !uid || !Array.isArray(cids)) return;
+    for (const rawCid of cids) {
+      const normCid = normalizeCid(rawCid);
+      if (!normCid) continue;
+      this.registerConversationOwner(normCid, { slotId: sid, userId: uid, isTemp: false });
+    }
+  }
+
+  listUserConversationIds(userId, slotId) {
+    const uid = String(userId ?? "").trim();
+    const sid = String(slotId ?? "").trim();
+    if (!uid || !sid) return [];
+
+    const ordered = [];
+    const seen = new Set();
+
+    if (this.db && typeof this.db.prepare === "function") {
+      try {
+        const rows = this.db
+          .prepare(
+            "SELECT cid FROM user_conversations WHERE user_id = ? AND slot_id = ? ORDER BY updated_at DESC"
+          )
+          .all(uid, sid);
+        for (const r of rows) {
+          const c = normalizeCid(r?.cid);
+          if (c && !seen.has(c)) {
+            seen.add(c);
+            ordered.push(c);
+          }
+        }
+      } catch {}
+    }
+
+    for (const [k, v] of this._cidOwners.entries()) {
+      if (v && !v.isTemp && v.userId === uid && v.slotId === sid && !seen.has(k)) {
+        seen.add(k);
+        ordered.push(k);
+      }
+    }
+
+    return ordered;
+  }
+
+  getConversationOwner(cid, slotId = "") {
+    const normCid = normalizeCid(cid);
+    const sid = String(slotId ?? "").trim();
+    if (!normCid) return null;
+
+    const mem = this._cidOwners.get(normCid);
+    if (mem && (!sid || mem.slotId === sid) && mem.userId) {
+      return { ...mem };
+    }
+
+    if (this.db && typeof this.db.prepare === "function") {
+      try {
+        const row = sid
+          ? this.db
+              .prepare("SELECT slot_id, user_id, updated_at FROM user_conversations WHERE slot_id = ? AND cid = ?")
+              .get(sid, normCid)
+          : this.db
+              .prepare("SELECT slot_id, user_id, updated_at FROM user_conversations WHERE cid = ? LIMIT 1")
+              .get(normCid);
+        if (row && row.user_id) {
+          const hydrated = {
+            slotId: String(row.slot_id || sid).trim(),
+            userId: String(row.user_id).trim(),
+            isTemp: false,
+            updatedAt: Number(row.updated_at) || this.nowFn(),
+          };
+          this._cidOwners.delete(normCid);
+          this._cidOwners.set(normCid, hydrated);
+          this._pruneBoundedMap(this._cidOwners);
+          return { ...hydrated };
+        }
+      } catch {}
+    }
+
+    if (mem && (!sid || mem.slotId === sid)) {
+      return { ...mem };
+    }
+    return null;
+  }
+
+  clearConversationOwner(cid, slotId = "") {
+    const normCid = normalizeCid(cid);
+    const sid = String(slotId ?? "").trim();
+    if (!normCid) return false;
+    const removedMem = this._cidOwners.delete(normCid);
+    let removedDb = false;
+    if (this.db && typeof this.db.prepare === "function") {
+      try {
+        const info = sid
+          ? this.db.prepare("DELETE FROM user_conversations WHERE slot_id = ? AND cid = ?").run(sid, normCid)
+          : this.db.prepare("DELETE FROM user_conversations WHERE cid = ?").run(normCid);
+        removedDb = Number(info?.changes || 0) > 0;
+      } catch {}
+    }
+    return Boolean(removedMem || removedDb);
+  }
+
+  _clearOwnersForSlot(slotId) {
+    const sid = String(slotId ?? "").trim();
+    if (!sid) return;
+    for (const [k, v] of this._cidOwners.entries()) {
+      if (v.slotId === sid) this._cidOwners.delete(k);
+    }
+    for (const [k, v] of this._requestOwners.entries()) {
+      if (v.slotId === sid) this._requestOwners.delete(k);
+    }
+    if (this.db && typeof this.db.prepare === "function") {
+      try {
+        this.db.prepare("DELETE FROM user_conversations WHERE slot_id = ?").run(sid);
+      } catch {}
+    }
+  }
+
+  registerRequestOwner(requestId, { slotId = "", userId = "", cid = "" } = {}) {
+    const reqId = String(requestId ?? "").trim();
+    if (!reqId) return;
+    this._requestOwners.delete(reqId);
+    this._requestOwners.set(reqId, {
+      slotId: String(slotId ?? "").trim(),
+      userId: String(userId ?? "").trim(),
+      cid: normalizeCid(cid),
+      updatedAt: this.nowFn(),
+    });
+    this._pruneBoundedMap(this._requestOwners);
+  }
+
+  getRequestOwner(requestId) {
+    const reqId = String(requestId ?? "").trim();
+    if (!reqId) return null;
+    const entry = this._requestOwners.get(reqId);
+    return entry ? { ...entry } : null;
+  }
+
+  clearRequestOwner(requestId) {
+    const reqId = String(requestId ?? "").trim();
+    if (!reqId) return false;
+    return this._requestOwners.delete(reqId);
+  }
+
+  isUserAuthorizedForSlot(userId, slotId, cid = "") {
+    const uid = String(userId ?? "").trim();
+    const sid = String(slotId ?? "").trim();
+    if (!uid || !sid) return false;
+
+    try {
+      const userRow = this.db.prepare("SELECT id, role, enabled, slot_id FROM users WHERE id = ?").get(uid);
+      if (userRow) {
+        if (!userRow.enabled) return false;
+        if (String(userRow.slot_id || "").trim() !== sid) {
+          return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+
+    const normCid = normalizeCid(cid);
+    if (normCid) {
+      const owner = this.getConversationOwner(normCid, sid) || this.getConversationOwner(normCid);
+      if (owner) {
+        if (owner.slotId && owner.slotId !== sid) return false;
+        if (owner.userId && owner.userId !== uid) return false;
+        if (!owner.userId && this.strictCidIsolation && !owner.isTemp) return false;
+        return true;
+      }
+      const rt = this.runtimes.get(sid);
+      if (rt && typeof rt.isTempSession === "function" && rt.isTempSession(normCid)) {
+        return true;
+      }
+      if (this.strictCidIsolation) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  isSharedSlot(slotId) {
+    const sid = String(slotId ?? "").trim();
+    if (!sid || !this.db || typeof this.db.prepare !== "function") return false;
+    try {
+      const row = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM users WHERE slot_id = ? AND enabled = 1")
+        .get(sid);
+      return Number(row?.cnt || 0) > 1;
+    } catch {
+      return false;
+    }
+  }
+
+  assertConversationAccess({ userId, slotId, cid, allowUnownedTemp = false }) {
+    const uid = String(userId ?? "").trim();
+    const sid = String(slotId ?? "").trim();
+    const normCid = normalizeCid(cid);
+    if (!uid || !sid) {
+      throw createSlotError(403, "FORBIDDEN", "当前账号未绑定可用槽位");
+    }
+    if (!normCid) return;
+
+    const owner = this.getConversationOwner(normCid, sid) || this.getConversationOwner(normCid);
+    if (owner) {
+      if (owner.slotId && owner.slotId !== sid) {
+        throw createSlotError(403, "FORBIDDEN", "当前账号无权跨槽位访问该会话");
+      }
+      if (owner.userId && owner.userId !== uid) {
+        throw createSlotError(403, "FORBIDDEN", "当前账号无权访问其他用户的会话资源");
+      }
+      if (!owner.userId && this.strictCidIsolation && !owner.isTemp) {
+        throw createSlotError(403, "FORBIDDEN", "当前账号无权访问未绑定的会话资源");
+      }
+      return;
+    }
+
+    if (allowUnownedTemp) {
+      return;
+    }
+
+    const rt = this.runtimes.get(sid);
+    if (!this.isSharedSlot(sid) && rt && typeof rt.isTempSession === "function" && rt.isTempSession(normCid)) {
+      return;
+    }
+
+    if (this.strictCidIsolation) {
+      throw createSlotError(403, "FORBIDDEN", "当前账号无权访问该会话，会话仅创建者本人可访问");
+    }
+  }
+
+  // ================= M06A LOCKED OPERATIONAL CONTRACT =================
+
+  async listSlotStatuses() {
+    const rows = this.db.prepare("SELECT * FROM gemini_slots ORDER BY created_at ASC").all();
+    const defaultProxy = normalizeProxyUrl(this.configStore.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL));
+    return rows.map((row) => {
+      const rt = this.runtimes.get(row.id);
+      if (rt && !rt.disposed) {
+        rt.name = String(row.name || row.id);
+        rt.description = String(row.description || "");
+        rt.proxyOverride = String(row.proxy_override || "");
+        rt.enabled = Boolean(row.enabled);
+        return rt.getStatusSnapshot();
+      }
+      const loginLocked = this.loginLocks.has(row.id);
+      return {
+        id: row.id,
+        slotId: row.id,
+        name: row.name,
+        description: row.description || "",
+        enabled: Boolean(row.enabled),
+        proxyOverride: row.proxy_override || "",
+        effectiveProxy: normalizeProxyUrl(row.proxy_override || defaultProxy),
+        online: false,
+        ready: false,
+        googleSignedIn: false,
+        signedIn: false,
+        googleAccount: "",
+        googleDisplayName: "",
+        googleTier: "",
+        loginLocked,
+        loginInProgress: loginLocked,
+        queueDepth: 0,
+        waitingCount: 0,
+        pendingCount: 0,
+        busy: false,
+        taskTakeoverActive: false,
+        taskLeaseOwner: null,
+        taskLeaseCid: "",
+        browserPid: null,
+        proxyLatencyMs: null,
+        lastCheckedAt: null,
+        lastError: null,
+        health: {
+          online: false,
+          googleSignedIn: false,
+          taskModeAvailable: false,
+        },
+      };
+    });
+  }
+
+  async getAdminOverview() {
+    const slots = await this.listSlotStatuses();
+    const queueDepth = slots.reduce((sum, s) => sum + (Number(s.queueDepth) || 0), 0);
+    const totalPending = slots.reduce((sum, s) => sum + (Number(s.pendingCount) || 0), 0);
+    const activeTasks = slots.filter((s) => s.busy).length;
+    const activeTaskLeases = slots.filter((s) => s.taskTakeoverActive).length;
+    return {
+      ok: true,
+      slots,
+      queueDepth,
+      totalQueued: queueDepth,
+      totalPending,
+      activeTasks,
+      activeTaskLeases,
+      loginLockedSlots: slots.filter((s) => s.loginLocked).length,
+      onlineSlotsCount: slots.filter((s) => s.online).length,
+      signedInSlotsCount: slots.filter((s) => s.googleSignedIn).length,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Atomic 6-step login drain sequence required by M06A SlotLoginManager & M06B contract:
+   * 1. Set login lock (immediately rejects new queued write tasks)
+   * 2. Abort all active & queued requests on this slot
+   * 3. Force-release Task takeover lease via M05 forceReleaseTaskForSlot & disposeTaskBrowser
+   * 4. Close resident Chromium context & wipe 60s memory cookie snapshot
+   * 5. Clean /dev/shm/gemini-chrome-cache-<slotId>
+   * 6. Reclaim stale profile lock files via proxy-net.mjs reclaimProfileLock
+   */
+  async suspendSlotForLogin(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id) {
+      throw createSlotError(400, "FORBIDDEN", "缺少有效的槽位标识");
+    }
+
+    // Step 1 (immediate, pre-lock): mark login-locked synchronously so concurrent enqueue calls fail fast
+    this.loginLocks.add(id);
+    const immediateRt = this.runtimes.get(id);
+    if (immediateRt) {
+      immediateRt._loginLocked = true;
+    }
+
+    return await this.withLifecycleLock(id, async () => {
+      this.loginLocks.add(id);
+      const rt = this.runtimes.get(id);
+      const row = this.getSlotRow(id);
+      const profileDir = rt?.profileDir || row?.profile_dir || "";
+
+      let abortedRequests = 0;
+      if (rt) {
+        rt._loginLocked = true;
+        // Step 2: abort active & queued requests
+        abortedRequests = rt.abortAllActiveRequests("SLOT_LOGIN_SUSPENDED");
+        // Step 3: force-release Task lease & dispose Task browser stream
+        try {
+          await this.taskBrowser.forceReleaseTaskForSlot(rt, "slot_suspended");
+        } catch {}
+        try {
+          await this.taskBrowser.disposeTaskBrowser(rt);
+        } catch {}
+        try {
+          rt.releaseTaskLease("", "", true);
+        } catch {}
+        // Step 4 & 5: close resident Chromium, clear cookie snapshot & /dev/shm cache
+        await rt._closeBrowserOnly({ reclaimLock: false });
+      } else {
+        try {
+          await this.taskBrowser.disposeTaskBrowser(id);
+        } catch {}
+        removeSlotCacheDir(this.cacheBaseDir, id);
+      }
+
+      // Ensure /dev/shm cache dir is removed even if rt did not exist
+      const cacheCleaned = removeSlotCacheDir(this.cacheBaseDir, id);
+
+      // Step 6: reclaim stale profile lock files & orphaned Chromium PIDs
+      let lockReclaim = { killed: [] };
+      if (profileDir) {
+        lockReclaim = await this.reclaimProfileLockFn(profileDir).catch(() => ({ killed: [] }));
+      }
+
+      return {
+        ok: true,
+        slotId: id,
+        suspended: true,
+        loginLocked: true,
+        abortedRequests,
+        cacheCleaned,
+        lockReclaim,
+      };
+    });
+  }
+
+  async resumeSlotAfterLogin(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id) {
+      throw createSlotError(400, "FORBIDDEN", "缺少有效的槽位标识");
+    }
+
+    return await this.withLifecycleLock(id, async () => {
+      this.loginLocks.delete(id);
+      const row = this.getSlotRow(id);
+      const rt = this.runtimes.get(id);
+      if (rt) {
+        rt._loginLocked = false;
+        rt.clearCookieSnapshot();
+        rt.invalidateConvCache(null);
+        rt.lastHealthAt = 0;
+        rt.lastModelsAt = 0;
+        if (row) {
+          rt.name = String(row.name || id);
+          rt.description = String(row.description || "");
+          rt.proxyOverride = String(row.proxy_override || "");
+          rt.profileDir = String(row.profile_dir || rt.profileDir);
+          rt.enabled = Boolean(row.enabled);
+        }
+      }
+      return {
+        ok: true,
+        slotId: id,
+        resumed: true,
+        loginLocked: false,
+        enabled: Boolean(row?.enabled),
+      };
+    });
+  }
+
+  async stopSlot(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id) return { ok: true, slotId: "", stopped: false };
+
+    return await this.withLifecycleLock(id, async () => {
+      const rt = this.runtimes.get(id);
+      const row = this.getSlotRow(id);
+      const profileDir = rt?.profileDir || row?.profile_dir || "";
+
+      if (rt) {
+        await rt.close({ dispose: true, reclaimLock: true });
+        this.runtimes.delete(id);
+      } else {
+        try {
+          await this.taskBrowser.disposeTaskBrowser(id);
+        } catch {}
+        removeSlotCacheDir(this.cacheBaseDir, id);
+        if (profileDir) {
+          await this.reclaimProfileLockFn(profileDir).catch(() => {});
+        }
+      }
+      this._clearOwnersForSlot(id);
+      return { ok: true, slotId: id, stopped: true };
+    });
+  }
+
+  async resetSlot(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id) {
+      throw createSlotError(400, "FORBIDDEN", "缺少有效的槽位标识");
+    }
+
+    return await this.withLifecycleLock(id, async () => {
+      this.loginLocks.delete(id);
+      const rt = this.runtimes.get(id);
+      const row = this.getSlotRow(id);
+      const profileDir = rt?.profileDir || row?.profile_dir || "";
+
+      if (rt) {
+        rt._loginLocked = false;
+        await rt.close({ dispose: true, reclaimLock: true });
+        this.runtimes.delete(id);
+      } else {
+        try {
+          await this.taskBrowser.disposeTaskBrowser(id);
+        } catch {}
+        removeSlotCacheDir(this.cacheBaseDir, id);
+        if (profileDir) {
+          await this.reclaimProfileLockFn(profileDir).catch(() => {});
+        }
+      }
+
+      const cacheCleaned = removeSlotCacheDir(this.cacheBaseDir, id);
+      if (profileDir) {
+        try {
+          const statePath = resolveSlotStorageStatePath(profileDir);
+          if (statePath) fs.rmSync(statePath, { force: true });
+          fs.rmSync(profileDir, { recursive: true, force: true });
+          fs.mkdirSync(profileDir, { recursive: true });
+        } catch {}
+      }
+      this._clearOwnersForSlot(id);
+
+      return {
+        ok: true,
+        slotId: id,
+        reset: true,
+        cacheCleaned,
+      };
+    });
+  }
+
+  async reloadSlots() {
+    const rows = this.db.prepare("SELECT * FROM gemini_slots ORDER BY created_at ASC").all();
+    const rowById = new Map(rows.map((r) => [r.id, r]));
+
+    // Stop runtimes that were deleted or disabled in DB
+    for (const [slotId, rt] of Array.from(this.runtimes.entries())) {
+      const row = rowById.get(slotId);
+      if (!row || !row.enabled) {
+        await this.stopSlot(slotId).catch(() => {});
+        continue;
+      }
+      const launchedProxy = rt._launchedProxyUrl || "";
+      rt.name = String(row.name || slotId);
+      rt.description = String(row.description || "");
+      rt.profileDir = String(row.profile_dir || rt.profileDir);
+      rt.proxyOverride = String(row.proxy_override || "");
+      rt.enabled = Boolean(row.enabled);
+      const nextProxy = rt.getProxyUrl();
+
+      // If proxy changed (global OR slot override) while browser is running and not login-locked, recycle browser so new proxy takes effect immediately
+      if (launchedProxy && launchedProxy !== nextProxy && rt.context && !this.loginLocks.has(slotId)) {
+        await this.withLifecycleLock(slotId, async () => {
+          if (!this.loginLocks.has(slotId)) {
+            await rt._closeBrowserOnly({ reclaimLock: !rt._usesSharedBrowser, saveState: true });
+          }
+        }).catch(() => {});
+      }
+    }
+    if (this.sharedBrowserMode) {
+      await this._closeUnusedSharedBrowsers().catch(() => {});
+    }
+
+    return {
+      ok: true,
+      slotIds: rows.map((r) => r.id),
+      reloadedCount: rows.length,
+    };
+  }
+
+  async shutdownAll() {
+    this._shuttingDown = true;
+    if (this._idleTimer) {
+      clearInterval(this._idleTimer);
+      this._idleTimer = null;
+    }
+    if (this._localSyncTimer) {
+      clearInterval(this._localSyncTimer);
+      this._localSyncTimer = null;
+    }
+    const slotIds = new Set(this.runtimes.keys());
+    try {
+      const rows = this.db.prepare("SELECT id FROM gemini_slots").all();
+      for (const r of rows) {
+        if (r?.id) slotIds.add(r.id);
+      }
+    } catch {}
+
+    let stoppedCount = 0;
+    for (const slotId of slotIds) {
+      await this.withLifecycleLock(slotId, async () => {
+        const rt = this.runtimes.get(slotId);
+        if (rt) {
+          await rt.close({ dispose: true, reclaimLock: true });
+          this.runtimes.delete(slotId);
+          stoppedCount += 1;
+        } else {
+          try {
+            await this.taskBrowser.disposeTaskBrowser(slotId);
+          } catch {}
+          removeSlotCacheDir(this.cacheBaseDir, slotId);
+        }
+      }).catch(() => {});
+    }
+
+    this.runtimes.clear();
+    this.loginLocks.clear();
+    this._cidOwners.clear();
+    this._requestOwners.clear();
+
+    for (const [, browser] of Array.from(this._sharedBrowsers.entries())) {
+      await browser.close?.().catch(() => {});
+    }
+    this._sharedBrowsers.clear();
+    this._sharedBrowserLaunches.clear();
+
+    return {
+      ok: true,
+      stoppedCount,
+    };
+  }
+
+  async syncSlotLocalTextCache(slotId, { maxConvs = 2, includeList = true } = {}) {
+    if (this._shuttingDown || !this.localTextCache?.enabled) return { ok: false, skipped: true };
+    const sid = String(slotId ?? "").trim();
+    if (!sid || this._localSyncRunning.has(sid) || this.loginLocks.has(sid)) {
+      return { ok: false, skipped: true };
+    }
+    const rt = this.runtimes.get(sid);
+    if (!rt || rt.disposed || !rt.context || !rt.page || rt._isPageClosed()) {
+      return { ok: false, skipped: true };
+    }
+    if (!rt.lastHealth?.googleSignedIn || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked() || rt.getTaskLease()) {
+      return { ok: false, skipped: true };
+    }
+
+    this._localSyncRunning.add(sid);
+    let syncedConvs = 0;
+    try {
+      let listRes = null;
+      if (includeList) {
+        listRes = await this.modules.conversations.listConversations(rt, { limit: 40 }).catch(() => null);
+        if (listRes && Array.isArray(listRes.items)) {
+          this.localTextCache.saveConversationList(sid, listRes);
+        }
+      }
+
+      const isIdleLongEnough = this.nowFn() - (rt.lastActivityAt || 0) >= 45_000;
+      if (
+        maxConvs > 0 &&
+        isIdleLongEnough &&
+        !this._shuttingDown &&
+        !rt.busy &&
+        rt.queueDepth === 0 &&
+        !rt.isLoginLocked() &&
+        !rt.getTaskLease()
+      ) {
+        // Prioritize owned cids from user_conversations ordered by most recently updated
+        let ownedRows = [];
+        try {
+          ownedRows = this.db
+            .prepare("SELECT cid, user_id FROM user_conversations WHERE slot_id = ? ORDER BY updated_at DESC LIMIT 20")
+            .all(sid);
+        } catch {}
+        const ownerByCid = new Map(ownedRows.map((r) => [normalizeCid(r.cid), String(r.user_id || "")]));
+        const candidateCids = ownedRows.map((r) => normalizeCid(r.cid)).filter(Boolean);
+        const needSync = this.localTextCache.getCachedCidsNeedingSync(sid, candidateCids, {
+          staleAfterMs: 15 * 60_000,
+          maxCount: maxConvs,
+        });
+
+        for (const cid of needSync) {
+          if (this._shuttingDown || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked() || rt.getTaskLease()) {
+            break;
+          }
+          const uid = ownerByCid.get(cid) || "";
+          if (!uid) continue;
+          const conv = await this.modules.conversations
+            .getConversation(rt, { userId: uid, cid, force: true })
+            .catch(() => null);
+          if (conv && Array.isArray(conv.turns) && conv.turns.length > 0) {
+            const mediaUrls = getConversationMediaUrls(rt, cid);
+            this.localTextCache.saveConversationText(sid, cid, {
+              userId: uid,
+              title: conv.title || "",
+              turns: conv.turns,
+              taskMeta: conv.taskMeta || null,
+              mediaUrlMap: mediaUrls,
+            });
+            syncedConvs += 1;
+            // Gentle pacing between background sync page reads to avoid triggering upstream anti-abuse bursts
+            if (syncedConvs < needSync.length) {
+              await new Promise((r) => setTimeout(r, 1500));
+            }
+          }
+        }
+      }
+      return { ok: true, syncedConvs };
+    } finally {
+      this._localSyncRunning.delete(sid);
+    }
+  }
+
+  async _runPeriodicLocalTextSync() {
+    if (this._shuttingDown || !this.localTextCache?.enabled) return;
+    for (const [slotId] of Array.from(this.runtimes.entries())) {
+      if (this._shuttingDown) break;
+      await this.syncSlotLocalTextCache(slotId, { maxConvs: 2, includeList: true }).catch(() => {});
+    }
+  }
+
+  async warmUpEnabledSlots() {
+    const rows = this.db.prepare("SELECT * FROM gemini_slots WHERE enabled = 1 ORDER BY created_at ASC").all();
+    const results = [];
+    for (const row of rows) {
+      if (this._shuttingDown || this.loginLocks.has(row.id)) continue;
+      // 2C2G Shared-Browser Mode: only pre-warm slots that ALREADY have a persisted storage-state.json
+      // so logged-in slots answer immediately while unlogged slots consume zero RAM!
+      if (this.sharedBrowserMode && !this._hasCustomLauncher) {
+        const statePath = resolveSlotStorageStatePath(row.profile_dir);
+        if (!isValidStorageStateFile(statePath)) {
+          results.push({ slotId: row.id, ok: true, skippedUnlogged: true });
+          continue;
+        }
+      }
+      try {
+        const rt = this.getSlotRuntime(row.id);
+        await rt.ensureReady();
+        const health = await rt.checkHealth({ force: true });
+        // Pre-warm models & sidebar conversations right after boot so first visitor loads in <20ms
+        await rt.getModels({ force: false }).catch(() => {});
+        const listRes = await this.modules.conversations.listConversations(rt, { limit: 40 }).catch(() => null);
+        if (this.localTextCache?.enabled && listRes && Array.isArray(listRes.items)) {
+          this.localTextCache.saveConversationList(row.id, listRes);
+          // Background pre-sync top 2 recent conversations gently without burst-triggering upstream rate limits
+          if (health?.googleSignedIn) {
+            setTimeout(() => {
+              void this.syncSlotLocalTextCache(row.id, { maxConvs: 2, includeList: false }).catch(() => {});
+            }, 4000).unref?.();
+          }
+        }
+        results.push({ slotId: row.id, ok: true, health });
+      } catch (err) {
+        results.push({ slotId: row.id, ok: false, error: classifySlotError(err).adminMessage });
+      }
+    }
+    return results;
+  }
+
+  async getSlotStatus(slotId, { force = false, signal = null } = {}) {
+    const rt = this.getSlotRuntime(slotId, { allowDuringLogin: true, createIfMissing: true });
+    return await rt.checkHealth({ force, signal });
+  }
+
+  async getSlotModels(slotId, { force = false, signal = null } = {}) {
+    const rt = this.getSlotRuntime(slotId, { allowDuringLogin: true, createIfMissing: true });
+    return await rt.getModels({ force, signal });
+  }
+
+  getSlotSummary(row) {
+    const rt = this.runtimes.get(row.id);
+    if (rt && !rt.disposed) {
+      return {
+        ...row,
+        ...rt.getStatusSnapshot(),
+      };
+    }
+    return {
+      ...row,
+      slotId: row.id,
+      enabled: Boolean(row.enabled),
+      loginLocked: this.loginLocks.has(row.id),
+      loginInProgress: this.loginLocks.has(row.id),
+      effectiveProxy: maskProxyUrl(
+        normalizeProxyUrl(
+          row.proxy_override || this.configStore.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL)
+        )
+      ),
+      health: { online: false, googleSignedIn: false, taskModeAvailable: false },
+    };
+  }
+}
+
+export function createSlotPool(options = {}) {
+  return new SlotPoolManager(options);
+}
+
+export const slotPool = new SlotPoolManager();

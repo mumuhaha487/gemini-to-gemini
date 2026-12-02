@@ -1,0 +1,3331 @@
+/**
+ * 完整用户轮次与模型回复轮次渲染器及真实上游交互控制器（M09 Frontend-Render）。
+ *
+ * - 用户轮次：历史上传图片经 M08 createUserImageThumbnails 渲染、非图文件胶囊、就地编辑提问展开框
+ *   （“取消”免拦零请求，“保存并重新生成”分支截断重算绝不追加重复轮次）。
+ * - 模型轮次：可折叠思考过程与秒表计时、四阶段防互伤 Markdown/KaTeX 正文、引用角标与“引用来源（N）”抽屉、
+ *   四类富卡片、深度研究计划审批卡、M08 自适应媒体画廊、通过构造回调 onOpenCanvas 唤起的 Canvas 芯片卡片
+ *   （严禁直接 import M10），以及完整底部操作栏（复制、Web Speech TTS 朗读与停止、重新生成、草稿切换器、
+ *   经 M07 overlayManager 托管的五档回复风格调整菜单、点赞/点踩真实上游同步与再次点击撤销回 none、
+ *   经 M07 overlayManager 托管的分享弹窗明确区分“站内登录成员可见”与“公开链接任何人可查看”）。
+ * - 全部真实上游写动作发起前保存快照，失败自动原子回滚并轻提示“操作未完成，已恢复先前状态，请重试”。
+ * - 严禁直接 import M10（canvas-drawer/genui-sandbox）、严禁注册全局 Escape 监听、严禁调用原生弹窗。
+ */
+
+import {
+  UI_COPY,
+  formatThinkingDuration,
+  formatDraftCounter,
+} from "../core/ui-copy.js";
+import { appStore } from "../core/app-store.js";
+import { overlayManager, OVERLAY_TYPES } from "../core/overlay-manager.js";
+import {
+  apiClient,
+  VALID_MODIFY_STYLES,
+  VALID_FEEDBACK_RATINGS,
+  VALID_SHARE_MODES,
+  VALID_RESEARCH_ACTIONS,
+  VALID_ACTION_DECISIONS,
+  generateRequestId,
+} from "../core/api-client.js";
+import {
+  createMediaGallery,
+  createUserImageThumbnails,
+  formatByteSize,
+  isSafeMediaStreamUrl,
+  buildMediaDirectDownloadUrl,
+} from "../features/media-gallery.js";
+import { Icons, geminiSparkleSvg } from "../icons.js";
+import {
+  RENDER_EXTENDED_COPY,
+  isStartingCurrencyDollar,
+  isLikelyCurrencyExpression,
+  renderMarkdownPipeline,
+  bindMarkdownInteractions,
+  isSafeHref,
+} from "./markdown-katex.js";
+import {
+  createCitationsDrawer,
+  createRichCardsStrip,
+  createResearchPlanCard,
+  createActionConfirmationCard,
+  normalizeCitationsList,
+  normalizeRichCardItem,
+  normalizeResearchPlan,
+  normalizeActionConfirmation,
+} from "./rich-cards.js";
+
+export const MODIFY_POPOVER_OVERLAY_ID = "gem-turn-modify-popover";
+export const MORE_ACTIONS_POPOVER_OVERLAY_ID = "gem-turn-more-popover";
+export const SHARE_MODAL_OVERLAY_ID = "gem-turn-share-modal";
+
+export const MODIFY_STYLE_OPTIONS = Object.freeze([
+  Object.freeze({ style: "shorter", label: UI_COPY.streaming.modifyStyles.shorter }),
+  Object.freeze({ style: "longer", label: UI_COPY.streaming.modifyStyles.longer }),
+  Object.freeze({ style: "simpler", label: UI_COPY.streaming.modifyStyles.simpler }),
+  Object.freeze({ style: "casual", label: UI_COPY.streaming.modifyStyles.casual }),
+  Object.freeze({ style: "professional", label: UI_COPY.streaming.modifyStyles.professional }),
+]);
+
+export const SHARE_MODE_OPTIONS = Object.freeze([
+  Object.freeze({
+    mode: "internal_link",
+    scopeLabel: RENDER_EXTENDED_COPY.shareInternalScope,
+    actionLabel: RENDER_EXTENDED_COPY.copyInternalLink,
+  }),
+  Object.freeze({
+    mode: "upstream_public",
+    scopeLabel: RENDER_EXTENDED_COPY.sharePublicScope,
+    actionLabel: RENDER_EXTENDED_COPY.generatePublicShareLink,
+  }),
+]);
+
+const CHEVRON_LEFT_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>`;
+
+const TUNE_SLIDERS_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2" fill="currentColor"/><circle cx="15" cy="17" r="2.2" fill="currentColor"/></svg>`;
+
+const LOCK_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 1 1 8 0v4"/></svg>`;
+
+const PUBLIC_GLOBE_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`;
+
+const ZIP_BADGE_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4" fill="#5F6368"/><rect x="10" y="5" width="2" height="2" fill="#FFFFFF"/><rect x="12" y="7" width="2" height="2" fill="#FFFFFF"/><rect x="10" y="9" width="2" height="2" fill="#FFFFFF"/><rect x="12" y="11" width="2" height="2" fill="#FFFFFF"/><rect x="10" y="13" width="4" height="5" rx="1" fill="#FFFFFF"/><rect x="11" y="14.5" width="2" height="2" fill="#5F6368"/></svg>`;
+
+const FILE_BADGE_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4" fill="#5F6368"/><path d="M8 8.5h8M8 12h8M8 15.5h5" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+
+const WRENCH_STEP_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"/></svg>`;
+
+const MONITOR_STEP_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M8.5 20h7M12 16.5V20"/></svg>`;
+
+const CHECK_CIRCLE_OUTLINE_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.8 12.2 2.2 2.2 4.3-4.6"/></svg>`;
+
+const THINKING_DOTS_HTML = `<span class="gem-thinking-dots" aria-hidden="true"><span class="gem-thinking-dot"></span><span class="gem-thinking-dot"></span><span class="gem-thinking-dot"></span></span>`;
+
+function isSafeLocalPreviewUrl(url) {
+  const raw = String(url ?? "").trim();
+  return raw.startsWith("blob:") || raw.startsWith("data:image/");
+}
+
+function isArchiveAttachment(file = {}) {
+  const name = String(file?.filename ?? file?.name ?? "").toLowerCase();
+  const mime = String(file?.mimeType ?? "").toLowerCase();
+  const fType = String(file?.fileType ?? "").toLowerCase();
+  return (
+    /\.(?:zip|7z|rar|tar|gz|tgz|bz2|xz)$/.test(name) ||
+    fType === "zip" ||
+    fType === "7z" ||
+    fType === "tar" ||
+    fType === "gz" ||
+    mime.includes("zip") ||
+    mime.includes("compressed") ||
+    mime.includes("archive") ||
+    mime.includes("tar")
+  );
+}
+
+function formatThinkingHeaderText(thinking = {}) {
+  const title = String(thinking?.title ?? "").trim();
+  const sec = Number(thinking?.durationSec) || 0;
+  if (title) {
+    return thinking?.isThinking && sec > 0
+      ? `${title} · ${formatThinkingDuration(sec)}`
+      : title;
+  }
+  if (thinking?.isThinking) {
+    return sec > 0
+      ? `${UI_COPY.streaming.thinking} · ${formatThinkingDuration(sec)}`
+      : UI_COPY.streaming.thinking;
+  }
+  if (sec > 0) {
+    return formatThinkingDuration(sec);
+  }
+  return UI_COPY.streaming.expandThinking;
+}
+
+const THINKING_TICK_MS = 500;
+
+function clearElement(el) {
+  if (!el) return;
+  if (typeof el.innerHTML === "string") {
+    el.innerHTML = "";
+  }
+  while (el.children && el.children.length > 0) {
+    el.children[el.children.length - 1].remove?.();
+  }
+}
+
+async function defaultCopyText(
+  text,
+  { win = globalThis.window ?? null, doc = globalThis.document ?? null } = {},
+) {
+  const value = String(text ?? "");
+  const nav = win?.navigator ?? globalThis.navigator ?? null;
+  if (nav?.clipboard && typeof nav.clipboard.writeText === "function") {
+    await nav.clipboard.writeText(value);
+    return true;
+  }
+  if (doc && typeof doc.createElement === "function" && doc.body && typeof doc.execCommand === "function") {
+    const ta = doc.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;opacity:0;pointer-events:none;left:-9999px;";
+    doc.body.appendChild(ta);
+    ta.select?.();
+    let ok = false;
+    try {
+      ok = Boolean(doc.execCommand("copy"));
+    } finally {
+      ta.remove?.();
+    }
+    return ok;
+  }
+  return false;
+}
+
+function normalizeFeedbackState(raw) {
+  const s = String(raw ?? "none").trim().toLowerCase();
+  return VALID_FEEDBACK_RATINGS.includes(s) ? s : "none";
+}
+
+function normalizeCanvasItem(raw, idx = 0) {
+  if (!raw || typeof raw !== "object") return null;
+  const canvasId = String(raw.canvasId ?? raw.id ?? `canvas_${idx}`).trim();
+  if (!canvasId) return null;
+  return {
+    canvasId,
+    title: String(raw.title ?? "").trim() || UI_COPY.canvasMedia.openCanvas,
+    subtitle: String(raw.subtitle ?? "").trim(),
+    language: String(raw.language ?? "").trim(),
+    kind: String(raw.kind ?? "document").trim() || "document",
+    content: String(raw.content ?? ""),
+    isInteractive: Boolean(raw.isInteractive),
+    openable: raw.openable !== false,
+    inlinePreview: Boolean(raw.inlinePreview),
+  };
+}
+
+function normalizeGeneratedFileItem(raw, idx = 0) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = String(raw.name ?? raw.filename ?? "").trim();
+  const filename = String(raw.filename ?? name ?? "").trim();
+  if (!name && !filename) return null;
+  const rawUrl = String(raw.downloadUrl ?? "").trim();
+  const safeDownloadUrl = rawUrl.startsWith("/api/gemini/") ? rawUrl : "";
+  return {
+    fileId: String(raw.fileId ?? `gfile_${idx}`).trim() || `gfile_${idx}`,
+    fileIndex: Number.isInteger(Number(raw.fileIndex)) && Number(raw.fileIndex) >= 0 ? Number(raw.fileIndex) : idx,
+    name: name || filename,
+    filename: filename || name,
+    fileType: String(raw.fileType ?? "").trim().toUpperCase() || "FILE",
+    mimeType: String(raw.mimeType ?? "").trim(),
+    downloadUrl: safeDownloadUrl,
+  };
+}
+
+function normalizeThinkingStepsList(rawSteps) {
+  if (!Array.isArray(rawSteps)) return [];
+  const valid = new Set(["thought", "terminal", "tool", "complete"]);
+  return rawSteps
+    .filter((s) => s && typeof s === "object")
+    .map((s) => ({
+      kind: valid.has(String(s.kind || "").toLowerCase()) ? String(s.kind).toLowerCase() : "thought",
+      text: String(s.text ?? "").trim(),
+    }))
+    .filter((s) => Boolean(s.text));
+}
+
+function normalizeGoalStatusObj(rawStatus) {
+  if (!rawStatus || typeof rawStatus !== "object") return null;
+  const label = String(rawStatus.label ?? "").trim();
+  if (!label) return null;
+  return {
+    status: String(rawStatus.status ?? "").toLowerCase() === "working" ? "working" : "complete",
+    label,
+  };
+}
+
+/**
+ * 深度克隆单条 Turn DTO 快照，用于上游写动作失败时的无损原子回滚。
+ */
+export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
+  const src = turn && typeof turn === "object" ? turn : {};
+  const role = String(src.role ?? "model").toLowerCase() === "user" ? "user" : "model";
+  const parsedTurnIndex = Number(src.turnIndex);
+  const turnIndex = Number.isInteger(parsedTurnIndex) && parsedTurnIndex >= 0
+    ? parsedTurnIndex
+    : fallbackIndex;
+
+  const rawThinking = src.thinking && typeof src.thinking === "object" ? src.thinking : {};
+  const rawDrafts = src.drafts && typeof src.drafts === "object" ? src.drafts : {};
+  const rawActions = src.turnActions && typeof src.turnActions === "object" ? src.turnActions : {};
+
+  const totalCount = Math.max(1, Math.floor(Number(rawDrafts.totalCount) || 1));
+  const rawActive = Math.floor(Number(rawDrafts.activeIndex) || 0);
+  const activeIndex = Math.min(totalCount - 1, Math.max(0, rawActive));
+
+  return {
+    turnIndex,
+    role,
+    markdown: String(src.markdown ?? ""),
+    thinking: {
+      title: String(rawThinking.title ?? "").trim(),
+      text: String(rawThinking.text ?? ""),
+      steps: normalizeThinkingStepsList(rawThinking.steps),
+      durationSec: Number.isFinite(Number(rawThinking.durationSec))
+        ? Math.max(0, Number(rawThinking.durationSec))
+        : 0,
+      isThinking: Boolean(rawThinking.isThinking),
+    },
+    citations: normalizeCitationsList(src.citations),
+    richCards: (Array.isArray(src.richCards) ? src.richCards : [])
+      .map(normalizeRichCardItem)
+      .filter(Boolean),
+    media: Array.isArray(src.media) ? src.media.map((m) => ({ ...(m || {}) })) : [],
+    generatedFiles: (Array.isArray(src.generatedFiles) ? src.generatedFiles : [])
+      .map((f, idx) => normalizeGeneratedFileItem(f, idx))
+      .filter(Boolean),
+    canvases: (Array.isArray(src.canvases) ? src.canvases : [])
+      .map((c, idx) => normalizeCanvasItem(c, idx))
+      .filter(Boolean),
+    userAttachments: Array.isArray(src.userAttachments)
+      ? src.userAttachments.map((a) => ({ ...(a || {}) }))
+      : [],
+    drafts: {
+      activeIndex,
+      totalCount,
+      canSwitch: rawDrafts.canSwitch !== undefined ? Boolean(rawDrafts.canSwitch) : totalCount > 1,
+    },
+    feedbackState: normalizeFeedbackState(src.feedbackState),
+    deepResearchPlan: normalizeResearchPlan(src.deepResearchPlan),
+    actionConfirmation: normalizeActionConfirmation(src.actionConfirmation),
+    goalStatus: normalizeGoalStatusObj(src.goalStatus),
+    turnActions: {
+      canEdit: rawActions.canEdit !== undefined ? Boolean(rawActions.canEdit) : role === "user",
+      canRedo: rawActions.canRedo !== undefined ? Boolean(rawActions.canRedo) : role === "model",
+      canModify: rawActions.canModify !== undefined ? Boolean(rawActions.canModify) : role === "model",
+      canShare: rawActions.canShare !== undefined ? Boolean(rawActions.canShare) : role === "model",
+      canListen: rawActions.canListen !== undefined ? Boolean(rawActions.canListen) : role === "model",
+    },
+    stopped: Boolean(src.stopped),
+    isStreaming: Boolean(src.isStreaming),
+    ...(src.error ? { error: String(src.error).trim() } : {}),
+  };
+}
+
+/**
+ * 深度克隆轮次列表快照。
+ */
+export function cloneTurnsSnapshot(turns = []) {
+  if (!Array.isArray(turns)) return [];
+  return turns.map((turn, idx) => cloneTurnSnapshot(turn, idx));
+}
+
+function stripInlineMathDelimitersForSpeech(input) {
+  const src = String(input ?? "");
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    if (
+      src[i] === "$" &&
+      src[i + 1] !== "$" &&
+      (i === 0 || src[i - 1] !== "\\")
+    ) {
+      const prevChar = i > 0 ? src[i - 1] : "";
+      const nextChar = i + 1 < src.length ? src[i + 1] : "";
+      if (
+        !nextChar ||
+        /\s/.test(nextChar) ||
+        /[A-Za-z0-9]/.test(prevChar) ||
+        isStartingCurrencyDollar(src, i)
+      ) {
+        out += "$";
+        i += 1;
+        continue;
+      }
+      let j = i + 1;
+      let closeIdx = -1;
+      while (j < src.length && src[j] !== "\n") {
+        if (src[j] === "$" && src[j - 1] !== "\\") {
+          if (src[j + 1] === "$") break;
+          const candidateInner = src.slice(i + 1, j);
+          if (!isLikelyCurrencyExpression(candidateInner, src, i, j)) {
+            closeIdx = j;
+          }
+          break;
+        }
+        j += 1;
+      }
+      if (closeIdx >= 0) {
+        out += src.slice(i + 1, closeIdx);
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    out += src[i];
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * 从 Markdown/LaTeX 文本中提取适合浏览器 Web Speech API 自然朗读的纯文本。
+ */
+export function extractSpeakableText(markdown = "") {
+  let text = String(markdown ?? "");
+  if (!text.trim()) return "";
+  // 去除围栏代码标记保留简要描述，去除行内反引号
+  text = text.replace(/```[^\n]*\n[\s\S]*?```/g, " ");
+  text = text.replace(/~~~[^\n]*\n[\s\S]*?~~~/g, " ");
+  text = text.replace(/`([^`]+)`/g, "$1");
+  // 图片与链接保留可读文本
+  text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1");
+  text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  // 移除 LaTeX 定界符（行内 $...$ 遵循货币预拒判，避免破坏 $19.99 等金额）
+  text = text.replace(/\$\$([\s\S]*?)\$\$/g, "$1");
+  text = text.replace(/\\\[([\s\S]*?)\\\]/g, "$1");
+  text = text.replace(/\\\(([\s\S]*?)\\\)/g, "$1");
+  text = stripInlineMathDelimitersForSpeech(text);
+  // 移除 HTML 标签与 Markdown 装饰符
+  text = text.replace(/<[^>]+>/g, " ");
+  text = text.replace(/^[ \t]*#{1,6}[ \t]+/gm, "");
+  text = text.replace(/^[ \t]*>[ \t]?/gm, "");
+  text = text.replace(/^[ \t]*[-*+][ \t]+/gm, "");
+  text = text.replace(/[*_~]+/g, "");
+  text = text.replace(/\[(\d{1,3})\]/g, "");
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * 将用户附件精确拆分为图片附件（交由 M08 createUserImageThumbnails 渲染）与其他文件胶囊附件。
+ */
+export function partitionUserAttachments(userAttachments = []) {
+  const imageAttachments = [];
+  const localImageAttachments = [];
+  const fileAttachments = [];
+  if (!Array.isArray(userAttachments)) {
+    return { imageAttachments, localImageAttachments, fileAttachments };
+  }
+
+  for (const raw of userAttachments) {
+    if (!raw || typeof raw !== "object") continue;
+    const kind = String(raw.kind ?? "").trim().toLowerCase();
+    const mimeType = String(raw.mimeType ?? "").trim().toLowerCase();
+    const streamUrl = String(raw.streamUrl ?? "").trim();
+    const previewUrl = String(raw.previewUrl ?? "").trim();
+    const isImageKind = kind === "image" || mimeType.startsWith("image/");
+    const hasSafeStream = isSafeMediaStreamUrl(streamUrl);
+    const hasLocalPreview = isSafeLocalPreviewUrl(previewUrl);
+
+    if (isImageKind && hasSafeStream) {
+      imageAttachments.push({ ...raw });
+    } else if (isImageKind && hasLocalPreview) {
+      localImageAttachments.push({
+        mediaId: String(raw.mediaId ?? "").trim(),
+        name: String(raw.name ?? raw.filename ?? "图片").trim() || "图片",
+        mimeType: String(raw.mimeType ?? "").trim(),
+        previewUrl,
+      });
+    } else if (isImageKind && Boolean(String(raw.mediaId ?? "").trim()) && !hasLocalPreview && streamUrl) {
+      imageAttachments.push({ ...raw });
+    } else {
+      fileAttachments.push({
+        mediaId: String(raw.mediaId ?? "").trim(),
+        kind: kind || "file",
+        name: String(raw.name ?? raw.filename ?? "未命名文件").trim() || "未命名文件",
+        mimeType: String(raw.mimeType ?? "").trim(),
+        size: Number.isFinite(Number(raw.size)) ? Math.max(0, Number(raw.size)) : 0,
+        streamUrl: hasSafeStream ? streamUrl : "",
+      });
+    }
+  }
+
+  return { imageAttachments, localImageAttachments, fileAttachments };
+}
+
+/**
+ * 将 M02 TurnDeltaTracker 发出的 SSE 事件纯函数合入单条 Turn DTO。
+ */
+export function applyTurnSseDelta(turn, eventName, data = {}) {
+  const next = cloneTurnSnapshot(turn);
+  const ev = String(eventName ?? "").trim().toLowerCase();
+  const payload = data && typeof data === "object" ? data : {};
+
+  if (ev === "thinking") {
+    if (payload.title !== undefined) {
+      next.thinking.title = String(payload.title ?? "").trim();
+    }
+    if (Array.isArray(payload.steps)) {
+      next.thinking.steps = normalizeThinkingStepsList(payload.steps);
+    }
+    const delta = String(payload.delta ?? "");
+    if (payload.reset) {
+      const replaceFrom = Math.max(0, Number(payload.replaceFrom) || 0);
+      next.thinking.text = next.thinking.text.slice(0, replaceFrom) + delta;
+    } else if (delta) {
+      next.thinking.text += delta;
+    }
+    if (Number.isFinite(Number(payload.durationSec))) {
+      next.thinking.durationSec = Math.max(0, Number(payload.durationSec));
+    }
+    if (payload.isThinking !== undefined) {
+      next.thinking.isThinking = Boolean(payload.isThinking);
+    } else {
+      next.thinking.isThinking = true;
+    }
+    next.isStreaming = true;
+    return next;
+  }
+
+  if (ev === "status") {
+    if (payload.goalStatus) {
+      next.goalStatus = normalizeGoalStatusObj(payload.goalStatus);
+    }
+    const statusMsg = String(payload.message || payload.statusText || "").trim();
+    if (payload.stage === "retrying" || statusMsg.includes("重新发送")) {
+      next.thinking.title = statusMsg || "上游模型通道暂无响应，正在自动重新发送…";
+      next.thinking.isThinking = true;
+    } else if (payload.thinkingTitle && !next.thinking.title) {
+      next.thinking.title = String(payload.thinkingTitle).trim();
+    }
+    if (payload.phase === "thinking") {
+      next.thinking.isThinking = true;
+    }
+    return next;
+  }
+
+  if (ev === "delta") {
+    const delta = String(payload.delta ?? "");
+    if (payload.reset) {
+      const replaceFrom = Math.max(0, Number(payload.replaceFrom) || 0);
+      next.markdown = next.markdown.slice(0, replaceFrom) + delta;
+    } else if (delta) {
+      next.markdown += delta;
+    }
+    if (next.thinking.isThinking && next.markdown.length > 0) {
+      next.thinking.isThinking = false;
+    }
+    next.isStreaming = true;
+    return next;
+  }
+
+  if (ev === "citations") {
+    if (Array.isArray(payload.citations)) {
+      next.citations = normalizeCitationsList(payload.citations);
+    } else if (Array.isArray(payload.added)) {
+      next.citations = normalizeCitationsList([...next.citations, ...payload.added]);
+    }
+    return next;
+  }
+
+  if (ev === "rich_cards") {
+    if (Array.isArray(payload.richCards)) {
+      next.richCards = payload.richCards.map(normalizeRichCardItem).filter(Boolean);
+    } else if (Array.isArray(payload.added)) {
+      next.richCards = [...next.richCards, ...payload.added]
+        .map(normalizeRichCardItem)
+        .filter(Boolean);
+    }
+    return next;
+  }
+
+  if (ev === "media") {
+    if (Array.isArray(payload.media)) {
+      next.media = payload.media.map((m) => ({ ...(m || {}) }));
+    } else if (Array.isArray(payload.added)) {
+      next.media = [...next.media, ...payload.added.map((m) => ({ ...(m || {}) }))];
+    }
+    return next;
+  }
+
+  if (ev === "canvas") {
+    if (Array.isArray(payload.canvases)) {
+      next.canvases = payload.canvases
+        .map((c, idx) => normalizeCanvasItem(c, idx))
+        .filter(Boolean);
+    } else if (Array.isArray(payload.updated)) {
+      const byId = new Map(next.canvases.map((c) => [c.canvasId, c]));
+      payload.updated.forEach((raw, idx) => {
+        const norm = normalizeCanvasItem(raw, idx);
+        if (norm) byId.set(norm.canvasId, norm);
+      });
+      next.canvases = Array.from(byId.values());
+    }
+    return next;
+  }
+
+  if (ev === "research_plan") {
+    next.deepResearchPlan = normalizeResearchPlan(payload.deepResearchPlan ?? payload.plan);
+    return next;
+  }
+
+  if (ev === "action_confirmation") {
+    next.actionConfirmation = normalizeActionConfirmation(
+      payload.actionConfirmation ?? payload,
+    );
+    return next;
+  }
+
+  if (ev === "done") {
+    if (payload.turn && typeof payload.turn === "object") {
+      const merged = cloneTurnSnapshot(
+        {
+          ...next,
+          ...payload.turn,
+          turnIndex: next.turnIndex,
+        },
+        next.turnIndex,
+      );
+      merged.thinking.isThinking = false;
+      merged.isStreaming = false;
+      merged.stopped = Boolean(payload.stopped);
+      return merged;
+    }
+    next.thinking.isThinking = false;
+    next.isStreaming = false;
+    next.stopped = Boolean(payload.stopped);
+    return next;
+  }
+
+  return next;
+}
+
+/**
+ * 浏览器 Web Speech API 单路互斥朗读控制器。
+ */
+export function createTtsController({
+  speechSynthesisImpl = globalThis.speechSynthesis ?? null,
+  SpeechSynthesisUtteranceCtor = globalThis.SpeechSynthesisUtterance ?? null,
+  onStateChange = null,
+} = {}) {
+  let activeTurnKey = null;
+  let sessionToken = 0;
+
+  function isSupported() {
+    return Boolean(
+      speechSynthesisImpl &&
+        typeof speechSynthesisImpl.speak === "function" &&
+        typeof speechSynthesisImpl.cancel === "function" &&
+        typeof SpeechSynthesisUtteranceCtor === "function",
+    );
+  }
+
+  function notify() {
+    try {
+      onStateChange?.({ activeTurnKey });
+    } catch {
+      // 忽略外部监听异常
+    }
+  }
+
+  function stop() {
+    sessionToken += 1;
+    const hadActive = activeTurnKey !== null;
+    activeTurnKey = null;
+    if (speechSynthesisImpl && typeof speechSynthesisImpl.cancel === "function") {
+      try {
+        speechSynthesisImpl.cancel();
+      } catch {
+        // 忽略取消异常
+      }
+    }
+    if (hadActive) {
+      notify();
+    }
+  }
+
+  function speak(turnKey, markdown, { lang = "zh-CN" } = {}) {
+    if (!isSupported()) {
+      return { ok: false, unsupported: true };
+    }
+    const text = extractSpeakableText(markdown);
+    if (!text) {
+      stop();
+      return { ok: false, empty: true };
+    }
+
+    // 单路互斥：先取消任何在途朗读
+    sessionToken += 1;
+    const currentToken = sessionToken;
+    try {
+      speechSynthesisImpl.cancel();
+    } catch {
+      // 忽略取消异常
+    }
+
+    const utterance = new SpeechSynthesisUtteranceCtor(text);
+    utterance.lang = lang;
+    utterance.onend = () => {
+      if (sessionToken !== currentToken) return;
+      activeTurnKey = null;
+      notify();
+    };
+    utterance.onerror = () => {
+      if (sessionToken !== currentToken) return;
+      activeTurnKey = null;
+      notify();
+    };
+
+    activeTurnKey = String(turnKey);
+    notify();
+
+    try {
+      speechSynthesisImpl.speak(utterance);
+      return { ok: true, speaking: true };
+    } catch {
+      if (sessionToken === currentToken) {
+        activeTurnKey = null;
+        notify();
+      }
+      return { ok: false, speaking: false };
+    }
+  }
+
+  function isSpeaking(turnKey = undefined) {
+    if (turnKey === undefined) return activeTurnKey !== null;
+    return activeTurnKey === String(turnKey);
+  }
+
+  function getActiveTurnKey() {
+    return activeTurnKey;
+  }
+
+  function destroy() {
+    stop();
+  }
+
+  return {
+    isSupported,
+    speak,
+    stop,
+    isSpeaking,
+    getActiveTurnKey,
+    destroy,
+  };
+}
+
+function buildMediaSignature(items = []) {
+  return JSON.stringify(
+    (Array.isArray(items) ? items : []).map((it) => [
+      it?.mediaId || "",
+      it?.kind || "",
+      it?.streamUrl || "",
+      it?.posterUrl || "",
+      it?.width || 0,
+      it?.height || 0,
+    ]),
+  );
+}
+
+/**
+ * 完整对话轮次渲染与交互控制器工厂。
+ */
+export function createTurnRenderer(options = {}) {
+  const {
+    container = null,
+    cid: initialCid = "",
+    isTemporary: initialTemp = false,
+    turns: initialTurns = [],
+    store = appStore,
+    overlays = overlayManager,
+    api = apiClient,
+    lightbox = null,
+    doc = globalThis.document ?? null,
+    win = globalThis.window ?? null,
+    sanitizer = null,
+    speechSynthesisImpl = undefined,
+    SpeechSynthesisUtteranceCtor = undefined,
+    copyToClipboard = null,
+    triggerDownload = null,
+    onOpenCanvas = null,
+    onOpenLightbox = null,
+    onRemixImage = null,
+    onMediaUpdated = null,
+    onTurnsChange = null,
+    onRetryTurn = null,
+  } = options || {};
+
+  let mountEl = container;
+  let currentCid = String(initialCid ?? "").trim();
+  let isTemporary = Boolean(initialTemp);
+  let turns = cloneTurnsSnapshot(initialTurns);
+  let destroyed = false;
+
+  // 代际防串台与并发单飞锁
+  let conversationEpoch = 0;
+  let editingTurnIndex = null;
+  let editDraftValue = "";
+  let activeTurnMutation = null; // { kind, turnIndex, requestId, handle }
+  const feedbackInFlightByTurn = new Set();
+  const draftInFlightByTurn = new Set();
+  let shareInFlight = false;
+
+  // 思考过程展开状态与秒表定时器
+  const thinkingExpandedByTurn = new Map();
+  const thinkingTimers = new Map(); // turnIndex -> { intervalId, startedAtMs, baseSec }
+  const citationsExpandedByTurn = new Map();
+
+  // 子组件资源追踪（切换会话与 destroy 时全量释放）
+  const turnDomRecords = new Map(); // turnIndex -> record
+  const childMediaControllers = new Set();
+
+  // 浮层实例状态（严格交由 M07 overlayManager 托管）
+  let modifyPopoverState = null; // { turnIndex, backdropEl, popoverEl }
+  let moreActionsPopoverState = null; // { turnIndex, backdropEl, popoverEl }
+  let shareModalState = null; // { turnIndex, backdropEl, modalEl, lastUrl, lastMode, resultEl, buttons }
+
+  const copyFn =
+    typeof copyToClipboard === "function"
+      ? copyToClipboard
+      : (text) => defaultCopyText(text, { win, doc });
+
+  const tts = createTtsController({
+    speechSynthesisImpl:
+      speechSynthesisImpl !== undefined
+        ? speechSynthesisImpl
+        : (win?.speechSynthesis ?? globalThis.speechSynthesis ?? null),
+    SpeechSynthesisUtteranceCtor:
+      SpeechSynthesisUtteranceCtor !== undefined
+        ? SpeechSynthesisUtteranceCtor
+        : (win?.SpeechSynthesisUtterance ?? globalThis.SpeechSynthesisUtterance ?? null),
+    onStateChange: () => {
+      syncAllTtsButtons();
+    },
+  });
+
+  const rootListEl =
+    doc && typeof doc.createElement === "function" ? doc.createElement("div") : null;
+  if (rootListEl) {
+    rootListEl.className = "gem-turns-list";
+    rootListEl.setAttribute("role", "log");
+    rootListEl.setAttribute("aria-live", "polite");
+  }
+
+  function resolveTurnArrayIndex(turnIndex) {
+    const target = Number(turnIndex);
+    const byField = turns.findIndex((t) => t.turnIndex === target);
+    if (byField >= 0) return byField;
+    if (Number.isInteger(target) && target >= 0 && target < turns.length) {
+      return target;
+    }
+    return -1;
+  }
+
+  function makeTtsTurnKey(turnIndex) {
+    return `${currentCid}::${turnIndex}`;
+  }
+
+  function emitTurnsChange(reason) {
+    const cloned = cloneTurnsSnapshot(turns);
+    try {
+      store?.setActiveTurns?.(cloned);
+    } catch {
+      // 忽略 store 更新异常
+    }
+    try {
+      onTurnsChange?.(cloned, { cid: currentCid, reason });
+    } catch {
+      // 忽略外部回调异常
+    }
+  }
+
+  function clearThinkingTimer(turnIndex) {
+    const entry = thinkingTimers.get(turnIndex);
+    if (!entry) return;
+    if (entry.intervalId) {
+      clearInterval(entry.intervalId);
+    }
+    thinkingTimers.delete(turnIndex);
+  }
+
+  function clearAllThinkingTimers() {
+    for (const key of Array.from(thinkingTimers.keys())) {
+      clearThinkingTimer(key);
+    }
+  }
+
+  function ensureThinkingTimer(turn) {
+    const idx = turn.turnIndex;
+    if (!turn.thinking?.isThinking) {
+      clearThinkingTimer(idx);
+      return;
+    }
+    if (thinkingTimers.has(idx)) return;
+
+    const baseSec = Number(turn.thinking.durationSec) || 0;
+    const startedAtMs = Date.now();
+    const intervalId = setInterval(() => {
+      if (destroyed) {
+        clearThinkingTimer(idx);
+        return;
+      }
+      const arrIdx = resolveTurnArrayIndex(idx);
+      if (arrIdx < 0 || !turns[arrIdx]?.thinking?.isThinking) {
+        clearThinkingTimer(idx);
+        return;
+      }
+      const elapsedSec = baseSec + (Date.now() - startedAtMs) / 1000;
+      turns[arrIdx].thinking.durationSec = Math.round(elapsedSec * 10) / 10;
+      const rec = turnDomRecords.get(idx);
+      if (rec?.thinkLabelEl) {
+        rec.thinkLabelEl.textContent = formatThinkingHeaderText(turns[arrIdx].thinking);
+      }
+    }, THINKING_TICK_MS);
+    intervalId.unref?.();
+
+    thinkingTimers.set(idx, { intervalId, startedAtMs, baseSec });
+  }
+
+  function cleanupTurnRecord(record) {
+    if (!record) return;
+    try {
+      record.markdownCleanup?.();
+    } catch {
+      // 忽略清理异常
+    }
+    if (Array.isArray(record.inlinePreviewCleanups)) {
+      for (const fn of record.inlinePreviewCleanups) {
+        try {
+          fn?.();
+        } catch {}
+      }
+    }
+    if (record.mediaGallery) {
+      try {
+        record.mediaGallery.destroy?.();
+      } catch {
+        // 忽略清理异常
+      }
+      childMediaControllers.delete(record.mediaGallery);
+    }
+    if (record.userThumbs) {
+      try {
+        record.userThumbs.destroy?.();
+      } catch {
+        // 忽略清理异常
+      }
+      childMediaControllers.delete(record.userThumbs);
+    }
+    try {
+      record.citationsDrawer?.destroy?.();
+    } catch {
+      // 忽略清理异常
+    }
+    try {
+      record.richCardsStrip?.destroy?.();
+    } catch {
+      // 忽略清理异常
+    }
+    try {
+      record.researchPlanCard?.destroy?.();
+    } catch {
+      // 忽略清理异常
+    }
+    try {
+      record.actionConfirmationCard?.destroy?.();
+    } catch {
+      // 忽略清理异常
+    }
+  }
+
+  function cleanupAllTurnRecords() {
+    for (const rec of turnDomRecords.values()) {
+      cleanupTurnRecord(rec);
+    }
+    turnDomRecords.clear();
+    for (const ctrl of Array.from(childMediaControllers)) {
+      try {
+        ctrl.destroy?.();
+      } catch {
+        // 忽略清理异常
+      }
+    }
+    childMediaControllers.clear();
+  }
+
+  function abortActiveTurnMutation() {
+    if (!activeTurnMutation) return;
+    const prev = activeTurnMutation;
+    activeTurnMutation = null;
+    try {
+      prev.handle?.abort?.("CONVERSATION_SWITCH_OR_DESTROY");
+    } catch {
+      // 忽略中止异常
+    }
+    try {
+      store?.endStream?.(prev.requestId);
+    } catch {
+      // 忽略结束流异常
+    }
+  }
+
+  function syncAllTtsButtons() {
+    for (const [turnIdx, rec] of turnDomRecords.entries()) {
+      if (!rec?.ttsBtn) continue;
+      const speaking = tts.isSpeaking(makeTtsTurnKey(turnIdx));
+      const label = speaking ? UI_COPY.streaming.stopReading : UI_COPY.streaming.readAloud;
+      rec.ttsBtn.setAttribute("aria-pressed", speaking ? "true" : "false");
+      rec.ttsBtn.setAttribute("aria-label", label);
+      rec.ttsBtn.setAttribute("title", label);
+      if (speaking) {
+        rec.ttsBtn.classList?.add?.("is-active");
+      } else if (typeof rec.ttsBtn.classList?.remove === "function") {
+        rec.ttsBtn.classList.remove("is-active");
+      } else {
+        rec.ttsBtn.className = String(rec.ttsBtn.className || "")
+          .split(/\s+/)
+          .filter((c) => c && c !== "is-active")
+          .join(" ");
+      }
+      if (rec.ttsIconEl) {
+        rec.ttsIconEl.innerHTML = speaking ? Icons.stop : Icons.soundwave;
+      }
+      if (rec.ttsLabelEl) {
+        rec.ttsLabelEl.textContent = label;
+      }
+    }
+  }
+
+  function buildUserTurnElement(turn) {
+    const turnIdx = turn.turnIndex;
+    const article = doc.createElement("article");
+    article.className = "gem-turn gem-turn-user";
+    article.setAttribute("data-turn-index", String(turnIdx));
+    article.setAttribute("data-role", "user");
+
+    const record = {
+      turnIndex: turnIdx,
+      role: "user",
+      rootEl: article,
+      userThumbs: null,
+      userThumbsSig: "",
+      markdownCleanup: null,
+      mediaGallery: null,
+      citationsDrawer: null,
+      richCardsStrip: null,
+      researchPlanCard: null,
+    };
+
+    const inner = doc.createElement("div");
+    inner.className = "gem-user-turn-inner";
+
+    // 用户历史上传图片缩略图（M08 createUserImageThumbnails）、当轮本地上传照片预览与非图文件胶囊
+    const { imageAttachments, localImageAttachments, fileAttachments } = partitionUserAttachments(
+      turn.userAttachments,
+    );
+    if (imageAttachments.length > 0) {
+      const thumbsCtrl = createUserImageThumbnails({
+        attachments: imageAttachments,
+        cid: currentCid,
+        doc,
+        apiClient: api,
+        overlayManager: overlays,
+        lightbox,
+        onOpenLightbox,
+        onRemixImage,
+        onMediaUpdated,
+      });
+      record.userThumbs = thumbsCtrl;
+      record.userThumbsSig = buildMediaSignature(imageAttachments);
+      childMediaControllers.add(thumbsCtrl);
+      if (thumbsCtrl.element) {
+        inner.appendChild(thumbsCtrl.element);
+      }
+    }
+
+    if (localImageAttachments.length > 0) {
+      const localPhotosWrap = doc.createElement("div");
+      localPhotosWrap.className = "gem-user-local-photos";
+      for (const photo of localImageAttachments) {
+        const img = doc.createElement("img");
+        img.className = "gem-user-photo-thumb";
+        img.src = photo.previewUrl;
+        img.alt = photo.name || "上传的图片";
+        img.loading = "eager";
+        localPhotosWrap.appendChild(img);
+      }
+      inner.appendChild(localPhotosWrap);
+    }
+
+    if (fileAttachments.length > 0) {
+      const filesWrap = doc.createElement("div");
+      filesWrap.className = "gem-user-files";
+      filesWrap.setAttribute("role", "list");
+      for (const file of fileAttachments) {
+        const downloadUrl = file.streamUrl ? buildMediaDirectDownloadUrl(file.streamUrl) : "";
+        const pill = downloadUrl ? doc.createElement("a") : doc.createElement("div");
+        pill.className = "gem-user-file-pill";
+        pill.setAttribute("role", "listitem");
+        if (downloadUrl) {
+          pill.href = downloadUrl;
+          pill.setAttribute("href", downloadUrl);
+          pill.setAttribute("download", file.name);
+        }
+
+        const iconSpan = doc.createElement("span");
+        iconSpan.className = "gem-user-file-pill-icon";
+        iconSpan.innerHTML = isArchiveAttachment(file) ? ZIP_BADGE_SVG : FILE_BADGE_SVG;
+        pill.appendChild(iconSpan);
+
+        const meta = doc.createElement("span");
+        meta.className = "gem-user-file-pill-meta";
+
+        const nameEl = doc.createElement("span");
+        nameEl.className = "gem-user-file-pill-name";
+        nameEl.textContent = file.name;
+        pill.setAttribute("title", file.name);
+        meta.appendChild(nameEl);
+
+        if (file.size > 0) {
+          const sizeEl = doc.createElement("span");
+          sizeEl.className = "gem-user-file-pill-size";
+          sizeEl.textContent = formatByteSize(file.size);
+          meta.appendChild(sizeEl);
+        }
+
+        pill.appendChild(meta);
+        filesWrap.appendChild(pill);
+      }
+      inner.appendChild(filesWrap);
+    }
+
+    const isEditing = editingTurnIndex === turnIdx;
+    if (isEditing) {
+      const editBox = doc.createElement("div");
+      editBox.className = "gem-user-edit-box";
+      editBox.setAttribute("data-editing-turn", String(turnIdx));
+
+      const textarea = doc.createElement("textarea");
+      textarea.className = "gem-user-edit-textarea";
+      textarea.value = editDraftValue;
+      textarea.setAttribute("aria-label", UI_COPY.streaming.editPrompt);
+      textarea.addEventListener("input", () => {
+        editDraftValue = String(textarea.value ?? "");
+      });
+      record.editTextareaEl = textarea;
+      editBox.appendChild(textarea);
+
+      const editActions = doc.createElement("div");
+      editActions.className = "gem-user-edit-actions";
+
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "gem-user-edit-btn";
+      cancelBtn.setAttribute("data-user-action", "cancel-edit");
+      cancelBtn.setAttribute("aria-label", RENDER_EXTENDED_COPY.cancelEdit);
+      cancelBtn.setAttribute("title", RENDER_EXTENDED_COPY.cancelEdit);
+      cancelBtn.textContent = UI_COPY.confirmToast.cancel;
+      cancelBtn.addEventListener("click", () => {
+        cancelUserEdit(turnIdx);
+      });
+      editActions.appendChild(cancelBtn);
+
+      const submitBtn = doc.createElement("button");
+      submitBtn.type = "button";
+      submitBtn.className = "gem-user-edit-btn is-primary";
+      submitBtn.setAttribute("data-user-action", "submit-edit");
+      submitBtn.textContent = RENDER_EXTENDED_COPY.saveAndRegenerate;
+      submitBtn.disabled = Boolean(activeTurnMutation);
+      submitBtn.addEventListener("click", () => {
+        submitUserEdit(turnIdx, textarea.value);
+      });
+      editActions.appendChild(submitBtn);
+
+      editBox.appendChild(editActions);
+      inner.appendChild(editBox);
+    } else {
+      const row = doc.createElement("div");
+      row.className = "gem-user-bubble-row";
+
+      if (turn.turnActions?.canEdit !== false) {
+        const editBtn = doc.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "gem-user-edit-trigger";
+        editBtn.setAttribute("data-user-action", "open-edit");
+        editBtn.setAttribute("aria-label", UI_COPY.streaming.editPrompt);
+        editBtn.setAttribute("title", UI_COPY.streaming.editPrompt);
+        editBtn.innerHTML = Icons.pencil;
+        editBtn.disabled = Boolean(activeTurnMutation);
+        editBtn.addEventListener("click", () => {
+          openUserEdit(turnIdx);
+        });
+        row.appendChild(editBtn);
+      }
+
+      const bubble = doc.createElement("div");
+      bubble.className = "gem-user-bubble";
+      bubble.textContent = turn.markdown;
+      row.appendChild(bubble);
+
+      inner.appendChild(row);
+    }
+
+    article.appendChild(inner);
+    turnDomRecords.set(turnIdx, record);
+    return article;
+  }
+
+  function populateThinkingContent(thinkContentEl, thinking) {
+    clearElement(thinkContentEl);
+    const steps = Array.isArray(thinking?.steps) ? thinking.steps : [];
+    if (steps.length > 0) {
+      thinkContentEl.className = "gem-think-content gem-think-content--steps";
+      const list = doc.createElement("div");
+      list.className = "gem-think-steps-list";
+      for (const step of steps) {
+        const row = doc.createElement("div");
+        row.className = `gem-step-row gem-step-row--${step.kind || "thought"}`;
+
+        const marker = doc.createElement("div");
+        marker.className = "gem-step-marker";
+        if (step.kind === "terminal") {
+          const ico = doc.createElement("span");
+          ico.className = "gem-step-icon";
+          ico.innerHTML = MONITOR_STEP_SVG;
+          marker.appendChild(ico);
+        } else if (step.kind === "tool") {
+          const ico = doc.createElement("span");
+          ico.className = "gem-step-icon";
+          ico.innerHTML = WRENCH_STEP_SVG;
+          marker.appendChild(ico);
+        } else if (step.kind === "complete") {
+          const ico = doc.createElement("span");
+          ico.className = "gem-step-icon gem-step-icon--complete";
+          ico.innerHTML = CHECK_CIRCLE_OUTLINE_SVG;
+          marker.appendChild(ico);
+        } else {
+          const line = doc.createElement("span");
+          line.className = "gem-step-vert-connector";
+          marker.appendChild(line);
+        }
+
+        const textSpan = doc.createElement("span");
+        textSpan.className = "gem-step-text";
+        textSpan.textContent = step.text;
+
+        row.appendChild(marker);
+        row.appendChild(textSpan);
+        list.appendChild(row);
+      }
+      thinkContentEl.appendChild(list);
+    } else {
+      thinkContentEl.className = "gem-think-content gem-think-content--plain";
+      thinkContentEl.textContent = thinking?.text || "";
+    }
+  }
+
+  function buildInlinePreviewCard(canvas, turnIdx, record) {
+    const card = doc.createElement("section");
+    card.className = "gem-inline-preview";
+    card.setAttribute("data-canvas-id", canvas.canvasId);
+
+    const hdr = doc.createElement("div");
+    hdr.className = "gem-inline-preview-header";
+
+    const titleWrap = doc.createElement("div");
+    titleWrap.className = "gem-inline-preview-title-wrap";
+
+    const titleSpan = doc.createElement("span");
+    titleSpan.className = "gem-inline-preview-title";
+    titleSpan.textContent = canvas.title;
+    titleWrap.appendChild(titleSpan);
+
+    const statusBtns = doc.createElement("div");
+    statusBtns.className = "gem-inline-preview-status-icons";
+    const savedIcon = doc.createElement("span");
+    savedIcon.className = "gem-inline-preview-icon-muted";
+    savedIcon.setAttribute("title", "已保存");
+    savedIcon.innerHTML = Icons.cloudDone;
+    statusBtns.appendChild(savedIcon);
+    titleWrap.appendChild(statusBtns);
+
+    const actionsWrap = doc.createElement("div");
+    actionsWrap.className = "gem-inline-preview-actions";
+
+    const exportBtn = doc.createElement("button");
+    exportBtn.type = "button";
+    exportBtn.className = "gem-inline-preview-export-btn";
+    exportBtn.innerHTML = `${Icons.docExport}<span>导出</span>${Icons.chevronDown}`;
+    exportBtn.addEventListener("click", () => {
+      openCanvasChip(turnIdx, canvas.canvasId);
+    });
+    actionsWrap.appendChild(exportBtn);
+
+    const copyDocBtn = doc.createElement("button");
+    copyDocBtn.type = "button";
+    copyDocBtn.className = "gem-inline-preview-icon-btn";
+    copyDocBtn.setAttribute("aria-label", UI_COPY.streaming.copy);
+    copyDocBtn.setAttribute("title", UI_COPY.streaming.copy);
+    copyDocBtn.innerHTML = Icons.copy;
+    copyDocBtn.addEventListener("click", () => {
+      void copyFn(canvas.content || "").then(() => {
+        overlays?.toast?.(UI_COPY.confirmToast.copied, { type: "success" });
+      });
+    });
+    actionsWrap.appendChild(copyDocBtn);
+
+    const fullBtn = doc.createElement("button");
+    fullBtn.type = "button";
+    fullBtn.className = "gem-inline-preview-icon-btn";
+    fullBtn.setAttribute("data-turn-action", "open-canvas");
+    fullBtn.setAttribute("data-canvas-id", canvas.canvasId);
+    fullBtn.setAttribute("aria-label", UI_COPY.canvasMedia.openCanvas);
+    fullBtn.setAttribute("title", UI_COPY.canvasMedia.openCanvas);
+    fullBtn.innerHTML = Icons.openInFull;
+    fullBtn.addEventListener("click", () => {
+      openCanvasChip(turnIdx, canvas.canvasId);
+    });
+    actionsWrap.appendChild(fullBtn);
+
+    hdr.appendChild(titleWrap);
+    hdr.appendChild(actionsWrap);
+    card.appendChild(hdr);
+
+    const body = doc.createElement("div");
+    body.className = "gem-inline-preview-body gem-turn-markdown";
+    const renderedDoc = renderMarkdownPipeline(canvas.content || "", {
+      streaming: false,
+      citations: [],
+      sanitizer,
+    });
+    body.innerHTML = renderedDoc.html;
+    const cleanup = bindMarkdownInteractions(body, {
+      doc,
+      win,
+      overlays,
+      copyToClipboard: copyFn,
+      triggerDownload,
+    });
+    if (cleanup) {
+      record.inlinePreviewCleanups.push(cleanup);
+    }
+    card.appendChild(body);
+    return card;
+  }
+
+  function buildGeneratedFilesStrip(files = []) {
+    const wrap = doc.createElement("div");
+    wrap.className = "gem-generated-file-list";
+    wrap.setAttribute("role", "list");
+    for (const file of files) {
+      const hasUrl = Boolean(file.downloadUrl);
+      const card = hasUrl ? doc.createElement("a") : doc.createElement("div");
+      card.className = "gem-generated-file-card";
+      card.setAttribute("role", "listitem");
+      card.setAttribute("data-generated-file-id", file.fileId);
+      if (hasUrl) {
+        card.href = file.downloadUrl;
+        card.setAttribute("href", file.downloadUrl);
+        card.setAttribute("download", file.filename);
+      }
+
+      const iconBox = doc.createElement("span");
+      iconBox.className = "gem-generated-file-icon";
+      iconBox.innerHTML = isArchiveAttachment(file) ? ZIP_BADGE_SVG : FILE_BADGE_SVG;
+      card.appendChild(iconBox);
+
+      const nameEl = doc.createElement("div");
+      nameEl.className = "gem-generated-file-name";
+      nameEl.textContent = file.name;
+      nameEl.setAttribute("title", file.filename);
+      card.appendChild(nameEl);
+
+      const typeEl = doc.createElement("div");
+      typeEl.className = "gem-generated-file-type";
+      typeEl.textContent = file.fileType || "FILE";
+      card.appendChild(typeEl);
+
+      const dlBtn = doc.createElement("span");
+      dlBtn.className = "gem-generated-file-dl";
+      dlBtn.setAttribute("aria-label", `下载 ${file.filename}`);
+      dlBtn.setAttribute("title", `下载 ${file.filename}`);
+      dlBtn.innerHTML = Icons.download;
+      card.appendChild(dlBtn);
+
+      wrap.appendChild(card);
+    }
+    return wrap;
+  }
+
+  function buildModelTurnElement(turn) {
+    const turnIdx = turn.turnIndex;
+    const article = doc.createElement("article");
+    article.className = "gem-turn gem-turn-model";
+    article.setAttribute("data-turn-index", String(turnIdx));
+    article.setAttribute("data-role", "model");
+
+    const hasThinking = Boolean(
+      turn.thinking &&
+        (turn.thinking.isThinking ||
+          turn.thinking.title ||
+          turn.thinking.text ||
+          (Array.isArray(turn.thinking.steps) && turn.thinking.steps.length > 0) ||
+          turn.thinking.durationSec > 0),
+    );
+    const draftSig = `${turn.drafts.activeIndex}/${turn.drafts.totalCount}/${Boolean(turn.drafts.canSwitch)}`;
+
+    const showStreamingDots = Boolean(
+      turn.isStreaming && !hasThinking && !String(turn.markdown || "").trim(),
+    );
+
+    const record = {
+      turnIndex: turnIdx,
+      role: "model",
+      rootEl: article,
+      hasThinking,
+      showStreamingDots,
+      thinkBoxEl: null,
+      thinkPulseEl: null,
+      thinkLabelEl: null,
+      thinkContentEl: null,
+      markdownEl: null,
+      markdownCleanup: null,
+      inlinePreviewCleanups: [],
+      mediaGallery: null,
+      mediaSig: "",
+      generatedFilesCount: (turn.generatedFiles || []).length,
+      citationsDrawer: null,
+      citationsCount: turn.citations.length,
+      richCardsStrip: null,
+      richCardsCount: turn.richCards.length,
+      researchPlanCard: null,
+      hasResearchPlan: Boolean(turn.deepResearchPlan),
+      actionConfirmationCard: null,
+      hasActionConfirmation: Boolean(turn.actionConfirmation),
+      hasGoalStatus: Boolean(turn.goalStatus),
+      canvasesCount: turn.canvases.length,
+      stopped: Boolean(turn.stopped),
+      feedbackState: turn.feedbackState,
+      draftSig,
+      isStreaming: Boolean(turn.isStreaming),
+      ttsBtn: null,
+      ttsIconEl: null,
+      ttsLabelEl: null,
+      thumbUpBtn: null,
+      thumbDownBtn: null,
+    };
+
+    const avatar = doc.createElement("div");
+    avatar.className = "gem-model-avatar";
+    avatar.innerHTML = geminiSparkleSvg(24);
+    article.appendChild(avatar);
+
+    const bodyCol = doc.createElement("div");
+    bodyCol.className = "gem-model-body";
+
+    // 0. T+0.5s 官方三点流式等待动效（1:1 复刻官网无文字三黑点加载态）
+    if (showStreamingDots) {
+      const dotsRow = doc.createElement("div");
+      dotsRow.className = "gem-streaming-dots-row";
+      dotsRow.setAttribute("role", "status");
+      dotsRow.setAttribute("aria-label", UI_COPY.streaming.thinking);
+      dotsRow.innerHTML = THINKING_DOTS_HTML;
+      bodyCol.appendChild(dotsRow);
+    }
+
+    // 1. 可折叠思考过程与步骤时间线（1:1 复刻官网 spark-thinking-steps）
+    if (hasThinking) {
+      const hasSteps = Array.isArray(turn.thinking.steps) && turn.thinking.steps.length > 0;
+      const expanded = thinkingExpandedByTurn.has(turnIdx)
+        ? Boolean(thinkingExpandedByTurn.get(turnIdx))
+        : Boolean(turn.thinking.isThinking && hasSteps);
+      const thinkBox = doc.createElement("section");
+      thinkBox.className = `gem-think-box${expanded ? " is-expanded" : ""}`;
+      thinkBox.setAttribute("data-thinking-active", turn.thinking.isThinking ? "true" : "false");
+      record.thinkBoxEl = thinkBox;
+
+      const thinkToggle = doc.createElement("button");
+      thinkToggle.type = "button";
+      thinkToggle.className = "gem-think-toggle";
+      thinkToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+
+      const pulse = doc.createElement("span");
+      pulse.className = "gem-think-pulse";
+      pulse.setAttribute("aria-hidden", "true");
+      pulse.innerHTML = THINKING_DOTS_HTML;
+      pulse.hidden = !turn.thinking.isThinking;
+      record.thinkPulseEl = pulse;
+      thinkToggle.appendChild(pulse);
+
+      const thinkLabel = doc.createElement("span");
+      thinkLabel.className = "gem-think-label";
+      thinkLabel.textContent = formatThinkingHeaderText(turn.thinking);
+      record.thinkLabelEl = thinkLabel;
+      thinkToggle.appendChild(thinkLabel);
+
+      const hint = doc.createElement("span");
+      hint.className = "gem-think-hint";
+      hint.textContent = expanded
+        ? UI_COPY.streaming.collapseThinking
+        : UI_COPY.streaming.expandThinking;
+      thinkToggle.appendChild(hint);
+
+      const chevron = doc.createElement("span");
+      chevron.className = "gem-think-chevron";
+      chevron.innerHTML = Icons.chevronRight;
+      chevron.hidden = Boolean(turn.thinking.isThinking && !hasSteps && !turn.thinking.text);
+      thinkToggle.appendChild(chevron);
+
+      const thinkContent = doc.createElement("div");
+      thinkContent.hidden = !expanded;
+      populateThinkingContent(thinkContent, turn.thinking);
+      record.thinkContentEl = thinkContent;
+
+      thinkToggle.addEventListener("click", () => {
+        const currentExp = thinkingExpandedByTurn.has(turnIdx)
+          ? Boolean(thinkingExpandedByTurn.get(turnIdx))
+          : Boolean(thinkBox.classList?.contains?.("is-expanded"));
+        const nextExpanded = !currentExp;
+        thinkingExpandedByTurn.set(turnIdx, nextExpanded);
+        thinkToggle.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
+        if (nextExpanded) {
+          thinkBox.classList?.add?.("is-expanded");
+        } else {
+          thinkBox.classList?.remove?.("is-expanded");
+        }
+        hint.textContent = nextExpanded
+          ? UI_COPY.streaming.collapseThinking
+          : UI_COPY.streaming.expandThinking;
+        thinkContent.hidden = !nextExpanded;
+      });
+
+      thinkBox.appendChild(thinkToggle);
+      thinkBox.appendChild(thinkContent);
+      bodyCol.appendChild(thinkBox);
+
+      ensureThinkingTimer(turn);
+    } else {
+      clearThinkingTimer(turnIdx);
+    }
+
+    // 2. 深度研究交互式计划审批卡
+    if (turn.deepResearchPlan) {
+      const planCard = createResearchPlanCard({
+        plan: turn.deepResearchPlan,
+        disabled: Boolean(activeTurnMutation),
+        doc,
+        onApproveResearch: ({ action, editedPlan }) => {
+          approveResearch(turnIdx, { action, editedPlan });
+        },
+      });
+      record.researchPlanCard = planCard;
+      if (planCard.element) {
+        bodyCol.appendChild(planCard.element);
+      }
+    }
+
+    // 3. 引用来源抽屉（先实例化以便 Markdown 正文内联引用角标点击直接定位展开）
+    if (turn.citations.length > 0) {
+      const drawer = createCitationsDrawer({
+        citations: turn.citations,
+        expanded: Boolean(citationsExpandedByTurn.get(turnIdx)),
+        doc,
+        onToggle: (nextExp) => {
+          citationsExpandedByTurn.set(turnIdx, nextExp);
+        },
+      });
+      record.citationsDrawer = drawer;
+    }
+
+    const inlinePreviewCanvases = (turn.canvases || []).filter(
+      (c) => Boolean(c.inlinePreview && c.content && (c.kind === "document" || c.kind === "code" || c.language === "markdown")),
+    );
+    const chipCanvases = (turn.canvases || []).filter((c) => !inlinePreviewCanvases.includes(c));
+
+    // 3.5 内联文档预览卡片（1:1 复刻官网 inline-preview）
+    for (const inlineCanvas of inlinePreviewCanvases) {
+      bodyCol.appendChild(buildInlinePreviewCard(inlineCanvas, turnIdx, record));
+    }
+
+    // 3.8 可下载生成文件卡片（1:1 复刻官网 generated-file 压缩包下载卡，如 ZAgent-Windows-x64-Exe ZIP）
+    if (Array.isArray(turn.generatedFiles) && turn.generatedFiles.length > 0) {
+      bodyCol.appendChild(buildGeneratedFilesStrip(turn.generatedFiles));
+    }
+
+    // 4. Markdown / KaTeX 四阶段安全渲染正文（停止生成态保留未闭合代码/公式平滑渲染，正常终态为 false）
+    const mdContainer = doc.createElement("div");
+    mdContainer.className = "gem-turn-markdown";
+    const rendered = renderMarkdownPipeline(turn.markdown, {
+      streaming: Boolean(turn.isStreaming || turn.stopped),
+      citations: turn.citations,
+      sanitizer,
+    });
+    mdContainer.innerHTML = rendered.html;
+    record.markdownEl = mdContainer;
+    record.markdownCleanup = bindMarkdownInteractions(mdContainer, {
+      doc,
+      win,
+      overlays,
+      copyToClipboard: copyFn,
+      triggerDownload,
+      onCitationClick: (citationIdx) => {
+        record.citationsDrawer?.focusCitation?.(citationIdx);
+      },
+    });
+    bodyCol.appendChild(mdContainer);
+
+    // 4.5 安全命令执行确认卡（remy-confirmation-card-v2，紧跟提示文本下方）
+    if (turn.actionConfirmation) {
+      const confirmCard = createActionConfirmationCard({
+        confirmation: turn.actionConfirmation,
+        disabled: Boolean(activeTurnMutation),
+        doc,
+        onConfirmAction: (decision) => {
+          confirmAction(turnIdx, decision);
+        },
+      });
+      record.actionConfirmationCard = confirmCard;
+      if (confirmCard.element) {
+        bodyCol.appendChild(confirmCard.element);
+      }
+    }
+
+    // 5. M08 自适应多媒体画廊（图片/视频/音频）
+    if (turn.media.length > 0) {
+      const gallery = createMediaGallery({
+        items: turn.media,
+        cid: currentCid,
+        layoutMode: "adaptive",
+        doc,
+        apiClient: api,
+        overlayManager: overlays,
+        lightbox,
+        appStore: store,
+        onOpenLightbox,
+        onRemixImage,
+        onMediaUpdated,
+      });
+      record.mediaGallery = gallery;
+      record.mediaSig = buildMediaSignature(turn.media);
+      childMediaControllers.add(gallery);
+      if (gallery.element) {
+        bodyCol.appendChild(gallery.element);
+      }
+    }
+
+    // 6. 四类富卡片条带（YouTube / Maps / Workspace / Web）
+    if (turn.richCards.length > 0) {
+      const strip = createRichCardsStrip({
+        cards: turn.richCards,
+        doc,
+      });
+      record.richCardsStrip = strip;
+      if (strip.element) {
+        bodyCol.appendChild(strip.element);
+      }
+    }
+
+    // 7. 折叠态 Canvas 芯片卡片（严格通过构造回调 onOpenCanvas 唤起，零直接 import M10）
+    if (chipCanvases.length > 0) {
+      const chipList = doc.createElement("div");
+      chipList.className = "gem-canvas-chip-list";
+      for (const canvas of chipCanvases) {
+        const chip = doc.createElement("div");
+        chip.className = "gem-canvas-chip";
+        chip.setAttribute("data-canvas-id", canvas.canvasId);
+
+        const info = doc.createElement("div");
+        info.className = "gem-canvas-chip-info";
+
+        const iconBox = doc.createElement("span");
+        iconBox.className = "gem-canvas-chip-icon";
+        iconBox.innerHTML = canvas.kind === "code" ? Icons.code : Icons.canvas;
+        info.appendChild(iconBox);
+
+        const meta = doc.createElement("div");
+        meta.className = "gem-canvas-chip-meta";
+        const titleEl = doc.createElement("div");
+        titleEl.className = "gem-canvas-chip-title";
+        titleEl.textContent = canvas.title;
+        meta.appendChild(titleEl);
+
+        const canvasSubLabel =
+          canvas.subtitle ||
+          (canvas.language && canvas.language !== "chip" ? canvas.language : "") ||
+          (canvas.kind === "code" ? "代码" : "文档");
+        if (canvasSubLabel) {
+          const langEl = doc.createElement("div");
+          langEl.className = "gem-canvas-chip-lang";
+          langEl.textContent = canvasSubLabel;
+          meta.appendChild(langEl);
+        }
+        info.appendChild(meta);
+        chip.appendChild(info);
+
+        if (canvas.openable !== false) {
+          const openBtn = doc.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "gem-canvas-chip-open-btn";
+          openBtn.setAttribute("data-turn-action", "open-canvas");
+          openBtn.setAttribute("data-canvas-id", canvas.canvasId);
+          openBtn.textContent = UI_COPY.canvasMedia.openCanvas;
+          openBtn.addEventListener("click", () => {
+            openCanvasChip(turnIdx, canvas.canvasId);
+          });
+          chip.appendChild(openBtn);
+        }
+
+        chipList.appendChild(chip);
+      }
+      bodyCol.appendChild(chipList);
+    }
+
+    // 8. 挂载“引用来源（N）”抽屉
+    if (record.citationsDrawer?.element) {
+      bodyCol.appendChild(record.citationsDrawer.element);
+    }
+
+    // 8.5 任务完成态徽标（1:1 复刻官网 remy-goal-status-footer：[🔵✓] Complete）
+    if (turn.goalStatus) {
+      const goalEl = doc.createElement("div");
+      goalEl.className = "gem-goal-status-footer";
+      const gIcon = doc.createElement("span");
+      gIcon.className = "gem-goal-status-icon";
+      gIcon.innerHTML = Icons.checkCircleFilled;
+      const gText = doc.createElement("span");
+      gText.className = "gem-goal-status-text";
+      gText.textContent = turn.goalStatus.label;
+      goalEl.appendChild(gIcon);
+      goalEl.appendChild(gText);
+      bodyCol.appendChild(goalEl);
+    }
+
+    // 9. 停止生成保留提示条 / 空回复恢复提示条（杜绝官网思考中断导致空白区悬空操作栏）
+    const hasVisibleModelContent = Boolean(
+      String(turn.markdown || "").trim() ||
+        turn.media.length > 0 ||
+        (Array.isArray(turn.generatedFiles) && turn.generatedFiles.length > 0) ||
+        (Array.isArray(turn.canvases) && turn.canvases.length > 0) ||
+        turn.richCards.length > 0 ||
+        turn.deepResearchPlan ||
+        turn.actionConfirmation ||
+        turn.goalStatus ||
+        String(turn.thinking?.text || "").trim() ||
+        (Array.isArray(turn.thinking?.steps) && turn.thinking.steps.length > 0)
+    );
+    const isEmptyCompletedTurn = !turn.isStreaming && !turn.stopped && !turn.error && !hasVisibleModelContent;
+
+    if (turn.stopped || isEmptyCompletedTurn) {
+      const stoppedBanner = doc.createElement("div");
+      stoppedBanner.className = "gem-stopped-banner";
+      const msgSpan = doc.createElement("span");
+      msgSpan.textContent = turn.stopped
+        ? UI_COPY.streaming.stoppedRetained
+        : "本次回复在思考阶段中断，未生成正文内容";
+      stoppedBanner.appendChild(msgSpan);
+
+      const retryBtn = doc.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "gem-stopped-retry-btn";
+      retryBtn.setAttribute("data-turn-action", "retry-stopped");
+      retryBtn.textContent = UI_COPY.feedback.clickToRetry;
+      retryBtn.addEventListener("click", () => {
+        if (typeof onRetryTurn === "function") {
+          onRetryTurn(turnIdx, cloneTurnSnapshot(turn));
+        } else {
+          regenerateTurn(turnIdx);
+        }
+      });
+      stoppedBanner.appendChild(retryBtn);
+      bodyCol.appendChild(stoppedBanner);
+    }
+
+    // 10. 模型回复完整底部操作栏（1:1 对齐官网 4 图标序列：👍 👎 ⧉ ⋯ + 溢出菜单）
+    const actionsBar = doc.createElement("div");
+    actionsBar.className = "gem-turn-actions";
+    actionsBar.setAttribute("role", "toolbar");
+
+    const isMutating = Boolean(activeTurnMutation);
+    const feedbackBusy = feedbackInFlightByTurn.has(turnIdx);
+
+    // 10.1 点赞 / 点踩（真实上游同步 + 再次点击撤销回 none）
+    const upBtn = doc.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = `gem-turn-action-btn${turn.feedbackState === "up" ? " is-active" : ""}`;
+    upBtn.setAttribute("data-turn-action", "feedback-up");
+    upBtn.setAttribute("aria-pressed", turn.feedbackState === "up" ? "true" : "false");
+    upBtn.setAttribute("aria-busy", feedbackBusy ? "true" : "false");
+    upBtn.setAttribute("aria-label", UI_COPY.streaming.helpful);
+    upBtn.setAttribute("title", UI_COPY.streaming.helpful);
+    upBtn.disabled = feedbackBusy;
+    const upIcon = doc.createElement("span");
+    upIcon.innerHTML = Icons.thumbUp;
+    upBtn.appendChild(upIcon);
+    upBtn.addEventListener("click", () => {
+      toggleFeedback(turnIdx, "up");
+    });
+    record.thumbUpBtn = upBtn;
+    actionsBar.appendChild(upBtn);
+
+    const downBtn = doc.createElement("button");
+    downBtn.type = "button";
+    downBtn.className = `gem-turn-action-btn${turn.feedbackState === "down" ? " is-active" : ""}`;
+    downBtn.setAttribute("data-turn-action", "feedback-down");
+    downBtn.setAttribute("aria-pressed", turn.feedbackState === "down" ? "true" : "false");
+    downBtn.setAttribute("aria-busy", feedbackBusy ? "true" : "false");
+    downBtn.setAttribute("aria-label", UI_COPY.streaming.notHelpful);
+    downBtn.setAttribute("title", UI_COPY.streaming.notHelpful);
+    downBtn.disabled = feedbackBusy;
+    const downIcon = doc.createElement("span");
+    downIcon.innerHTML = Icons.thumbDown;
+    downBtn.appendChild(downIcon);
+    downBtn.addEventListener("click", () => {
+      toggleFeedback(turnIdx, "down");
+    });
+    record.thumbDownBtn = downBtn;
+    actionsBar.appendChild(downBtn);
+
+    // 10.2 复制
+    const copyBtn = doc.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "gem-turn-action-btn";
+    copyBtn.setAttribute("data-turn-action", "copy");
+    copyBtn.setAttribute("aria-label", UI_COPY.streaming.copy);
+    copyBtn.setAttribute("title", UI_COPY.streaming.copy);
+    const copyIcon = doc.createElement("span");
+    copyIcon.innerHTML = Icons.copy;
+    copyBtn.appendChild(copyIcon);
+    copyBtn.addEventListener("click", () => {
+      copyTurnMarkdown(turnIdx);
+    });
+    actionsBar.appendChild(copyBtn);
+
+    // 10.3 更多操作触发器（⋯ 收纳朗读、重新生成、调整回复、分享对话，受 M07 overlayManager 托管）
+    const hasOverflowActions =
+      turn.turnActions?.canListen !== false ||
+      turn.turnActions?.canRedo !== false ||
+      turn.turnActions?.canModify !== false ||
+      turn.turnActions?.canShare !== false;
+    if (hasOverflowActions) {
+      const moreBtn = doc.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "gem-turn-action-btn";
+      moreBtn.setAttribute("data-turn-action", "more");
+      moreBtn.setAttribute("aria-haspopup", "menu");
+      moreBtn.setAttribute("aria-label", "更多操作");
+      moreBtn.setAttribute("title", "更多操作");
+      const moreIcon = doc.createElement("span");
+      moreIcon.innerHTML = Icons.more;
+      moreBtn.appendChild(moreIcon);
+      moreBtn.addEventListener("click", () => {
+        openMoreActionsMenu(turnIdx, moreBtn);
+      });
+      actionsBar.appendChild(moreBtn);
+    }
+
+    // 10.4 Web Speech TTS / 重新生成 / 风格调整 / 分享（保留语义节点并由 ⋯ 菜单统一唤起）
+    if (turn.turnActions?.canListen !== false) {
+      const speaking = tts.isSpeaking(makeTtsTurnKey(turnIdx));
+      const ttsLabel = speaking ? UI_COPY.streaming.stopReading : UI_COPY.streaming.readAloud;
+      const ttsBtn = doc.createElement("button");
+      ttsBtn.type = "button";
+      ttsBtn.className = `gem-turn-action-btn is-overflow-hidden${speaking ? " is-active" : ""}`;
+      ttsBtn.setAttribute("data-turn-action", "listen");
+      ttsBtn.setAttribute("aria-pressed", speaking ? "true" : "false");
+      ttsBtn.setAttribute("aria-label", ttsLabel);
+      ttsBtn.setAttribute("title", ttsLabel);
+      const ttsIcon = doc.createElement("span");
+      ttsIcon.innerHTML = speaking ? Icons.stop : Icons.soundwave;
+      ttsBtn.appendChild(ttsIcon);
+      const ttsText = doc.createElement("span");
+      ttsText.textContent = ttsLabel;
+      ttsBtn.appendChild(ttsText);
+      ttsBtn.addEventListener("click", () => {
+        toggleReadAloud(turnIdx);
+      });
+      record.ttsBtn = ttsBtn;
+      record.ttsIconEl = ttsIcon;
+      record.ttsLabelEl = ttsText;
+      actionsBar.appendChild(ttsBtn);
+    }
+
+    if (turn.turnActions?.canRedo !== false) {
+      const redoBtn = doc.createElement("button");
+      redoBtn.type = "button";
+      redoBtn.className = "gem-turn-action-btn is-overflow-hidden";
+      redoBtn.setAttribute("data-turn-action", "regenerate");
+      redoBtn.setAttribute("aria-label", UI_COPY.streaming.regenerate);
+      redoBtn.setAttribute("title", UI_COPY.streaming.regenerate);
+      redoBtn.disabled = isMutating;
+      const redoIcon = doc.createElement("span");
+      redoIcon.innerHTML = Icons.redo;
+      redoBtn.appendChild(redoIcon);
+      redoBtn.addEventListener("click", () => {
+        regenerateTurn(turnIdx);
+      });
+      actionsBar.appendChild(redoBtn);
+    }
+
+    if (turn.turnActions?.canModify !== false) {
+      const modBtn = doc.createElement("button");
+      modBtn.type = "button";
+      modBtn.className = "gem-turn-action-btn is-overflow-hidden";
+      modBtn.setAttribute("data-turn-action", "modify");
+      modBtn.setAttribute("aria-haspopup", "menu");
+      modBtn.setAttribute("aria-label", UI_COPY.streaming.modifyLabel);
+      modBtn.setAttribute("title", UI_COPY.streaming.modifyLabel);
+      modBtn.disabled = isMutating;
+      const modIcon = doc.createElement("span");
+      modIcon.innerHTML = TUNE_SLIDERS_SVG;
+      modBtn.appendChild(modIcon);
+      modBtn.addEventListener("click", () => {
+        openModifyMenu(turnIdx, modBtn);
+      });
+      actionsBar.appendChild(modBtn);
+    }
+
+    if (turn.turnActions?.canShare !== false) {
+      const shareBtn = doc.createElement("button");
+      shareBtn.type = "button";
+      shareBtn.className = "gem-turn-action-btn is-overflow-hidden";
+      shareBtn.setAttribute("data-turn-action", "share");
+      shareBtn.setAttribute("aria-label", UI_COPY.streaming.shareChat);
+      shareBtn.setAttribute("title", UI_COPY.streaming.shareChat);
+      const shareIcon = doc.createElement("span");
+      shareIcon.innerHTML = Icons.share;
+      shareBtn.appendChild(shareIcon);
+      shareBtn.addEventListener("click", () => {
+        openShareModal(turnIdx);
+      });
+      actionsBar.appendChild(shareBtn);
+    }
+
+    // 10.7 多草稿切换器
+    if (turn.drafts && turn.drafts.totalCount > 1 && turn.drafts.canSwitch !== false) {
+      const draftBusy = draftInFlightByTurn.has(turnIdx);
+      const switcher = doc.createElement("div");
+      switcher.className = "gem-draft-switcher";
+      switcher.setAttribute("data-draft-active", String(turn.drafts.activeIndex));
+      switcher.setAttribute("data-draft-total", String(turn.drafts.totalCount));
+
+      const prevBtn = doc.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "gem-draft-nav-btn";
+      prevBtn.setAttribute("data-turn-action", "draft-prev");
+      prevBtn.disabled = draftBusy || isMutating || turn.drafts.activeIndex <= 0;
+      prevBtn.innerHTML = CHEVRON_LEFT_SVG;
+      prevBtn.addEventListener("click", () => {
+        switchDraft(turnIdx, Math.max(0, turn.drafts.activeIndex - 1));
+      });
+      switcher.appendChild(prevBtn);
+
+      const counterEl = doc.createElement("span");
+      counterEl.className = "gem-draft-counter";
+      counterEl.textContent = formatDraftCounter(
+        turn.drafts.activeIndex + 1,
+        turn.drafts.totalCount,
+      );
+      switcher.appendChild(counterEl);
+
+      const nextBtn = doc.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "gem-draft-nav-btn";
+      nextBtn.setAttribute("data-turn-action", "draft-next");
+      nextBtn.disabled =
+        draftBusy || isMutating || turn.drafts.activeIndex >= turn.drafts.totalCount - 1;
+      nextBtn.innerHTML = Icons.chevronRight;
+      nextBtn.addEventListener("click", () => {
+        switchDraft(turnIdx, Math.min(turn.drafts.totalCount - 1, turn.drafts.activeIndex + 1));
+      });
+      switcher.appendChild(nextBtn);
+
+      actionsBar.appendChild(switcher);
+    }
+
+    // 1:1 复刻官网：流式生成期间及空中断/空报错回合严禁渲染空置的底部操作栏，仅在有实际回复内容后展示 👍 👎 ⧉ ⋯
+    if (!turn.isStreaming && !isEmptyCompletedTurn && !(turn.error && !hasVisibleModelContent)) {
+      bodyCol.appendChild(actionsBar);
+    }
+    article.appendChild(bodyCol);
+
+    turnDomRecords.set(turnIdx, record);
+    return article;
+  }
+
+  function renderAllTurns() {
+    if (!rootListEl || destroyed) return;
+    cleanupAllTurnRecords();
+    clearAllThinkingTimers();
+    clearElement(rootListEl);
+
+    for (const turn of turns) {
+      const el = turn.role === "user" ? buildUserTurnElement(turn) : buildModelTurnElement(turn);
+      rootListEl.appendChild(el);
+    }
+  }
+
+  function rerenderSingleTurn(turnIndex) {
+    if (!rootListEl || destroyed) return;
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0) {
+      renderAllTurns();
+      return;
+    }
+    const turn = turns[arrIdx];
+    const oldRec = turnDomRecords.get(turn.turnIndex);
+
+    const nextHasThinking = Boolean(
+      turn.thinking &&
+        (turn.thinking.isThinking ||
+          turn.thinking.title ||
+          turn.thinking.text ||
+          (Array.isArray(turn.thinking.steps) && turn.thinking.steps.length > 0) ||
+          turn.thinking.durationSec > 0),
+    );
+    const nextShowStreamingDots = Boolean(
+      turn.isStreaming && !nextHasThinking && !String(turn.markdown || "").trim(),
+    );
+    const nextDraftSig = `${turn.drafts.activeIndex}/${turn.drafts.totalCount}/${Boolean(turn.drafts.canSwitch)}`;
+
+    // 流式增量原地刷新（仍严格走四阶段 renderMarkdownPipeline 与净化，绝不绕过任何阶段）：
+    // 仅当全部结构维度均未变化时原地更新，避免媒体节点闪烁；任一结构变化或流式终态（done）一律执行完整节点重建。
+    if (
+      oldRec &&
+      oldRec.role === "model" &&
+      turn.role === "model" &&
+      oldRec.markdownEl &&
+      oldRec.isStreaming &&
+      turn.isStreaming &&
+      oldRec.hasThinking === nextHasThinking &&
+      oldRec.showStreamingDots === nextShowStreamingDots &&
+      oldRec.hasResearchPlan === Boolean(turn.deepResearchPlan) &&
+      oldRec.hasActionConfirmation === Boolean(turn.actionConfirmation) &&
+      oldRec.hasGoalStatus === Boolean(turn.goalStatus) &&
+      oldRec.generatedFilesCount === (turn.generatedFiles || []).length &&
+      oldRec.canvasesCount === turn.canvases.length &&
+      oldRec.richCardsCount === turn.richCards.length &&
+      oldRec.citationsCount === turn.citations.length &&
+      !turn.deepResearchPlan &&
+      !turn.actionConfirmation &&
+      !turn.goalStatus &&
+      (turn.generatedFiles || []).length === 0 &&
+      turn.canvases.length === 0 &&
+      turn.richCards.length === 0 &&
+      turn.citations.length === 0 &&
+      oldRec.stopped === Boolean(turn.stopped) &&
+      oldRec.feedbackState === turn.feedbackState &&
+      oldRec.draftSig === nextDraftSig &&
+      buildMediaSignature(turn.media) === oldRec.mediaSig
+    ) {
+      const rendered = renderMarkdownPipeline(turn.markdown, {
+        streaming: true,
+        citations: turn.citations,
+        sanitizer,
+      });
+      oldRec.markdownEl.innerHTML = rendered.html;
+      if (nextHasThinking) {
+        const hasSteps = Array.isArray(turn.thinking.steps) && turn.thinking.steps.length > 0;
+        if (oldRec.thinkBoxEl) {
+          oldRec.thinkBoxEl.setAttribute(
+            "data-thinking-active",
+            turn.thinking.isThinking ? "true" : "false",
+          );
+          if (hasSteps && turn.thinking.isThinking && !thinkingExpandedByTurn.has(turn.turnIndex)) {
+            oldRec.thinkBoxEl.classList?.add?.("is-expanded");
+            if (oldRec.thinkContentEl) {
+              oldRec.thinkContentEl.hidden = false;
+            }
+          }
+        }
+        if (oldRec.thinkPulseEl) {
+          oldRec.thinkPulseEl.hidden = !turn.thinking.isThinking;
+        }
+        if (oldRec.thinkLabelEl) {
+          oldRec.thinkLabelEl.textContent = formatThinkingHeaderText(turn.thinking);
+        }
+        if (oldRec.thinkContentEl) {
+          populateThinkingContent(oldRec.thinkContentEl, turn.thinking);
+        }
+      }
+      ensureThinkingTimer(turn);
+      return;
+    }
+
+    if (!oldRec || !oldRec.rootEl) {
+      renderAllTurns();
+      return;
+    }
+
+    const oldEl = oldRec.rootEl;
+    cleanupTurnRecord(oldRec);
+    turnDomRecords.delete(turn.turnIndex);
+    const newEl = turn.role === "user" ? buildUserTurnElement(turn) : buildModelTurnElement(turn);
+
+    if (typeof rootListEl.replaceChild === "function" && oldEl.parentNode === rootListEl) {
+      rootListEl.replaceChild(newEl, oldEl);
+    } else {
+      const pos = (rootListEl.children || []).indexOf(oldEl);
+      if (pos >= 0 && Array.isArray(rootListEl.children)) {
+        oldEl.parentNode = null;
+        newEl.parentNode = rootListEl;
+        rootListEl.children.splice(pos, 1, newEl);
+      } else {
+        renderAllTurns();
+      }
+    }
+  }
+
+  function mount(containerEl = undefined) {
+    if (containerEl !== undefined) {
+      mountEl = containerEl;
+    }
+    if (!mountEl || !rootListEl) return;
+    if (rootListEl.parentNode !== mountEl) {
+      mountEl.appendChild(rootListEl);
+    }
+    renderAllTurns();
+  }
+
+  function removeModifyPopoverDom() {
+    if (!modifyPopoverState) return;
+    const prev = modifyPopoverState;
+    modifyPopoverState = null;
+    prev.popoverEl?.remove?.();
+    prev.backdropEl?.remove?.();
+  }
+
+  function closeModifyMenu() {
+    if (overlays?.has?.(MODIFY_POPOVER_OVERLAY_ID)) {
+      overlays.unregister(MODIFY_POPOVER_OVERLAY_ID);
+    }
+    removeModifyPopoverDom();
+  }
+
+  function removeMoreActionsPopoverDom() {
+    if (!moreActionsPopoverState) return;
+    const prev = moreActionsPopoverState;
+    moreActionsPopoverState = null;
+    prev.popoverEl?.remove?.();
+    prev.backdropEl?.remove?.();
+  }
+
+  function closeMoreActionsMenu() {
+    if (overlays?.has?.(MORE_ACTIONS_POPOVER_OVERLAY_ID)) {
+      overlays.unregister(MORE_ACTIONS_POPOVER_OVERLAY_ID);
+    }
+    removeMoreActionsPopoverDom();
+  }
+
+  function openMoreActionsMenu(turnIndex, anchorEl = null) {
+    if (destroyed) return false;
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") return false;
+    const turn = turns[arrIdx];
+    const isMutating = Boolean(activeTurnMutation);
+
+    closeMoreActionsMenu();
+    closeModifyMenu();
+
+    let backdropEl = null;
+    let popoverEl = null;
+
+    if (doc && typeof doc.createElement === "function") {
+      backdropEl = doc.createElement("div");
+      backdropEl.className = "gem-modify-backdrop";
+      backdropEl.setAttribute("data-overlay-id", MORE_ACTIONS_POPOVER_OVERLAY_ID);
+      backdropEl.setAttribute("data-overlay-backdrop", MORE_ACTIONS_POPOVER_OVERLAY_ID);
+
+      popoverEl = doc.createElement("div");
+      popoverEl.className = "gem-modify-popover gem-more-actions-popover";
+      popoverEl.setAttribute("role", "menu");
+      popoverEl.setAttribute("data-turn-index", String(turnIndex));
+
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
+        const rect = anchorEl.getBoundingClientRect();
+        const winW = Number(win?.innerWidth) || 1280;
+        const winH = Number(win?.innerHeight) || 800;
+        const left = Math.max(12, Math.min(Math.round(rect.left || 0), winW - 210));
+        const preferTop = (rect.bottom || 0) + 196 > winH;
+        const top = preferTop
+          ? Math.max(12, Math.round((rect.top || 0) - 188))
+          : Math.max(12, Math.round((rect.bottom || 0) + 6));
+        popoverEl.style.top = `${top}px`;
+        popoverEl.style.left = `${left}px`;
+      }
+
+      const appendMenuItem = ({ action, iconSvg, label, disabled = false, onSelect }) => {
+        const itemBtn = doc.createElement("button");
+        itemBtn.type = "button";
+        itemBtn.className = "gem-modify-option gem-more-action-item";
+        itemBtn.setAttribute("role", "menuitem");
+        itemBtn.setAttribute("data-more-action", action);
+        itemBtn.disabled = Boolean(disabled);
+        const leftWrap = doc.createElement("span");
+        leftWrap.className = "gem-more-action-label-wrap";
+        const iconSpan = doc.createElement("span");
+        iconSpan.className = "gem-more-action-icon";
+        iconSpan.innerHTML = iconSvg;
+        const textSpan = doc.createElement("span");
+        textSpan.textContent = label;
+        leftWrap.appendChild(iconSpan);
+        leftWrap.appendChild(textSpan);
+        itemBtn.appendChild(leftWrap);
+        itemBtn.addEventListener("click", () => {
+          closeMoreActionsMenu();
+          onSelect?.();
+        });
+        popoverEl.appendChild(itemBtn);
+      };
+
+      if (turn.turnActions?.canListen !== false) {
+        const speaking = tts.isSpeaking(makeTtsTurnKey(turnIndex));
+        appendMenuItem({
+          action: "listen",
+          iconSvg: speaking ? Icons.stop : Icons.soundwave,
+          label: speaking ? UI_COPY.streaming.stopReading : UI_COPY.streaming.readAloud,
+          onSelect: () => toggleReadAloud(turnIndex),
+        });
+      }
+
+      if (turn.turnActions?.canRedo !== false) {
+        appendMenuItem({
+          action: "regenerate",
+          iconSvg: Icons.redo,
+          label: UI_COPY.streaming.regenerate,
+          disabled: isMutating,
+          onSelect: () => regenerateTurn(turnIndex),
+        });
+      }
+
+      if (turn.turnActions?.canModify !== false) {
+        appendMenuItem({
+          action: "modify",
+          iconSvg: TUNE_SLIDERS_SVG,
+          label: UI_COPY.streaming.modifyLabel,
+          disabled: isMutating,
+          onSelect: () => openModifyMenu(turnIndex, anchorEl),
+        });
+      }
+
+      if (turn.turnActions?.canShare !== false) {
+        appendMenuItem({
+          action: "share",
+          iconSvg: Icons.share,
+          label: UI_COPY.streaming.shareChat,
+          onSelect: () => openShareModal(turnIndex),
+        });
+      }
+
+      doc.body?.appendChild?.(backdropEl);
+      doc.body?.appendChild?.(popoverEl);
+    }
+
+    moreActionsPopoverState = {
+      turnIndex,
+      backdropEl,
+      popoverEl,
+    };
+
+    overlays?.register?.({
+      id: MORE_ACTIONS_POPOVER_OVERLAY_ID,
+      type: OVERLAY_TYPES.POPOVER,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      meta: { turnIndex },
+      onClose: () => {
+        removeMoreActionsPopoverDom();
+      },
+    });
+
+    return true;
+  }
+
+  function openModifyMenu(turnIndex, anchorEl = null) {
+    if (destroyed || activeTurnMutation) return false;
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") return false;
+
+    closeModifyMenu();
+
+    let backdropEl = null;
+    let popoverEl = null;
+
+    if (doc && typeof doc.createElement === "function") {
+      backdropEl = doc.createElement("div");
+      backdropEl.className = "gem-modify-backdrop";
+      backdropEl.setAttribute("data-overlay-id", MODIFY_POPOVER_OVERLAY_ID);
+      backdropEl.setAttribute("data-overlay-backdrop", MODIFY_POPOVER_OVERLAY_ID);
+
+      popoverEl = doc.createElement("div");
+      popoverEl.className = "gem-modify-popover";
+      popoverEl.setAttribute("role", "menu");
+      popoverEl.setAttribute("data-turn-index", String(turnIndex));
+
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
+        const rect = anchorEl.getBoundingClientRect();
+        const top = Math.max(12, Math.round((rect.bottom || 0) + 6));
+        const left = Math.max(12, Math.round(rect.left || 0));
+        popoverEl.style.top = `${top}px`;
+        popoverEl.style.left = `${left}px`;
+      }
+
+      const titleEl = doc.createElement("div");
+      titleEl.className = "gem-modify-title";
+      titleEl.textContent = UI_COPY.streaming.modifyLabel;
+      popoverEl.appendChild(titleEl);
+
+      for (const opt of MODIFY_STYLE_OPTIONS) {
+        const itemBtn = doc.createElement("button");
+        itemBtn.type = "button";
+        itemBtn.className = "gem-modify-option";
+        itemBtn.setAttribute("role", "menuitem");
+        itemBtn.setAttribute("data-modify-style", opt.style);
+        itemBtn.textContent = opt.label;
+        itemBtn.addEventListener("click", () => {
+          modifyTurn(turnIndex, opt.style);
+        });
+        popoverEl.appendChild(itemBtn);
+      }
+
+      doc.body?.appendChild?.(backdropEl);
+      doc.body?.appendChild?.(popoverEl);
+    }
+
+    modifyPopoverState = {
+      turnIndex,
+      backdropEl,
+      popoverEl,
+    };
+
+    overlays?.register?.({
+      id: MODIFY_POPOVER_OVERLAY_ID,
+      type: OVERLAY_TYPES.POPOVER,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      meta: { turnIndex },
+      onClose: () => {
+        removeModifyPopoverDom();
+      },
+    });
+
+    return true;
+  }
+
+  function removeShareModalDom() {
+    if (!shareModalState) return;
+    const prev = shareModalState;
+    shareModalState = null;
+    prev.backdropEl?.remove?.();
+  }
+
+  function closeShareModal() {
+    if (overlays?.has?.(SHARE_MODAL_OVERLAY_ID)) {
+      overlays.unregister(SHARE_MODAL_OVERLAY_ID);
+    }
+    removeShareModalDom();
+  }
+
+  function renderShareModalBody() {
+    if (!shareModalState?.resultEl) return;
+    if (shareModalState.lastUrl) {
+      shareModalState.resultEl.hidden = false;
+      shareModalState.resultEl.textContent = shareModalState.lastUrl;
+    } else {
+      shareModalState.resultEl.hidden = true;
+      shareModalState.resultEl.textContent = "";
+    }
+    for (const btn of shareModalState.buttons || []) {
+      btn.disabled = shareInFlight || isTemporary;
+    }
+  }
+
+  function openShareModal(turnIndex = null) {
+    if (destroyed) return false;
+    closeShareModal();
+
+    let backdropEl = null;
+    let modalEl = null;
+    let resultEl = null;
+    const buttons = [];
+
+    if (doc && typeof doc.createElement === "function") {
+      backdropEl = doc.createElement("div");
+      backdropEl.className = "gem-share-backdrop";
+      backdropEl.setAttribute("data-overlay-id", SHARE_MODAL_OVERLAY_ID);
+      backdropEl.setAttribute("data-overlay-backdrop", SHARE_MODAL_OVERLAY_ID);
+
+      modalEl = doc.createElement("div");
+      modalEl.className = "gem-share-modal";
+      modalEl.setAttribute("role", "dialog");
+      modalEl.setAttribute("aria-modal", "true");
+      modalEl.setAttribute("aria-label", UI_COPY.streaming.shareChat);
+
+      const hdr = doc.createElement("div");
+      hdr.className = "gem-share-hdr";
+
+      const title = doc.createElement("h3");
+      title.className = "gem-share-title";
+      title.textContent = UI_COPY.streaming.shareChat;
+      hdr.appendChild(title);
+
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "gem-share-close";
+      closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
+      closeBtn.innerHTML = Icons.close;
+      closeBtn.addEventListener("click", () => {
+        overlays?.close?.(SHARE_MODAL_OVERLAY_ID, "button");
+      });
+      hdr.appendChild(closeBtn);
+      modalEl.appendChild(hdr);
+
+      if (isTemporary) {
+        const notice = doc.createElement("div");
+        notice.className = "gem-share-scope-desc";
+        notice.textContent = RENDER_EXTENDED_COPY.shareUnavailableTemp;
+        modalEl.appendChild(notice);
+      }
+
+      const list = doc.createElement("div");
+      list.className = "gem-share-scope-list";
+
+      for (const opt of SHARE_MODE_OPTIONS) {
+        const isPublic = opt.mode === "upstream_public";
+        const card = doc.createElement("div");
+        card.className = `gem-share-scope-card${isPublic ? " is-public" : ""}`;
+        card.setAttribute("data-share-mode", opt.mode);
+
+        const meta = doc.createElement("div");
+        meta.className = "gem-share-scope-meta";
+
+        const label = doc.createElement("div");
+        label.className = "gem-share-scope-label";
+        label.textContent = opt.scopeLabel;
+        meta.appendChild(label);
+
+        const desc = doc.createElement("div");
+        desc.className = "gem-share-scope-desc";
+        desc.textContent = isPublic
+          ? `${RENDER_EXTENDED_COPY.sharePublicScope}（由 Gemini 上游生成公开页面）`
+          : `${RENDER_EXTENDED_COPY.shareInternalScope}（仅限本站已登录成员访问）`;
+        meta.appendChild(desc);
+        card.appendChild(meta);
+
+        const actionBtn = doc.createElement("button");
+        actionBtn.type = "button";
+        actionBtn.className = `gem-share-action-btn${isPublic ? " is-public" : ""}`;
+        actionBtn.setAttribute("data-share-action", opt.mode);
+        actionBtn.disabled = shareInFlight || isTemporary;
+
+        const btnIcon = doc.createElement("span");
+        btnIcon.innerHTML = isPublic ? PUBLIC_GLOBE_SVG : LOCK_ICON_SVG;
+        actionBtn.appendChild(btnIcon);
+
+        const btnText = doc.createElement("span");
+        btnText.textContent = opt.actionLabel;
+        actionBtn.appendChild(btnText);
+
+        actionBtn.addEventListener("click", () => {
+          executeShare(opt.mode);
+        });
+
+        buttons.push(actionBtn);
+        card.appendChild(actionBtn);
+        list.appendChild(card);
+      }
+
+      modalEl.appendChild(list);
+
+      resultEl = doc.createElement("div");
+      resultEl.className = "gem-share-result";
+      resultEl.hidden = true;
+      modalEl.appendChild(resultEl);
+
+      backdropEl.appendChild(modalEl);
+      doc.body?.appendChild?.(backdropEl);
+    }
+
+    shareModalState = {
+      turnIndex,
+      backdropEl,
+      modalEl,
+      resultEl,
+      buttons,
+      lastUrl: "",
+      lastMode: "",
+    };
+
+    overlays?.register?.({
+      id: SHARE_MODAL_OVERLAY_ID,
+      type: OVERLAY_TYPES.MODAL,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      meta: { turnIndex },
+      onClose: () => {
+        removeShareModalDom();
+      },
+    });
+
+    return true;
+  }
+
+  function setConversation({ cid = "", isTemporary: nextTemp = false, turns: nextTurns = [] } = {}) {
+    if (destroyed) return;
+    conversationEpoch += 1;
+    abortActiveTurnMutation();
+    tts.stop();
+    closeMoreActionsMenu();
+    closeModifyMenu();
+    closeShareModal();
+    clearAllThinkingTimers();
+    editingTurnIndex = null;
+    editDraftValue = "";
+    feedbackInFlightByTurn.clear();
+    draftInFlightByTurn.clear();
+    shareInFlight = false;
+    thinkingExpandedByTurn.clear();
+    citationsExpandedByTurn.clear();
+
+    currentCid = String(cid ?? "").trim();
+    isTemporary = Boolean(nextTemp);
+    turns = cloneTurnsSnapshot(nextTurns);
+    renderAllTurns();
+  }
+
+  function setTurns(nextTurns = [], { cid = undefined } = {}) {
+    if (destroyed) return;
+    if (cid !== undefined) {
+      currentCid = String(cid ?? "").trim();
+    }
+    turns = cloneTurnsSnapshot(nextTurns);
+    renderAllTurns();
+  }
+
+  function updateTurn(turnIndex, updaterOrTurn) {
+    if (destroyed) return false;
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0) return false;
+    const prev = turns[arrIdx];
+    const updated =
+      typeof updaterOrTurn === "function"
+        ? updaterOrTurn(cloneTurnSnapshot(prev))
+        : updaterOrTurn;
+    if (!updated || typeof updated !== "object") return false;
+    turns[arrIdx] = cloneTurnSnapshot({ ...prev, ...updated, turnIndex: prev.turnIndex }, prev.turnIndex);
+    rerenderSingleTurn(prev.turnIndex);
+    return true;
+  }
+
+  function applyStreamEvent(turnIndex, eventName, data = {}) {
+    if (destroyed) return false;
+    // 严格校验 { userId, cid, requestId } 三元组防串台
+    const valid = store?.isActiveStreamValid?.(data?.userId, data?.cid, data?.requestId);
+    if (!valid) {
+      return false;
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0) return false;
+    const nextTurn = applyTurnSseDelta(turns[arrIdx], eventName, data);
+    turns[arrIdx] = nextTurn;
+    rerenderSingleTurn(nextTurn.turnIndex);
+    if (String(eventName).toLowerCase() === "done") {
+      emitTurnsChange("stream");
+    }
+    return true;
+  }
+
+  function openUserEdit(turnIndex) {
+    if (destroyed || activeTurnMutation) return false;
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "user") return false;
+    editingTurnIndex = turns[arrIdx].turnIndex;
+    editDraftValue = turns[arrIdx].markdown;
+    renderAllTurns();
+    turnDomRecords.get(editingTurnIndex)?.editTextareaEl?.focus?.();
+    return true;
+  }
+
+  /**
+   * 取消就地编辑：免拦立即还原原消息，严格零网络请求。
+   */
+  function cancelUserEdit(turnIndex = undefined) {
+    if (destroyed) return false;
+    if (editingTurnIndex === null) return false;
+    if (turnIndex !== undefined && Number(turnIndex) !== editingTurnIndex) return false;
+    editingTurnIndex = null;
+    editDraftValue = "";
+    renderAllTurns();
+    return true;
+  }
+
+  /**
+   * 通用变更型轮次 SSE 动作执行器：
+   * - 发起前保存全量快照
+   * - 单飞互斥 + appStore.beginStream 三元组防串台
+   * - 严禁自动重放写请求
+   * - 任意 HTTP/SSE/断流失败原子回滚至操作前快照并轻提示 actionRollback
+   */
+  async function runTurnSseMutation({
+    kind,
+    targetTurnIndex,
+    snapshot,
+    prepareOptimisticTurns,
+    invokeApi,
+    changeReason,
+    onDoneCustom = null,
+  }) {
+    if (destroyed) {
+      return { ok: false, rolledBack: false, error: new Error("RENDERER_DESTROYED") };
+    }
+    if (activeTurnMutation) {
+      return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_IN_FLIGHT") };
+    }
+
+    const epochAtStart = conversationEpoch;
+    const requestId = generateRequestId();
+    const storeState = store?.getState?.() || {};
+    const userId = String(storeState.user?.id ?? "");
+
+    prepareOptimisticTurns();
+    renderAllTurns();
+
+    store?.beginStream?.({
+      userId,
+      cid: currentCid,
+      requestId,
+      statusText: UI_COPY.streaming.generatingReply,
+    });
+
+    let completedCleanly = false;
+    let streamError = null;
+    let handle = null;
+
+    const mutationRecord = {
+      kind,
+      turnIndex: targetTurnIndex,
+      requestId,
+      handle: null,
+    };
+    activeTurnMutation = mutationRecord;
+
+    const rollbackNow = (err) => {
+      if (epochAtStart !== conversationEpoch || destroyed) {
+        return { ok: false, rolledBack: false, error: err };
+      }
+      turns = cloneTurnsSnapshot(snapshot);
+      editingTurnIndex = null;
+      editDraftValue = "";
+      renderAllTurns();
+      emitTurnsChange("rollback");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      return { ok: false, rolledBack: true, error: err };
+    };
+
+    try {
+      const validateEvent = (eventData) => {
+        if (epochAtStart !== conversationEpoch || destroyed) return false;
+        if (typeof store?.isActiveStreamValid === "function") {
+          return Boolean(
+            store.isActiveStreamValid(eventData?.userId, eventData?.cid, eventData?.requestId),
+          );
+        }
+        return true;
+      };
+
+      handle = invokeApi(requestId, {
+        validateEvent,
+        onEvent: (frame) => {
+          if (epochAtStart !== conversationEpoch || destroyed) return;
+          if (!frame || frame.event === "error") return;
+          const arrIdx = resolveTurnArrayIndex(targetTurnIndex);
+          if (arrIdx < 0) return;
+          turns[arrIdx] = applyTurnSseDelta(turns[arrIdx], frame.event, frame.data);
+          rerenderSingleTurn(turns[arrIdx].turnIndex);
+        },
+        onError: (err) => {
+          streamError = err || new Error("UPSTREAM_STREAM_FAILED");
+        },
+        onDone: (doneData) => {
+          if (epochAtStart !== conversationEpoch || destroyed) return;
+          completedCleanly = true;
+          if (typeof onDoneCustom === "function") {
+            onDoneCustom(doneData || {});
+            return;
+          }
+          const arrIdx = resolveTurnArrayIndex(targetTurnIndex);
+          if (arrIdx >= 0) {
+            turns[arrIdx] = applyTurnSseDelta(turns[arrIdx], "done", doneData || {});
+          }
+        },
+      });
+
+      mutationRecord.handle = handle;
+      if (handle && typeof handle.done?.then === "function") {
+        await handle.done;
+      } else if (handle && typeof handle.then === "function") {
+        await handle;
+      }
+    } catch (err) {
+      streamError = streamError || err;
+    } finally {
+      if (activeTurnMutation === mutationRecord) {
+        activeTurnMutation = null;
+      }
+      if (epochAtStart === conversationEpoch && !destroyed) {
+        try {
+          store?.endStream?.(requestId);
+        } catch {
+          // 忽略结束流异常
+        }
+      }
+    }
+
+    if (epochAtStart !== conversationEpoch || destroyed) {
+      return { ok: false, rolledBack: false, error: new Error("CONVERSATION_CHANGED") };
+    }
+
+    if (streamError || !completedCleanly) {
+      return rollbackNow(streamError || new Error("STREAM_INCOMPLETE"));
+    }
+
+    renderAllTurns();
+    emitTurnsChange(changeReason);
+    return { ok: true, rolledBack: false };
+  }
+
+  /**
+   * 保存并重新生成用户轮次：分支截断旧后续回复并在原位重算，绝不追加重复轮次；失败原子回滚。
+   */
+  async function submitUserEdit(turnIndex, newPrompt) {
+    if (destroyed || activeTurnMutation) {
+      return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_BUSY") };
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "user") {
+      return { ok: false, rolledBack: false, error: new Error("USER_TURN_NOT_FOUND") };
+    }
+
+    const trimmed = String(newPrompt ?? "").trim();
+    if (!trimmed) {
+      return { ok: false, rolledBack: false, error: new Error("EMPTY_PROMPT") };
+    }
+
+    const snapshot = cloneTurnsSnapshot(turns);
+    const userTurnIdx = turns[arrIdx].turnIndex;
+    const branchModelTurnIndex = userTurnIdx + 1;
+
+    return runTurnSseMutation({
+      kind: "edit",
+      targetTurnIndex: branchModelTurnIndex,
+      snapshot,
+      changeReason: "edit",
+      prepareOptimisticTurns: () => {
+        editingTurnIndex = null;
+        editDraftValue = "";
+        const prefix = cloneTurnsSnapshot(snapshot.slice(0, arrIdx));
+        const editedUser = cloneTurnSnapshot(snapshot[arrIdx], userTurnIdx);
+        editedUser.markdown = trimmed;
+        const freshModel = cloneTurnSnapshot(
+          {
+            turnIndex: branchModelTurnIndex,
+            role: "model",
+            markdown: "",
+            thinking: { text: "", durationSec: 0, isThinking: false },
+            isStreaming: true,
+          },
+          branchModelTurnIndex,
+        );
+        // 分支截断重算：替换编辑后的用户轮次与紧随的新模型回复，彻底截断旧分支后续轮次
+        turns = [...prefix, editedUser, freshModel];
+      },
+      invokeApi: (requestId, streamOpts) =>
+        api.editTurn(currentCid, userTurnIdx, { requestId, prompt: trimmed }, streamOpts),
+    });
+  }
+
+  /**
+   * 复制模型回复原文。
+   */
+  async function copyTurnMarkdown(turnIndex) {
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0) return false;
+    try {
+      await copyFn(turns[arrIdx].markdown);
+      overlays?.toast?.(UI_COPY.streaming.copiedToClipboard, { type: "success" });
+      return true;
+    } catch {
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      return false;
+    }
+  }
+
+  /**
+   * 切换浏览器 Web Speech TTS 朗读 / 停止朗读。
+   */
+  function toggleReadAloud(turnIndex) {
+    if (destroyed) return { ok: false, speaking: false };
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0) return { ok: false, speaking: false };
+    const key = makeTtsTurnKey(turns[arrIdx].turnIndex);
+    if (tts.isSpeaking(key)) {
+      tts.stop();
+      return { ok: true, speaking: false };
+    }
+    if (!tts.isSupported()) {
+      overlays?.toast?.(RENDER_EXTENDED_COPY.ttsUnsupported, { type: "info" });
+      return { ok: false, speaking: false };
+    }
+    const res = tts.speak(key, turns[arrIdx].markdown);
+    return { ok: Boolean(res.ok), speaking: Boolean(res.speaking) };
+  }
+
+  /**
+   * 重新生成模型回复：发起前保存快照，失败原子回滚。
+   */
+  async function regenerateTurn(turnIndex) {
+    if (destroyed || activeTurnMutation) {
+      return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_BUSY") };
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") {
+      return { ok: false, rolledBack: false, error: new Error("MODEL_TURN_NOT_FOUND") };
+    }
+
+    const snapshot = cloneTurnsSnapshot(turns);
+    const targetIdx = turns[arrIdx].turnIndex;
+
+    return runTurnSseMutation({
+      kind: "regenerate",
+      targetTurnIndex: targetIdx,
+      snapshot,
+      changeReason: "regenerate",
+      prepareOptimisticTurns: () => {
+        turns[arrIdx] = cloneTurnSnapshot(
+          {
+            ...turns[arrIdx],
+            markdown: "",
+            thinking: { text: "", durationSec: 0, isThinking: false },
+            citations: [],
+            richCards: [],
+            media: [],
+            canvases: [],
+            stopped: false,
+            isStreaming: true,
+          },
+          targetIdx,
+        );
+      },
+      invokeApi: (requestId, streamOpts) =>
+        api.regenerateTurn(currentCid, targetIdx, { requestId }, streamOpts),
+    });
+  }
+
+  /**
+   * 切换模型多草稿版本：发起前保存快照，失败原子回滚。
+   */
+  async function switchDraft(turnIndex, draftIndex) {
+    if (destroyed || activeTurnMutation) {
+      return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_BUSY") };
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") {
+      return { ok: false, rolledBack: false, error: new Error("MODEL_TURN_NOT_FOUND") };
+    }
+    const targetIdx = turns[arrIdx].turnIndex;
+    if (draftInFlightByTurn.has(targetIdx)) {
+      return { ok: false, rolledBack: false, error: new Error("DRAFT_SWITCH_IN_FLIGHT") };
+    }
+
+    const epochAtStart = conversationEpoch;
+    const snapshot = cloneTurnsSnapshot(turns);
+    const safeDraftIdx = Math.max(0, Math.floor(Number(draftIndex) || 0));
+
+    draftInFlightByTurn.add(targetIdx);
+    turns[arrIdx].drafts = {
+      ...turns[arrIdx].drafts,
+      activeIndex: Math.min(Math.max(0, turns[arrIdx].drafts.totalCount - 1), safeDraftIdx),
+    };
+    rerenderSingleTurn(targetIdx);
+
+    try {
+      const res = await api.switchDraft(currentCid, targetIdx, { draftIndex: safeDraftIdx });
+      if (epochAtStart !== conversationEpoch || destroyed) {
+        return { ok: false, rolledBack: false };
+      }
+      const nextTurnPayload = res?.turn && typeof res.turn === "object" ? res.turn : {};
+      const nextActive =
+        Number.isFinite(Number(res?.activeIndex)) ? Number(res.activeIndex) : safeDraftIdx;
+      const nextTotal =
+        Number.isFinite(Number(res?.totalCount))
+          ? Math.max(1, Number(res.totalCount))
+          : turns[arrIdx].drafts.totalCount;
+
+      turns[arrIdx] = cloneTurnSnapshot(
+        {
+          ...turns[arrIdx],
+          ...nextTurnPayload,
+          turnIndex: targetIdx,
+          drafts: {
+            activeIndex: nextActive,
+            totalCount: nextTotal,
+            canSwitch: nextTotal > 1,
+          },
+        },
+        targetIdx,
+      );
+      draftInFlightByTurn.delete(targetIdx);
+      rerenderSingleTurn(targetIdx);
+      emitTurnsChange("draft");
+      return { ok: true, rolledBack: false };
+    } catch (err) {
+      draftInFlightByTurn.delete(targetIdx);
+      if (epochAtStart !== conversationEpoch || destroyed) {
+        return { ok: false, rolledBack: false, error: err };
+      }
+      turns = cloneTurnsSnapshot(snapshot);
+      renderAllTurns();
+      emitTurnsChange("rollback");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      return { ok: false, rolledBack: true, error: err };
+    }
+  }
+
+  /**
+   * 五档回复风格调整（shorter / longer / simpler / casual / professional）：失败原子回滚。
+   */
+  async function modifyTurn(turnIndex, style) {
+    closeModifyMenu();
+    const normalizedStyle = String(style ?? "").trim().toLowerCase();
+    if (!VALID_MODIFY_STYLES.includes(normalizedStyle)) {
+      return { ok: false, rolledBack: false, error: new RangeError(`无效风格: ${style}`) };
+    }
+    if (destroyed || activeTurnMutation) {
+      return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_BUSY") };
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") {
+      return { ok: false, rolledBack: false, error: new Error("MODEL_TURN_NOT_FOUND") };
+    }
+
+    const snapshot = cloneTurnsSnapshot(turns);
+    const targetIdx = turns[arrIdx].turnIndex;
+
+    return runTurnSseMutation({
+      kind: "modify",
+      targetTurnIndex: targetIdx,
+      snapshot,
+      changeReason: "modify",
+      prepareOptimisticTurns: () => {
+        turns[arrIdx] = cloneTurnSnapshot(
+          {
+            ...turns[arrIdx],
+            markdown: "",
+            thinking: { text: "", durationSec: 0, isThinking: false },
+            stopped: false,
+            isStreaming: true,
+          },
+          targetIdx,
+        );
+      },
+      invokeApi: (requestId, streamOpts) =>
+        api.modifyTurn(currentCid, targetIdx, { requestId, style: normalizedStyle }, streamOpts),
+    });
+  }
+
+  /**
+   * 点赞 / 点踩真实上游同步，再次点击当前已选状态撤销回 "none"；失败原子回滚。
+   */
+  async function toggleFeedback(turnIndex, targetRating) {
+    const requested = String(targetRating ?? "").trim().toLowerCase();
+    if (requested !== "up" && requested !== "down") {
+      return {
+        ok: false,
+        rating: "none",
+        rolledBack: false,
+        error: new RangeError(`无效反馈类型: ${targetRating}`),
+      };
+    }
+    if (destroyed) {
+      return { ok: false, rating: "none", rolledBack: false };
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") {
+      return { ok: false, rating: "none", rolledBack: false };
+    }
+
+    const targetIdx = turns[arrIdx].turnIndex;
+    if (feedbackInFlightByTurn.has(targetIdx)) {
+      return {
+        ok: false,
+        rating: turns[arrIdx].feedbackState,
+        rolledBack: false,
+        error: new Error("FEEDBACK_IN_FLIGHT"),
+      };
+    }
+
+    const epochAtStart = conversationEpoch;
+    const snapshot = cloneTurnsSnapshot(turns);
+    const prevRating = turns[arrIdx].feedbackState;
+    const nextRating = prevRating === requested ? "none" : requested;
+
+    feedbackInFlightByTurn.add(targetIdx);
+    turns[arrIdx].feedbackState = nextRating;
+    rerenderSingleTurn(targetIdx);
+
+    try {
+      const res = await api.submitFeedback(currentCid, targetIdx, { rating: nextRating });
+      feedbackInFlightByTurn.delete(targetIdx);
+      if (epochAtStart !== conversationEpoch || destroyed) {
+        return { ok: false, rating: prevRating, rolledBack: false };
+      }
+      const serverRating =
+        res && VALID_FEEDBACK_RATINGS.includes(String(res.rating ?? "").toLowerCase())
+          ? String(res.rating).toLowerCase()
+          : nextRating;
+      turns[arrIdx].feedbackState = serverRating;
+      rerenderSingleTurn(targetIdx);
+      emitTurnsChange("feedback");
+      overlays?.toast?.(
+        serverRating === "none"
+          ? UI_COPY.streaming.feedbackReverted
+          : UI_COPY.streaming.thanksFeedback,
+        { type: "success" },
+      );
+      return { ok: true, rating: serverRating, rolledBack: false };
+    } catch (err) {
+      feedbackInFlightByTurn.delete(targetIdx);
+      if (epochAtStart !== conversationEpoch || destroyed) {
+        return { ok: false, rating: prevRating, rolledBack: false, error: err };
+      }
+      turns = cloneTurnsSnapshot(snapshot);
+      renderAllTurns();
+      emitTurnsChange("rollback");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      return { ok: false, rating: prevRating, rolledBack: true, error: err };
+    }
+  }
+
+  /**
+   * 执行对话分享（internal_link / upstream_public），复制链接并提示“链接已复制”；失败回滚弹窗态。
+   */
+  async function executeShare(mode) {
+    const normalizedMode = String(mode ?? "").trim().toLowerCase();
+    if (!VALID_SHARE_MODES.includes(normalizedMode)) {
+      return {
+        ok: false,
+        url: "",
+        mode: normalizedMode,
+        copied: false,
+        rolledBack: false,
+        error: new RangeError(`无效分享模式: ${mode}`),
+      };
+    }
+    if (destroyed || isTemporary) {
+      return {
+        ok: false,
+        url: "",
+        mode: normalizedMode,
+        copied: false,
+        rolledBack: false,
+        error: new Error("SHARE_UNAVAILABLE"),
+      };
+    }
+    if (shareInFlight) {
+      return {
+        ok: false,
+        url: "",
+        mode: normalizedMode,
+        copied: false,
+        rolledBack: false,
+        error: new Error("SHARE_IN_FLIGHT"),
+      };
+    }
+
+    const epochAtStart = conversationEpoch;
+    const prevModalSnapshot = shareModalState
+      ? { lastUrl: shareModalState.lastUrl, lastMode: shareModalState.lastMode }
+      : null;
+
+    shareInFlight = true;
+    renderShareModalBody();
+
+    try {
+      const res = await api.shareConversation(currentCid, { mode: normalizedMode });
+      shareInFlight = false;
+      if (epochAtStart !== conversationEpoch || destroyed) {
+        return { ok: false, url: "", mode: normalizedMode, copied: false, rolledBack: false };
+      }
+
+      const rawUrl = String(res?.url ?? res?.shareUrl ?? res?.link ?? "").trim();
+      const url = isSafeHref(rawUrl) ? rawUrl : "";
+      if (!url) {
+        throw new Error("INVALID_SHARE_URL");
+      }
+
+      let copied = false;
+      try {
+        await copyFn(url);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+
+      if (shareModalState) {
+        shareModalState.lastUrl = url;
+        shareModalState.lastMode = normalizedMode;
+        renderShareModalBody();
+      }
+      overlays?.toast?.(UI_COPY.streaming.linkCopied, { type: "success" });
+      return { ok: true, url, mode: normalizedMode, copied, rolledBack: false };
+    } catch (err) {
+      shareInFlight = false;
+      if (epochAtStart !== conversationEpoch || destroyed) {
+        return { ok: false, url: "", mode: normalizedMode, copied: false, rolledBack: false, error: err };
+      }
+      if (shareModalState && prevModalSnapshot) {
+        shareModalState.lastUrl = prevModalSnapshot.lastUrl;
+        shareModalState.lastMode = prevModalSnapshot.lastMode;
+        renderShareModalBody();
+      }
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      return { ok: false, url: "", mode: normalizedMode, copied: false, rolledBack: true, error: err };
+    }
+  }
+
+  /**
+   * 深度研究计划审批（start / edit / cancel）：实时同步上游，失败原子回滚至审批前快照。
+   */
+  async function approveResearch(turnIndex, { action = "start", editedPlan = undefined } = {}) {
+    const normalizedAction = String(action ?? "").trim().toLowerCase();
+    if (!VALID_RESEARCH_ACTIONS.includes(normalizedAction)) {
+      return {
+        ok: false,
+        rolledBack: false,
+        error: new RangeError(`无效研究审批动作: ${action}`),
+      };
+    }
+    if (destroyed || activeTurnMutation) {
+      return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_BUSY") };
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") {
+      return { ok: false, rolledBack: false, error: new Error("MODEL_TURN_NOT_FOUND") };
+    }
+
+    const snapshot = cloneTurnsSnapshot(turns);
+    const targetIdx = turns[arrIdx].turnIndex;
+
+    return runTurnSseMutation({
+      kind: "research",
+      targetTurnIndex: targetIdx,
+      snapshot,
+      changeReason: "research",
+      prepareOptimisticTurns: () => {
+        const currentPlan = turns[arrIdx].deepResearchPlan
+          ? {
+              ...turns[arrIdx].deepResearchPlan,
+              steps: [...turns[arrIdx].deepResearchPlan.steps],
+            }
+          : {
+              status: "pending_approval",
+              title: RENDER_EXTENDED_COPY.researchPlanTitle,
+              steps: [],
+              sourcesCount: 0,
+            };
+
+        if (normalizedAction === "cancel") {
+          currentPlan.status = "cancelled";
+        } else {
+          currentPlan.status = "running";
+          if (normalizedAction === "edit" && Array.isArray(editedPlan?.steps)) {
+            currentPlan.steps = [...editedPlan.steps];
+          }
+        }
+        turns[arrIdx].deepResearchPlan = currentPlan;
+        turns[arrIdx].isStreaming = normalizedAction !== "cancel";
+      },
+      invokeApi: (requestId, streamOpts) =>
+        api.approveResearchPlan(
+          currentCid,
+          { requestId, action: normalizedAction, editedPlan },
+          streamOpts,
+        ),
+    });
+  }
+
+  /**
+   * 安全命令执行确认（allow / deny）：同步上游确认卡片动作，支持原地刷新或追加新模型轮次，失败原子回滚。
+   */
+  async function confirmAction(turnIndex, decision = "allow") {
+    const normalizedDecision = String(decision ?? "").trim().toLowerCase();
+    if (!VALID_ACTION_DECISIONS.includes(normalizedDecision)) {
+      return {
+        ok: false,
+        rolledBack: false,
+        error: new RangeError(`无效命令确认动作: ${decision}`),
+      };
+    }
+    if (destroyed || activeTurnMutation || typeof api?.confirmTurnAction !== "function") {
+      return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_BUSY") };
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") {
+      return { ok: false, rolledBack: false, error: new Error("MODEL_TURN_NOT_FOUND") };
+    }
+
+    const snapshot = cloneTurnsSnapshot(turns);
+    const targetIdx = turns[arrIdx].turnIndex;
+    const resolvedStatus = normalizedDecision === "allow" ? "allowed" : "denied";
+
+    return runTurnSseMutation({
+      kind: "confirm_action",
+      targetTurnIndex: targetIdx,
+      snapshot,
+      changeReason: "confirm_action",
+      prepareOptimisticTurns: () => {
+        if (turns[arrIdx].actionConfirmation) {
+          turns[arrIdx].actionConfirmation = {
+            ...turns[arrIdx].actionConfirmation,
+            status: "executing",
+          };
+        }
+        turns[arrIdx].isStreaming = true;
+      },
+      onDoneCustom: (doneData) => {
+        const curIdx = resolveTurnArrayIndex(targetIdx);
+        if (doneData?.appendedNewTurn && doneData?.turn) {
+          if (curIdx >= 0) {
+            turns[curIdx].isStreaming = false;
+            turns[curIdx].thinking.isThinking = false;
+            if (turns[curIdx].actionConfirmation) {
+              turns[curIdx].actionConfirmation = {
+                ...turns[curIdx].actionConfirmation,
+                status: resolvedStatus,
+              };
+            }
+          }
+          const nextTurnIdx =
+            turns.length > 0 ? Math.max(...turns.map((t) => t.turnIndex)) + 1 : 0;
+          const appended = cloneTurnSnapshot(
+            {
+              ...doneData.turn,
+              turnIndex: nextTurnIdx,
+            },
+            nextTurnIdx,
+          );
+          appended.isStreaming = false;
+          appended.thinking.isThinking = false;
+          turns.push(appended);
+          return;
+        }
+        if (curIdx >= 0) {
+          turns[curIdx] = applyTurnSseDelta(turns[curIdx], "done", doneData || {});
+          if (turns[curIdx].actionConfirmation && turns[curIdx].actionConfirmation.status === "executing") {
+            turns[curIdx].actionConfirmation = {
+              ...turns[curIdx].actionConfirmation,
+              status: resolvedStatus,
+            };
+          }
+        }
+      },
+      invokeApi: (requestId, streamOpts) =>
+        api.confirmTurnAction(
+          currentCid,
+          targetIdx,
+          { requestId, decision: normalizedDecision },
+          streamOpts,
+        ),
+    });
+  }
+
+  /**
+   * 唤起 Canvas 芯片：严格仅经由构造注入回调 onOpenCanvas 解耦触发，严禁直接 import M10。
+   */
+  function openCanvasChip(turnIndex, canvasId) {
+    if (destroyed) return false;
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0) return false;
+    const turn = turns[arrIdx];
+    const targetId = String(canvasId ?? "").trim();
+    const canvas = turn.canvases.find((c) => c.canvasId === targetId) || turn.canvases[0] || null;
+    if (!canvas) return false;
+    if (typeof onOpenCanvas === "function") {
+      onOpenCanvas(
+        { ...canvas },
+        {
+          cid: currentCid,
+          turnIndex: turn.turnIndex,
+          turn: cloneTurnSnapshot(turn),
+        },
+      );
+      return true;
+    }
+    return false;
+  }
+
+  function getTurns() {
+    return cloneTurnsSnapshot(turns);
+  }
+
+  function getState() {
+    return Object.freeze({
+      cid: currentCid,
+      isTemporary,
+      turnsCount: turns.length,
+      editingTurnIndex,
+      activeMutationKind: activeTurnMutation?.kind ?? null,
+      activeTtsTurnKey: tts.getActiveTurnKey(),
+      modifyMenuOpen: Boolean(modifyPopoverState),
+      moreMenuOpen: Boolean(moreActionsPopoverState),
+      shareModalOpen: Boolean(shareModalState),
+      activeThinkingTimersCount: thinkingTimers.size,
+      destroyed,
+    });
+  }
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    conversationEpoch += 1;
+    abortActiveTurnMutation();
+    tts.destroy();
+    closeMoreActionsMenu();
+    closeModifyMenu();
+    closeShareModal();
+    clearAllThinkingTimers();
+    cleanupAllTurnRecords();
+    feedbackInFlightByTurn.clear();
+    draftInFlightByTurn.clear();
+    shareInFlight = false;
+    clearElement(rootListEl);
+    rootListEl?.remove?.();
+  }
+
+  if (mountEl) {
+    mount(mountEl);
+  } else {
+    renderAllTurns();
+  }
+
+  return {
+    element: rootListEl,
+    mount,
+    setConversation,
+    setTurns,
+    updateTurn,
+    applyStreamEvent,
+    getTurns,
+    getState,
+    openUserEdit,
+    cancelUserEdit,
+    submitUserEdit,
+    copyTurnMarkdown,
+    toggleReadAloud,
+    regenerateTurn,
+    switchDraft,
+    openMoreActionsMenu,
+    closeMoreActionsMenu,
+    openModifyMenu,
+    closeModifyMenu,
+    modifyTurn,
+    toggleFeedback,
+    openShareModal,
+    closeShareModal,
+    executeShare,
+    approveResearch,
+    confirmAction,
+    openCanvasChip,
+    destroy,
+  };
+}

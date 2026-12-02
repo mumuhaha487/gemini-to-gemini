@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+web/dist/
+dist/
+
+# Runtime data, SQLite databases, browser profiles, cookies & local caches (NEVER commit!)
+data/
+**/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+profile/
+storage-state.json
+
+# Environment & secrets (NEVER commit!)
+.env
+.env.*
+!.env.example
+env.txt
+*.pem
+*.key
+*.crt
+
+# Logs & temporary artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+tmp/
+*.png
+*.jpg
+*.jpeg
+*.webp

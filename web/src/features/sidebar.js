@@ -1,0 +1,2289 @@
+/**
+ * 全站响应式折叠侧边栏、历史会话游标分页与置顶、临时对话隐私横幅与导航控制器（M12 Frontend-Workspace）。
+ * - 历史会话支持超 40 条游标分页、置顶/近期独立分区去重与实时关键词过滤；分页失败完整保留既有列表并提供温和重试条。
+ * - 临时对话常驻隐私无痕横幅，严禁写入历史列表与草稿缓存；切离、关闭横幅与页面隐藏均免拦并幂等销毁上下文。
+ * - 修正“个性化定制”直达 saved-info；“管理控制台”严格按 role === "admin" 隐藏与拦截。
+ * - 所有抽屉、单项操作菜单、设置菜单与重命名弹窗均由 M07 overlayManager 统一托管，零重复全局键盘监听、零原生弹窗。
+ */
+
+import { Icons, geminiSparkleSvg } from "../icons.js";
+import { UI_COPY } from "../core/ui-copy.js";
+import {
+  THEME_MODES,
+  WORKSPACE_VIEWS,
+  appStore as defaultAppStore,
+} from "../core/app-store.js";
+import {
+  draftStore as defaultDraftStore,
+  isTemporaryChatId,
+} from "../core/draft-store.js";
+import {
+  OVERLAY_TYPES,
+  overlayManager as defaultOverlayManager,
+} from "../core/overlay-manager.js";
+import {
+  apiClient as defaultApiClient,
+  translateError,
+} from "../core/api-client.js";
+
+export const SIDEBAR_DRAWER_OVERLAY_ID = "gem-sidebar-mobile-drawer";
+export const SIDEBAR_ITEM_MENU_OVERLAY_ID = "gem-sidebar-conv-menu";
+export const SIDEBAR_SETTINGS_MENU_OVERLAY_ID = "gem-sidebar-settings-menu";
+export const SIDEBAR_RENAME_MODAL_OVERLAY_ID = "gem-sidebar-rename-modal";
+export const SIDEBAR_DEFAULT_PAGE_LIMIT = 40;
+export const SIDEBAR_SEARCH_DEBOUNCE_MS = 220;
+
+export const SIDEBAR_NAV_ITEMS = Object.freeze([
+  Object.freeze({
+    key: "library",
+    targetView: "library",
+    label: UI_COPY.nav.library,
+    icon: "library",
+    adminOnly: false,
+  }),
+  Object.freeze({
+    key: "images",
+    targetView: "images",
+    label: UI_COPY.nav.images,
+    icon: "images",
+    adminOnly: false,
+  }),
+  Object.freeze({
+    key: "notebooks",
+    targetView: "notebooks",
+    label: UI_COPY.nav.notebooks,
+    icon: "notebook",
+    adminOnly: false,
+  }),
+  Object.freeze({
+    key: "admin",
+    targetView: "admin",
+    label: UI_COPY.nav.adminConsole,
+    icon: "shield",
+    adminOnly: true,
+  }),
+]);
+
+export const SIDEBAR_THEME_OPTIONS = Object.freeze([
+  Object.freeze({ mode: "light", label: UI_COPY.nav.themeLight }),
+  Object.freeze({ mode: "dark", label: UI_COPY.nav.themeDark }),
+  Object.freeze({ mode: "system", label: UI_COPY.nav.themeSystem }),
+]);
+
+function normalizeText(value) {
+  return String(value ?? "").trim();
+}
+
+function setIconHtml(el, svg) {
+  if (el && "innerHTML" in el) {
+    el.innerHTML = String(svg || "");
+  }
+}
+
+function cloneList(list) {
+  return Array.isArray(list) ? list.map((item) => ({ ...item })) : [];
+}
+
+function normalizeConversationItem(raw, pinnedFallback = false) {
+  if (!raw || typeof raw !== "object") return null;
+  const cid = normalizeText(raw.cid ?? raw.id);
+  if (!cid) return null;
+  if (
+    raw.isTemp === true ||
+    raw.isTemporary === true ||
+    raw.temporary === true ||
+    isTemporaryChatId(cid)
+  ) {
+    return null;
+  }
+  const title = normalizeText(raw.title ?? raw.name) || "未命名对话";
+  return {
+    ...raw,
+    cid,
+    title,
+    pinned: raw.pinned !== undefined ? Boolean(raw.pinned) : Boolean(pinnedFallback),
+  };
+}
+
+function matchesConversationQuery(item, needle) {
+  if (!needle) return true;
+  const hay = [
+    item.title,
+    item.snippet,
+    item.preview,
+    item.cid,
+  ]
+    .filter((v) => typeof v === "string" && v.length > 0)
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(needle);
+}
+
+export function isAdminRole(userOrRole) {
+  if (userOrRole === "admin") return true;
+  if (userOrRole && typeof userOrRole === "object") {
+    return userOrRole.role === "admin";
+  }
+  return false;
+}
+
+export function resolveNavTargetView(navKeyOrView) {
+  const key = normalizeText(navKeyOrView).toLowerCase();
+  if (!key) return "chat";
+  if (key === "personalization") return "saved-info";
+  const navMatch = SIDEBAR_NAV_ITEMS.find((item) => item.key === key);
+  if (navMatch) return navMatch.targetView;
+  if (WORKSPACE_VIEWS.includes(key)) return key;
+  return "chat";
+}
+
+export function getVisibleNavItems(userOrRole) {
+  const admin = isAdminRole(userOrRole);
+  return Object.freeze(
+    SIDEBAR_NAV_ITEMS.filter((item) => !item.adminOnly || admin),
+  );
+}
+
+export function partitionConversations(pinnedItems = [], recentItems = [], { query = "" } = {}) {
+  const needle = normalizeText(query).toLowerCase();
+  const pinned = [];
+  const recent = [];
+  const seenCids = new Set();
+
+  if (Array.isArray(pinnedItems)) {
+    for (const raw of pinnedItems) {
+      const item = normalizeConversationItem(raw, true);
+      if (!item || seenCids.has(item.cid)) continue;
+      seenCids.add(item.cid);
+      if (matchesConversationQuery(item, needle)) {
+        pinned.push({ ...item, pinned: true });
+      }
+    }
+  }
+
+  if (Array.isArray(recentItems)) {
+    for (const raw of recentItems) {
+      const item = normalizeConversationItem(raw, false);
+      if (!item || seenCids.has(item.cid)) continue;
+      seenCids.add(item.cid);
+      if (item.pinned) {
+        if (matchesConversationQuery(item, needle)) {
+          pinned.push({ ...item, pinned: true });
+        }
+      } else if (matchesConversationQuery(item, needle)) {
+        recent.push({ ...item, pinned: false });
+      }
+    }
+  }
+
+  return {
+    pinned,
+    recent,
+    total: pinned.length + recent.length,
+  };
+}
+
+export function generateTempChatId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+    return `temp_${globalThis.crypto.randomUUID()}`;
+  }
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `temp_${Date.now().toString(36)}_${rand}`;
+}
+
+export function createSidebar(options = {}) {
+  const {
+    container: initialContainer = null,
+    bannerContainer: initialBannerContainer = null,
+    store = defaultAppStore,
+    drafts = defaultDraftStore,
+    overlays = defaultOverlayManager,
+    api = defaultApiClient,
+    doc = globalThis.document ?? null,
+    win = globalThis.window ?? null,
+    pageLimit = SIDEBAR_DEFAULT_PAGE_LIMIT,
+    searchDebounceMs = SIDEBAR_SEARCH_DEBOUNCE_MS,
+    autoLoad = true,
+    onSelectConversation = null,
+    onNewChat = null,
+    onNavigateView = null,
+    onBeforeLeaveConversation = null,
+    onTempChatDisposed = null,
+    onLogout = null,
+    onStateChange = null,
+  } = options || {};
+
+  const resolvedLimit =
+    Number.isFinite(Number(pageLimit)) && Number(pageLimit) > 0
+      ? Math.floor(Number(pageLimit))
+      : SIDEBAR_DEFAULT_PAGE_LIMIT;
+  const resolvedDebounce =
+    Number.isFinite(Number(searchDebounceMs)) && Number(searchDebounceMs) >= 0
+      ? Math.floor(Number(searchDebounceMs))
+      : SIDEBAR_SEARCH_DEBOUNCE_MS;
+
+  let containerEl = initialContainer || null;
+  let bannerHostEl = initialBannerContainer || null;
+  let destroyed = false;
+  let mounted = false;
+
+  let listRequestSeq = 0;
+  let paginationSeq = 0;
+  let inFlightPagination = false;
+  let searchTimer = null;
+  let pendingSearchResolve = null;
+  let paginationError = null;
+  let listError = null;
+  let lastFailedMode = ""; // "initial" | "more"
+  let loadingMore = false;
+
+  const pendingItemIds = new Set();
+  const disposedTempIds = new Set();
+
+  let activeTempId = "";
+  let prevStoreTempId = "";
+  let prevStoreIsTemporary = false;
+
+  let openMenuCid = "";
+  let renameTargetCid = "";
+  let settingsMenuOpen = false;
+
+  let rootEl = null;
+  let scrimEl = null;
+  let searchInputEl = null;
+  let inlineBannerHostEl = null;
+  let activePopoverEl = null;
+  let activeSettingsPopoverEl = null;
+  let activeRenameBackdropEl = null;
+  let unsubscribeStore = null;
+  let pagehideBound = false;
+  let resizeBound = false;
+  let searchExpanded = false;
+  let moreExpanded = false;
+
+  function getRole() {
+    return isAdminRole(store.getState().user) ? "admin" : "user";
+  }
+
+  function translateSidebarError(err, context = "") {
+    return translateError(err, { role: getRole(), context });
+  }
+
+  function emitStateChange() {
+    if (typeof onStateChange === "function" && !destroyed) {
+      try {
+        onStateChange(getState());
+      } catch {
+        // 状态监听回调异常不影响主控流程
+      }
+    }
+  }
+
+  function syncActiveTempFromStore(state) {
+    const isTemp = Boolean(state?.isTemporary);
+    const nextTempId = isTemp ? normalizeText(state?.tempId || state?.cid) : "";
+    if (isTemp && nextTempId) {
+      activeTempId = nextTempId;
+      disposedTempIds.delete(nextTempId);
+      drafts?.markTemporary?.(nextTempId);
+    }
+    prevStoreIsTemporary = isTemp;
+    prevStoreTempId = nextTempId;
+  }
+
+  async function disposeActiveTempChat({
+    tempId = "",
+    reason = "leave",
+    useBeacon = false,
+  } = {}) {
+    const state = store.getState();
+    const candidate = normalizeText(
+      tempId || activeTempId || (state.isTemporary ? state.tempId || state.cid : ""),
+    );
+    if (!candidate) {
+      return { ok: true, disposed: true, tempId: "" };
+    }
+
+    drafts?.clearTemporaryDraft?.(candidate);
+
+    if (disposedTempIds.has(candidate)) {
+      if (activeTempId === candidate) activeTempId = "";
+      return { ok: true, disposed: true, tempId: candidate };
+    }
+
+    disposedTempIds.add(candidate);
+    if (activeTempId === candidate) {
+      activeTempId = "";
+    }
+
+    try {
+      await api.disposeTempChat(candidate, { useBeacon: Boolean(useBeacon) });
+    } catch {
+      // 免拦销毁：网络抖动静默兜底，绝不阻塞切离或关闭
+    }
+
+    try {
+      onTempChatDisposed?.({
+        tempId: candidate,
+        reason,
+        useBeacon: Boolean(useBeacon),
+      });
+    } catch {
+      // 忽略回调异常
+    }
+
+    emitStateChange();
+    return { ok: true, disposed: true, tempId: candidate };
+  }
+
+  function notifyBeforeLeave(reason) {
+    const state = store.getState();
+    if (!state.isTemporary && state.view === "chat") {
+      try {
+        onBeforeLeaveConversation?.({
+          cid: state.cid,
+          isTemporary: false,
+          tempId: null,
+          reason,
+        });
+      } catch {
+        // 绝不因草稿钩子异常阻断导航
+      }
+    }
+  }
+
+  function clearSearchTimer(resolvePending = true) {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    if (resolvePending && pendingSearchResolve) {
+      const resolve = pendingSearchResolve;
+      pendingSearchResolve = null;
+      resolve({ ok: false, superseded: true });
+    }
+  }
+
+  function closeConversationMenu() {
+    openMenuCid = "";
+    if (activePopoverEl) {
+      activePopoverEl.remove?.();
+      activePopoverEl = null;
+    }
+    if (overlays?.has?.(SIDEBAR_ITEM_MENU_OVERLAY_ID)) {
+      overlays.unregister(SIDEBAR_ITEM_MENU_OVERLAY_ID);
+    }
+  }
+
+  function closeSettingsMenu() {
+    settingsMenuOpen = false;
+    if (activeSettingsPopoverEl) {
+      activeSettingsPopoverEl.remove?.();
+      activeSettingsPopoverEl = null;
+    }
+    if (overlays?.has?.(SIDEBAR_SETTINGS_MENU_OVERLAY_ID)) {
+      overlays.unregister(SIDEBAR_SETTINGS_MENU_OVERLAY_ID);
+    }
+  }
+
+  function closeRenameModal() {
+    renameTargetCid = "";
+    if (activeRenameBackdropEl) {
+      activeRenameBackdropEl.remove?.();
+      activeRenameBackdropEl = null;
+    }
+    if (overlays?.has?.(SIDEBAR_RENAME_MODAL_OVERLAY_ID)) {
+      overlays.unregister(SIDEBAR_RENAME_MODAL_OVERLAY_ID);
+    }
+  }
+
+  function closeMobileDrawerInternal() {
+    if (overlays?.has?.(SIDEBAR_DRAWER_OVERLAY_ID)) {
+      overlays.unregister(SIDEBAR_DRAWER_OVERLAY_ID);
+    }
+    if (store.getState().mobileDrawerOpen) {
+      store.setMobileDrawerOpen(false);
+    }
+  }
+
+  function setMobileDrawerOpen(open) {
+    const next = Boolean(open);
+    const changed = Boolean(store.getState().mobileDrawerOpen) !== next;
+    store.setMobileDrawerOpen(next);
+    if (!unsubscribeStore || !changed) {
+      render();
+    }
+    if (next) {
+      overlays?.register?.({
+        id: SIDEBAR_DRAWER_OVERLAY_ID,
+        type: OVERLAY_TYPES.DRAWER,
+        closeOnEsc: true,
+        closeOnBackdrop: true,
+        backdropEl: scrimEl,
+        onClose: () => {
+          if (store.getState().mobileDrawerOpen) {
+            store.setMobileDrawerOpen(false);
+          }
+          if (!unsubscribeStore) {
+            render();
+          }
+        },
+      });
+    } else if (overlays?.has?.(SIDEBAR_DRAWER_OVERLAY_ID)) {
+      overlays.unregister(SIDEBAR_DRAWER_OVERLAY_ID);
+    }
+    emitStateChange();
+  }
+
+  function toggleCollapse(nextCollapsed) {
+    const current = Boolean(store.getState().sidebarCollapsed);
+    const target = nextCollapsed !== undefined ? Boolean(nextCollapsed) : !current;
+    store.setSidebarCollapsed(target);
+    render();
+    emitStateChange();
+    return target;
+  }
+
+  async function loadConversations({ force = false, query } = {}) {
+    if (destroyed) {
+      return { ok: false, items: [], pinnedItems: [], hasMore: false, nextCursor: null };
+    }
+    const state = store.getState();
+    const resolvedQuery = query !== undefined ? String(query ?? "") : String(state.conversationsQuery ?? "");
+    if (query !== undefined && resolvedQuery !== state.conversationsQuery) {
+      store.setConversationsQuery(resolvedQuery);
+    }
+
+    const seq = ++listRequestSeq;
+    paginationSeq += 1;
+    inFlightPagination = false;
+    loadingMore = false;
+    listError = null;
+    paginationError = null;
+    store.setConversationsLoading(true, null);
+    render();
+
+    try {
+      const res = await api.listConversations({
+        cursor: "",
+        limit: resolvedLimit,
+        q: resolvedQuery,
+        ...(force ? { force: true } : {}),
+      });
+      if (destroyed || seq !== listRequestSeq) {
+        return { ok: false, stale: true, items: [], pinnedItems: [], hasMore: false, nextCursor: null };
+      }
+
+      if (Array.isArray(res?.ownedCids)) {
+        store.syncOwnedCids?.(res.ownedCids);
+      }
+
+      const rawPinned = Array.isArray(res?.pinnedItems) ? res.pinnedItems : [];
+      const rawItems = Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res?.conversations)
+          ? res.conversations
+          : [];
+      const partitioned = partitionConversations(rawPinned, rawItems, { query: "" });
+      const nextCursor = res?.nextCursor ? String(res.nextCursor) : null;
+      const hasMore = Boolean(res?.hasMore && nextCursor);
+
+      store.setConversations({
+        items: partitioned.recent,
+        pinnedItems: partitioned.pinned,
+        nextCursor,
+        hasMore,
+        append: false,
+      });
+      store.setConversationsLoading(false, null);
+      listError = null;
+      paginationError = null;
+      lastFailedMode = "";
+      render();
+      emitStateChange();
+
+      return {
+        ok: true,
+        items: partitioned.recent,
+        pinnedItems: partitioned.pinned,
+        hasMore,
+        nextCursor,
+      };
+    } catch (err) {
+      if (destroyed || seq !== listRequestSeq) {
+        return { ok: false, stale: true, items: [], pinnedItems: [], hasMore: false, nextCursor: null };
+      }
+      const translated = translateSidebarError(err, "list");
+      listError = translated;
+      paginationError = translated;
+      lastFailedMode = "initial";
+      // 保留既有列表与置顶分区，绝不清空已展示会话
+      store.setConversationsLoading(false, translated);
+      render();
+      emitStateChange();
+      return {
+        ok: false,
+        items: cloneList(store.getState().conversations),
+        pinnedItems: cloneList(store.getState().pinnedConversations),
+        hasMore: Boolean(store.getState().conversationsHasMore),
+        nextCursor: store.getState().conversationsCursor ?? null,
+        error: translated,
+      };
+    }
+  }
+
+  async function loadMoreConversations() {
+    if (destroyed) {
+      return { ok: false, appended: 0, hasMore: false, nextCursor: null };
+    }
+    const state = store.getState();
+    const cursor = normalizeText(state.conversationsCursor);
+    if (!state.conversationsHasMore || !cursor) {
+      return {
+        ok: true,
+        appended: 0,
+        hasMore: false,
+        nextCursor: null,
+      };
+    }
+    if (inFlightPagination) {
+      return {
+        ok: false,
+        busy: true,
+        appended: 0,
+        hasMore: Boolean(state.conversationsHasMore),
+        nextCursor: cursor,
+      };
+    }
+
+    const seq = listRequestSeq;
+    const pSeq = ++paginationSeq;
+    inFlightPagination = true;
+    loadingMore = true;
+    paginationError = null;
+    render();
+
+    const prevCount = state.conversations.length;
+    const prevPinned = cloneList(state.pinnedConversations);
+    const prevPinnedCount = prevPinned.length;
+    const prevQuery = String(state.conversationsQuery ?? "");
+
+    try {
+      const res = await api.listConversations({
+        cursor,
+        limit: resolvedLimit,
+        q: prevQuery,
+      });
+
+      if (destroyed || seq !== listRequestSeq || pSeq !== paginationSeq) {
+        return { ok: false, stale: true, appended: 0, hasMore: false, nextCursor: null };
+      }
+
+      if (Array.isArray(res?.ownedCids)) {
+        store.syncOwnedCids?.(res.ownedCids);
+      }
+
+      const livePinned = cloneList(store.getState().pinnedConversations);
+      const pinnedIdSet = new Set(livePinned.map((p) => p.cid));
+      const respPinnedRaw = Array.isArray(res?.pinnedItems) ? res.pinnedItems : [];
+      const respPinned = [];
+      for (const raw of respPinnedRaw) {
+        const norm = normalizeConversationItem(raw, true);
+        if (norm && !pinnedIdSet.has(norm.cid)) {
+          respPinned.push({ ...norm, pinned: true });
+          pinnedIdSet.add(norm.cid);
+        }
+      }
+
+      const rawIncoming = Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res?.conversations)
+          ? res.conversations
+          : [];
+      const cleanIncoming = [];
+      for (const raw of rawIncoming) {
+        const norm = normalizeConversationItem(raw, false);
+        if (!norm) continue;
+        if (pinnedIdSet.has(norm.cid)) continue;
+        if (norm.pinned) {
+          respPinned.push({ ...norm, pinned: true });
+          pinnedIdSet.add(norm.cid);
+        } else {
+          cleanIncoming.push({ ...norm, pinned: false });
+        }
+      }
+
+      const nextCursor = res?.nextCursor ? String(res.nextCursor) : null;
+      const hasMore = Boolean(res?.hasMore && nextCursor);
+
+      // 防止 app-store setConversations(pinnedItems: []) 意外清空已有置顶区
+      const shouldUpdatePinned = respPinned.length > 0;
+      const mergedPinned = shouldUpdatePinned
+        ? partitionConversations([...livePinned, ...respPinned], [], { query: "" }).pinned
+        : undefined;
+
+      store.setConversations({
+        items: cleanIncoming,
+        pinnedItems: mergedPinned,
+        nextCursor,
+        hasMore,
+        append: true,
+      });
+
+      paginationError = null;
+      listError = null;
+      lastFailedMode = "";
+      inFlightPagination = false;
+      loadingMore = false;
+
+      const latestState = store.getState();
+      const appended =
+        Math.max(0, latestState.conversations.length - prevCount) +
+        Math.max(0, latestState.pinnedConversations.length - prevPinnedCount);
+      render();
+      emitStateChange();
+
+      return {
+        ok: true,
+        appended,
+        hasMore,
+        nextCursor,
+      };
+    } catch (err) {
+      if (destroyed || seq !== listRequestSeq || pSeq !== paginationSeq) {
+        return { ok: false, stale: true, appended: 0, hasMore: false, nextCursor: null };
+      }
+      inFlightPagination = false;
+      loadingMore = false;
+      const translated = translateSidebarError(err, "pagination");
+      paginationError = translated;
+      lastFailedMode = "more";
+      // 100% 保留既有 conversations、pinnedConversations、conversationsCursor 与 conversationsHasMore
+      render();
+      emitStateChange();
+      return {
+        ok: false,
+        appended: 0,
+        hasMore: Boolean(store.getState().conversationsHasMore),
+        nextCursor: store.getState().conversationsCursor ?? null,
+        error: translated,
+      };
+    }
+  }
+
+  async function retryLoadMore() {
+    if (lastFailedMode === "initial") {
+      return loadConversations({ force: true });
+    }
+    if (store.getState().conversationsCursor && store.getState().conversationsHasMore) {
+      return loadMoreConversations();
+    }
+    return loadConversations({ force: true });
+  }
+
+  async function setSearchQuery(query, { immediate = false } = {}) {
+    const nextQuery = String(query ?? "");
+    store.setConversationsQuery(nextQuery);
+    clearSearchTimer(true);
+    if (!unsubscribeStore) {
+      render();
+    }
+    emitStateChange();
+
+    if (destroyed) return;
+    if (immediate || resolvedDebounce === 0) {
+      await loadConversations({ query: nextQuery });
+      return;
+    }
+
+    await new Promise((resolve) => {
+      pendingSearchResolve = resolve;
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        const finish = pendingSearchResolve;
+        pendingSearchResolve = null;
+        void loadConversations({ query: nextQuery }).then(
+          (res) => finish?.(res),
+          () => finish?.({ ok: false }),
+        );
+      }, resolvedDebounce);
+      searchTimer.unref?.();
+    });
+  }
+
+  async function startNewChat() {
+    closeConversationMenu();
+    closeSettingsMenu();
+    closeRenameModal();
+    notifyBeforeLeave("new_chat");
+
+    const state = store.getState();
+    if (state.isTemporary || activeTempId) {
+      await disposeActiveTempChat({ reason: "new_chat" });
+    }
+
+    store.setActiveGem(null);
+    store.startNewConversation({ temporary: false });
+    closeMobileDrawerInternal();
+    try {
+      onNewChat?.({ temporary: false, tempId: null });
+    } catch {
+      // 忽略回调异常
+    }
+    render();
+    emitStateChange();
+  }
+
+  async function enterTempChat(tempId = "") {
+    closeConversationMenu();
+    closeSettingsMenu();
+    closeRenameModal();
+    notifyBeforeLeave("enter_temp_chat");
+
+    const state = store.getState();
+    if (state.isTemporary || activeTempId) {
+      await disposeActiveTempChat({ reason: "replace_temp_chat" });
+    }
+
+    const nextTempId = normalizeText(tempId) || generateTempChatId();
+    activeTempId = nextTempId;
+    disposedTempIds.delete(nextTempId);
+    drafts?.markTemporary?.(nextTempId);
+
+    store.setActiveGem(null);
+    store.startNewConversation({ temporary: true, tempId: nextTempId });
+    prevStoreIsTemporary = true;
+    prevStoreTempId = nextTempId;
+    closeMobileDrawerInternal();
+
+    try {
+      onNewChat?.({ temporary: true, tempId: nextTempId });
+    } catch {
+      // 忽略回调异常
+    }
+    render();
+    emitStateChange();
+    return { tempId: nextTempId };
+  }
+
+  async function exitTempChat({ reason = "banner_close", useBeacon = false } = {}) {
+    const disposed = await disposeActiveTempChat({ reason, useBeacon });
+    store.startNewConversation({ temporary: false });
+    prevStoreIsTemporary = false;
+    prevStoreTempId = "";
+    render();
+    emitStateChange();
+    return disposed;
+  }
+
+  async function selectConversation(cid) {
+    const targetCid = normalizeText(cid);
+    if (!targetCid) return;
+    closeConversationMenu();
+    closeSettingsMenu();
+    closeRenameModal();
+    notifyBeforeLeave("select_conversation");
+
+    const state = store.getState();
+    if (state.isTemporary || activeTempId) {
+      await disposeActiveTempChat({ reason: "select_conversation" });
+    }
+
+    const item =
+      state.pinnedConversations.find((c) => c.cid === targetCid) ||
+      state.conversations.find((c) => c.cid === targetCid) ||
+      null;
+
+    store.setView("chat");
+    store.setActiveConversation(targetCid, { isTemporary: false });
+    closeMobileDrawerInternal();
+
+    if (typeof onSelectConversation === "function") {
+      await onSelectConversation({ cid: targetCid, item });
+    }
+    render();
+    emitStateChange();
+  }
+
+  async function navigateToView(navKeyOrView, params = {}) {
+    const state = store.getState();
+    const targetView = resolveNavTargetView(navKeyOrView);
+
+    if (targetView === "admin" && !isAdminRole(state.user)) {
+      return {
+        allowed: false,
+        view: state.view,
+      };
+    }
+
+    closeConversationMenu();
+    closeSettingsMenu();
+    closeRenameModal();
+    notifyBeforeLeave("navigate_view");
+
+    if (state.isTemporary || activeTempId) {
+      await disposeActiveTempChat({ reason: "navigate_view" });
+      if (store.getState().isTemporary || store.getState().tempId) {
+        store.setActiveConversation("", { isTemporary: false, tempId: null });
+      }
+      prevStoreIsTemporary = false;
+      prevStoreTempId = "";
+      activeTempId = "";
+    }
+
+    store.setView(targetView, params && typeof params === "object" ? params : {});
+    closeMobileDrawerInternal();
+
+    try {
+      onNavigateView?.({
+        view: targetView,
+        navKey: normalizeText(navKeyOrView),
+        params: params && typeof params === "object" ? { ...params } : {},
+      });
+    } catch {
+      // 忽略回调异常
+    }
+
+    render();
+    emitStateChange();
+    return {
+      allowed: true,
+      view: targetView,
+    };
+  }
+
+  function findConversationByCid(cid) {
+    const state = store.getState();
+    const pinnedMatch = state.pinnedConversations.find((c) => c.cid === cid);
+    if (pinnedMatch) return { item: pinnedMatch, isPinned: true };
+    const recentMatch = state.conversations.find((c) => c.cid === cid);
+    if (recentMatch) return { item: recentMatch, isPinned: false };
+    return { item: null, isPinned: false };
+  }
+
+  function insertAtIndex(list, item, index) {
+    const copy = cloneList(list);
+    const pos = Number.isInteger(index) && index >= 0 ? Math.min(index, copy.length) : 0;
+    copy.splice(pos, 0, { ...item });
+    return copy;
+  }
+
+  async function renameConversation(cid, nextTitle) {
+    const targetCid = normalizeText(cid);
+    const trimmed = normalizeText(nextTitle);
+    if (!targetCid || !trimmed) {
+      return { ok: false, error: { message: "标题不能为空" } };
+    }
+    if (pendingItemIds.has(targetCid)) {
+      return { ok: false, busy: true };
+    }
+
+    const found = findConversationByCid(targetCid);
+    if (!found.item) {
+      return { ok: false, error: { message: "未找到对应对话" } };
+    }
+    if (found.item.title === trimmed) {
+      closeRenameModal();
+      return { ok: true };
+    }
+
+    const prevTitle = found.item.title;
+    const liveBefore = store.getState();
+    pendingItemIds.add(targetCid);
+    const nextPinned = cloneList(liveBefore.pinnedConversations).map((c) =>
+      c.cid === targetCid ? { ...c, title: trimmed } : c,
+    );
+    const nextRecent = cloneList(liveBefore.conversations).map((c) =>
+      c.cid === targetCid ? { ...c, title: trimmed } : c,
+    );
+    store.setConversations({ items: nextRecent, pinnedItems: nextPinned, append: false });
+    closeRenameModal();
+    render();
+
+    try {
+      await api.renameConversation(targetCid, trimmed);
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      emitStateChange();
+      return { ok: true };
+    } catch (err) {
+      // 条目级原子回滚：仅还原目标会话标题，保留并发修改的其他会话
+      const liveNow = store.getState();
+      const restoredPinned = cloneList(liveNow.pinnedConversations).map((c) =>
+        c.cid === targetCid ? { ...c, title: prevTitle } : c,
+      );
+      const restoredRecent = cloneList(liveNow.conversations).map((c) =>
+        c.cid === targetCid ? { ...c, title: prevTitle } : c,
+      );
+      store.setConversations({ items: restoredRecent, pinnedItems: restoredPinned, append: false });
+      const translated = translateSidebarError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, rolledBack: true, error: translated };
+    } finally {
+      pendingItemIds.delete(targetCid);
+    }
+  }
+
+  async function togglePinConversation(cid) {
+    const targetCid = normalizeText(cid);
+    if (!targetCid) return { ok: false };
+    if (pendingItemIds.has(targetCid)) return { ok: false, busy: true };
+
+    const found = findConversationByCid(targetCid);
+    if (!found.item) return { ok: false };
+
+    const wasPinned = found.isPinned;
+    const nextPinnedFlag = !wasPinned;
+    const state = store.getState();
+    const prevPinned = cloneList(state.pinnedConversations);
+    const prevRecent = cloneList(state.conversations);
+    const prevIndex = wasPinned
+      ? prevPinned.findIndex((c) => c.cid === targetCid)
+      : prevRecent.findIndex((c) => c.cid === targetCid);
+    const prevItem = { ...found.item, pinned: wasPinned };
+
+    let nextPinnedList;
+    let nextRecentList;
+    if (nextPinnedFlag) {
+      nextRecentList = prevRecent.filter((c) => c.cid !== targetCid);
+      nextPinnedList = [{ ...found.item, pinned: true }, ...prevPinned.filter((c) => c.cid !== targetCid)];
+    } else {
+      nextPinnedList = prevPinned.filter((c) => c.cid !== targetCid);
+      nextRecentList = [{ ...found.item, pinned: false }, ...prevRecent.filter((c) => c.cid !== targetCid)];
+    }
+
+    pendingItemIds.add(targetCid);
+    closeConversationMenu();
+    store.setConversations({ items: nextRecentList, pinnedItems: nextPinnedList, append: false });
+    render();
+
+    try {
+      await api.pinConversation(targetCid, nextPinnedFlag);
+      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
+      emitStateChange();
+      return { ok: true, pinned: nextPinnedFlag };
+    } catch (err) {
+      // 条目级原子回滚：仅将目标会话移回原分区原位次，不覆盖并发成功写操作
+      const liveNow = store.getState();
+      const curPinned = cloneList(liveNow.pinnedConversations).filter((c) => c.cid !== targetCid);
+      const curRecent = cloneList(liveNow.conversations).filter((c) => c.cid !== targetCid);
+      const restoredPinned = wasPinned ? insertAtIndex(curPinned, prevItem, prevIndex) : curPinned;
+      const restoredRecent = wasPinned ? curRecent : insertAtIndex(curRecent, prevItem, prevIndex);
+      store.setConversations({ items: restoredRecent, pinnedItems: restoredPinned, append: false });
+      const translated = translateSidebarError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, pinned: wasPinned, rolledBack: true, error: translated };
+    } finally {
+      pendingItemIds.delete(targetCid);
+    }
+  }
+
+  async function deleteConversation(cid) {
+    const targetCid = normalizeText(cid);
+    if (!targetCid) return { confirmed: false, ok: false };
+    if (pendingItemIds.has(targetCid)) return { confirmed: false, ok: false, busy: true };
+
+    closeConversationMenu();
+    pendingItemIds.add(targetCid);
+
+    let confirmed = false;
+    try {
+      confirmed = Boolean(await overlays.confirmHighRiskAction("deleteConversation"));
+    } catch {
+      confirmed = false;
+    }
+
+    if (!confirmed) {
+      pendingItemIds.delete(targetCid);
+      return { confirmed: false, ok: false };
+    }
+
+    const liveBefore = store.getState();
+    const liveFound = findConversationByCid(targetCid);
+    const wasPinned = liveFound.isPinned;
+    const prevIndex = wasPinned
+      ? liveBefore.pinnedConversations.findIndex((c) => c.cid === targetCid)
+      : liveBefore.conversations.findIndex((c) => c.cid === targetCid);
+    const prevItem = liveFound.item ? { ...liveFound.item, pinned: wasPinned } : null;
+
+    const nextPinned = cloneList(liveBefore.pinnedConversations).filter((c) => c.cid !== targetCid);
+    const nextRecent = cloneList(liveBefore.conversations).filter((c) => c.cid !== targetCid);
+    store.setConversations({ items: nextRecent, pinnedItems: nextPinned, append: false });
+    render();
+
+    try {
+      await api.deleteConversation(targetCid);
+      store.removeOwnedCid?.(targetCid);
+      drafts?.discardDraft?.(targetCid);
+      const latestState = store.getState();
+      if (latestState.cid === targetCid && !latestState.isTemporary) {
+        if (latestState.view === "chat") {
+          store.startNewConversation({ temporary: false });
+        } else {
+          store.setActiveConversation("", { isTemporary: false, tempId: null });
+        }
+      }
+      overlays?.toast?.(UI_COPY.confirmToast.conversationDeleted, { type: "success" });
+      render();
+      emitStateChange();
+      return { confirmed: true, ok: true };
+    } catch (err) {
+      // 条目级原子回滚：仅还原被删除的目标会话，保留并发变更的其他会话
+      if (prevItem) {
+        const liveNow = store.getState();
+        const curPinned = cloneList(liveNow.pinnedConversations);
+        const curRecent = cloneList(liveNow.conversations);
+        const alreadyExists =
+          curPinned.some((c) => c.cid === targetCid) || curRecent.some((c) => c.cid === targetCid);
+        if (!alreadyExists) {
+          const restoredPinned = wasPinned ? insertAtIndex(curPinned, prevItem, prevIndex) : curPinned;
+          const restoredRecent = wasPinned ? curRecent : insertAtIndex(curRecent, prevItem, prevIndex);
+          store.setConversations({ items: restoredRecent, pinnedItems: restoredPinned, append: false });
+        }
+      }
+      const translated = translateSidebarError(err, "mutation");
+      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      render();
+      emitStateChange();
+      return { confirmed: true, ok: false, rolledBack: true, error: translated };
+    } finally {
+      pendingItemIds.delete(targetCid);
+    }
+  }
+
+  function openConversationMenu(cid, anchorEl = null) {
+    const targetCid = normalizeText(cid);
+    if (!targetCid) return;
+    if (openMenuCid === targetCid && overlays?.has?.(SIDEBAR_ITEM_MENU_OVERLAY_ID)) {
+      closeConversationMenu();
+      return;
+    }
+
+    closeConversationMenu();
+    closeSettingsMenu();
+
+    const found = findConversationByCid(targetCid);
+    if (!found.item) return;
+    openMenuCid = targetCid;
+
+    let backdropEl = null;
+    if (doc && typeof doc.createElement === "function") {
+      const wrap = doc.createElement("div");
+      wrap.className = "gem-ws-popover-backdrop";
+      wrap.setAttribute("data-overlay-backdrop", SIDEBAR_ITEM_MENU_OVERLAY_ID);
+      wrap.setAttribute("data-sidebar-menu-cid", targetCid);
+
+      const menu = doc.createElement("div");
+      menu.className = "gem-ws-popover gem-ws-conv-menu";
+      menu.setAttribute("role", "menu");
+      menu.setAttribute("data-menu-cid", targetCid);
+
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
+        const rect = anchorEl.getBoundingClientRect();
+        if (rect && Number.isFinite(rect.bottom)) {
+          const vw = Number(win?.innerWidth) || 1280;
+          const vh = Number(win?.innerHeight) || 800;
+          const preferredLeft = Math.round((rect.right || rect.left || 0) - 176);
+          const clampedLeft = Math.max(12, Math.min(vw - 188, preferredLeft));
+          const top =
+            rect.bottom + 150 > vh
+              ? Math.max(12, Math.round(rect.top - 142))
+              : Math.round(rect.bottom + 4);
+          menu.style.top = `${top}px`;
+          menu.style.left = `${clampedLeft}px`;
+        }
+      }
+
+      const actions = [
+        {
+          action: "rename",
+          label: UI_COPY.nav.rename,
+          icon: Icons.pencil,
+          danger: false,
+          onClick: () => {
+            closeConversationMenu();
+            openRenameModal(targetCid);
+          },
+        },
+        {
+          action: found.isPinned ? "unpin" : "pin",
+          label: found.isPinned ? UI_COPY.nav.unpin : UI_COPY.nav.pin,
+          icon: Icons.pin,
+          danger: false,
+          onClick: () => {
+            void togglePinConversation(targetCid);
+          },
+        },
+        {
+          action: "delete",
+          label: UI_COPY.nav.deleteChat,
+          icon: Icons.trash,
+          danger: true,
+          onClick: () => {
+            void deleteConversation(targetCid);
+          },
+        },
+      ];
+
+      for (const act of actions) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = act.danger
+          ? "gem-ws-popover-item gem-ws-popover-item--danger"
+          : "gem-ws-popover-item";
+        btn.setAttribute("role", "menuitem");
+        btn.setAttribute("data-menu-action", act.action);
+
+        const iconSpan = doc.createElement("span");
+        iconSpan.className = "gem-ws-icon";
+        setIconHtml(iconSpan, act.icon);
+        const labelSpan = doc.createElement("span");
+        labelSpan.textContent = act.label;
+
+        btn.appendChild(iconSpan);
+        btn.appendChild(labelSpan);
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          act.onClick();
+        });
+        menu.appendChild(btn);
+      }
+
+      wrap.appendChild(menu);
+      const host = doc.body || containerEl;
+      host?.appendChild?.(wrap);
+      activePopoverEl = wrap;
+      backdropEl = wrap;
+    }
+
+    overlays?.register?.({
+      id: SIDEBAR_ITEM_MENU_OVERLAY_ID,
+      type: OVERLAY_TYPES.POPOVER,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      meta: { cid: targetCid },
+      onClose: () => {
+        openMenuCid = "";
+        if (activePopoverEl) {
+          activePopoverEl.remove?.();
+          activePopoverEl = null;
+        }
+      },
+    });
+  }
+
+  function openRenameModal(cid) {
+    const targetCid = normalizeText(cid);
+    if (!targetCid) return;
+    const found = findConversationByCid(targetCid);
+    if (!found.item) return;
+
+    closeRenameModal();
+    renameTargetCid = targetCid;
+
+    let backdropEl = null;
+    if (doc && typeof doc.createElement === "function") {
+      const backdrop = doc.createElement("div");
+      backdrop.className = "gem-ws-modal-backdrop";
+      backdrop.setAttribute("data-overlay-backdrop", SIDEBAR_RENAME_MODAL_OVERLAY_ID);
+      backdrop.setAttribute("data-rename-modal-cid", targetCid);
+
+      const card = doc.createElement("div");
+      card.className = "gem-ws-modal-card gem-ws-modal-card--sm";
+      card.setAttribute("role", "dialog");
+      card.setAttribute("aria-modal", "true");
+
+      const header = doc.createElement("div");
+      header.className = "gem-ws-modal-header";
+      const titleEl = doc.createElement("h3");
+      titleEl.className = "gem-ws-modal-title";
+      titleEl.textContent = UI_COPY.nav.rename;
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "gem-ws-icon-btn";
+      closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
+      setIconHtml(closeBtn, Icons.close);
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeRenameModal();
+      });
+      header.appendChild(titleEl);
+      header.appendChild(closeBtn);
+
+      const form = doc.createElement("form");
+      form.className = "gem-ws-modal-form";
+
+      const input = doc.createElement("input");
+      input.type = "text";
+      input.className = "gem-ws-input";
+      input.name = "title";
+      input.value = found.item.title || "";
+      input.setAttribute("maxlength", "180");
+      input.setAttribute("data-rename-input", "true");
+
+      const footer = doc.createElement("div");
+      footer.className = "gem-ws-modal-footer";
+
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      cancelBtn.textContent = UI_COPY.confirmToast.cancel;
+      cancelBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeRenameModal();
+      });
+
+      const saveBtn = doc.createElement("button");
+      saveBtn.type = "submit";
+      saveBtn.className = "gem-ws-btn gem-ws-btn--primary";
+      saveBtn.textContent = UI_COPY.workspace.save;
+
+      footer.appendChild(cancelBtn);
+      footer.appendChild(saveBtn);
+      form.appendChild(input);
+      form.appendChild(footer);
+
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault?.();
+        void renameConversation(targetCid, input.value);
+      });
+
+      card.appendChild(header);
+      card.appendChild(form);
+      backdrop.appendChild(card);
+      const host = doc.body || containerEl;
+      host?.appendChild?.(backdrop);
+      activeRenameBackdropEl = backdrop;
+      backdropEl = backdrop;
+      input.focus?.();
+    }
+
+    overlays?.register?.({
+      id: SIDEBAR_RENAME_MODAL_OVERLAY_ID,
+      type: OVERLAY_TYPES.MODAL,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      meta: { cid: targetCid },
+      onClose: () => {
+        renameTargetCid = "";
+        if (activeRenameBackdropEl) {
+          activeRenameBackdropEl.remove?.();
+          activeRenameBackdropEl = null;
+        }
+      },
+    });
+  }
+
+  function setThemeMode(mode) {
+    const target = THEME_MODES.includes(mode) ? mode : "system";
+    const resolved = store.setThemeMode(target);
+    render();
+    emitStateChange();
+    return resolved;
+  }
+
+  function openSettingsMenu(anchorEl = null) {
+    if (settingsMenuOpen && overlays?.has?.(SIDEBAR_SETTINGS_MENU_OVERLAY_ID)) {
+      closeSettingsMenu();
+      return;
+    }
+    closeConversationMenu();
+    closeSettingsMenu();
+    settingsMenuOpen = true;
+
+    let backdropEl = null;
+    if (doc && typeof doc.createElement === "function") {
+      const wrap = doc.createElement("div");
+      wrap.className = "gem-ws-popover-backdrop";
+      wrap.setAttribute("data-overlay-backdrop", SIDEBAR_SETTINGS_MENU_OVERLAY_ID);
+
+      const menu = doc.createElement("div");
+      menu.className = "gem-ws-popover gem-ws-settings-menu";
+      menu.setAttribute("role", "menu");
+
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
+        const rect = anchorEl.getBoundingClientRect();
+        if (rect && Number.isFinite(rect.top)) {
+          const vw = Number(win?.innerWidth) || 1280;
+          const vh = Number(win?.innerHeight) || 800;
+          if (rect.top < vh * 0.45) {
+            menu.style.top = `${Math.round((rect.bottom || rect.top) + 6)}px`;
+            menu.style.bottom = "auto";
+            menu.style.left = `${Math.max(12, Math.min(vw - 212, Math.round((rect.right || rect.left) - 200)))}px`;
+          } else {
+            menu.style.bottom = `${Math.max(12, Math.round(vh - rect.top + 6))}px`;
+            menu.style.left = `${Math.max(12, Math.min(vw - 212, Math.round(rect.left)))}px`;
+          }
+        }
+      }
+
+      const currentState = store.getState();
+      const currentTheme = currentState.themeMode;
+
+      const quickNavSpecs = [
+        ...(isAdminRole(currentState.user)
+          ? [{ key: "admin", label: UI_COPY.nav.adminConsole, icon: Icons.shield }]
+          : []),
+      ];
+      for (const qItem of quickNavSpecs) {
+        const navBtn = doc.createElement("button");
+        navBtn.type = "button";
+        navBtn.className = "gem-ws-popover-item";
+        navBtn.setAttribute("role", "menuitem");
+        const navIco = doc.createElement("span");
+        navIco.className = "gem-ws-icon";
+        setIconHtml(navIco, qItem.icon);
+        const navTxt = doc.createElement("span");
+        navTxt.textContent = qItem.label;
+        navBtn.appendChild(navIco);
+        navBtn.appendChild(navTxt);
+        navBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          closeSettingsMenu();
+          void navigateToView(qItem.key);
+        });
+        menu.appendChild(navBtn);
+      }
+      if (quickNavSpecs.length > 0) {
+        const topSep = doc.createElement("div");
+        topSep.className = "gem-ws-popover-sep";
+        menu.appendChild(topSep);
+      }
+
+      for (const opt of SIDEBAR_THEME_OPTIONS) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className =
+          currentTheme === opt.mode
+            ? "gem-ws-popover-item is-active"
+            : "gem-ws-popover-item";
+        btn.setAttribute("role", "menuitemradio");
+        btn.setAttribute("aria-checked", currentTheme === opt.mode ? "true" : "false");
+        btn.setAttribute("data-theme-mode", opt.mode);
+
+        const iconSpan = doc.createElement("span");
+        iconSpan.className = "gem-ws-icon";
+        setIconHtml(iconSpan, currentTheme === opt.mode ? Icons.check : Icons.sunMoon);
+        const textSpan = doc.createElement("span");
+        textSpan.textContent = opt.label;
+        btn.appendChild(iconSpan);
+        btn.appendChild(textSpan);
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          setThemeMode(opt.mode);
+          closeSettingsMenu();
+        });
+        menu.appendChild(btn);
+      }
+
+      const sep = doc.createElement("div");
+      sep.className = "gem-ws-popover-sep";
+      menu.appendChild(sep);
+
+      const logoutBtn = doc.createElement("button");
+      logoutBtn.type = "button";
+      logoutBtn.className = "gem-ws-popover-item gem-ws-popover-item--danger";
+      logoutBtn.setAttribute("role", "menuitem");
+      logoutBtn.setAttribute("data-sidebar-action", "logout");
+      const logoutIcon = doc.createElement("span");
+      logoutIcon.className = "gem-ws-icon";
+      setIconHtml(logoutIcon, Icons.logout);
+      const logoutLabel = doc.createElement("span");
+      logoutLabel.textContent = UI_COPY.nav.logout;
+      logoutBtn.appendChild(logoutIcon);
+      logoutBtn.appendChild(logoutLabel);
+      logoutBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeSettingsMenu();
+        void logout();
+      });
+      menu.appendChild(logoutBtn);
+
+      wrap.appendChild(menu);
+      const host = doc.body || containerEl;
+      host?.appendChild?.(wrap);
+      activeSettingsPopoverEl = wrap;
+      backdropEl = wrap;
+    }
+
+    overlays?.register?.({
+      id: SIDEBAR_SETTINGS_MENU_OVERLAY_ID,
+      type: OVERLAY_TYPES.POPOVER,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      onClose: () => {
+        settingsMenuOpen = false;
+        if (activeSettingsPopoverEl) {
+          activeSettingsPopoverEl.remove?.();
+          activeSettingsPopoverEl = null;
+        }
+      },
+    });
+  }
+
+  async function logout() {
+    closeConversationMenu();
+    closeSettingsMenu();
+    closeRenameModal();
+    closeMobileDrawerInternal();
+
+    if (store.getState().isTemporary || activeTempId) {
+      await disposeActiveTempChat({ reason: "logout" });
+    }
+    try {
+      await api.logout();
+    } catch {
+      // 退出登录网络失败仍安全清理本地会话
+    }
+    drafts?.clearAllDrafts?.();
+    store.clearSession();
+    try {
+      onLogout?.();
+    } catch {
+      // 忽略回调异常
+    }
+    render();
+    emitStateChange();
+    return { ok: true };
+  }
+
+  function handleWindowResize() {
+    if (destroyed) return;
+    const width = Number(win?.innerWidth) || 0;
+    if (width >= 960 && store.getState().mobileDrawerOpen) {
+      closeMobileDrawerInternal();
+      render();
+    }
+  }
+
+  function handlePageHide() {
+    const state = store.getState();
+    const targetTempId = normalizeText(
+      activeTempId || (state.isTemporary ? state.tempId || state.cid : ""),
+    );
+    if (targetTempId) {
+      void disposeActiveTempChat({
+        tempId: targetTempId,
+        reason: "pagehide",
+        useBeacon: true,
+      });
+    }
+  }
+
+  function renderTempBanner(targetHost = null) {
+    const host = targetHost || bannerHostEl || inlineBannerHostEl;
+    if (!host || !doc || typeof doc.createElement !== "function") return null;
+    host.innerHTML = "";
+
+    const state = store.getState();
+    if (!state.isTemporary || state.view !== "chat") {
+      host.hidden = true;
+      return null;
+    }
+
+    host.hidden = false;
+    const banner = doc.createElement("div");
+    banner.className = "gem-ws-temp-banner";
+    banner.setAttribute("role", "status");
+    banner.setAttribute("data-temp-chat-banner", "true");
+    banner.setAttribute("data-temp-id", state.tempId || activeTempId || "");
+
+    const left = doc.createElement("div");
+    left.className = "gem-ws-temp-banner-main";
+
+    const badgeIcon = doc.createElement("span");
+    badgeIcon.className = "gem-ws-temp-banner-icon";
+    setIconHtml(badgeIcon, Icons.tempChat);
+
+    const textEl = doc.createElement("span");
+    textEl.className = "gem-ws-temp-banner-text";
+    textEl.textContent = UI_COPY.emptyStates.tempChatBanner;
+
+    left.appendChild(badgeIcon);
+    left.appendChild(textEl);
+
+    const closeBtn = doc.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "gem-ws-temp-banner-close";
+    closeBtn.setAttribute("data-temp-banner-close", "true");
+    closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
+    const closeLabel = doc.createElement("span");
+    closeLabel.textContent = UI_COPY.workspace.close;
+    const closeIcon = doc.createElement("span");
+    closeIcon.className = "gem-ws-icon";
+    setIconHtml(closeIcon, Icons.close);
+    closeBtn.appendChild(closeLabel);
+    closeBtn.appendChild(closeIcon);
+    closeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      void exitTempChat({ reason: "banner_close" });
+    });
+
+    banner.appendChild(left);
+    banner.appendChild(closeBtn);
+    host.appendChild(banner);
+    return banner;
+  }
+
+  function renderConversationRow(item, isPinned, activeCid) {
+    const row = doc.createElement("div");
+    const isActive = !store.getState().isTemporary && store.getState().view === "chat" && activeCid === item.cid;
+    row.className = isActive ? "gem-ws-conv-item is-active" : "gem-ws-conv-item";
+    row.setAttribute("data-cid", item.cid);
+    row.setAttribute("data-pinned", isPinned ? "true" : "false");
+
+    const selectBtn = doc.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "gem-ws-conv-select";
+    selectBtn.setAttribute("data-conv-select", item.cid);
+    selectBtn.setAttribute("title", item.title);
+
+    if (isPinned) {
+      const pinIcon = doc.createElement("span");
+      pinIcon.className = "gem-ws-conv-pin-badge";
+      setIconHtml(pinIcon, Icons.pin);
+      selectBtn.appendChild(pinIcon);
+    }
+
+    const titleSpan = doc.createElement("span");
+    titleSpan.className = "gem-ws-conv-title";
+    titleSpan.textContent = item.title;
+    selectBtn.appendChild(titleSpan);
+    selectBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      void selectConversation(item.cid);
+    });
+
+    row.appendChild(selectBtn);
+
+    if (item.pendingConfirmation) {
+      const flagBadge = doc.createElement("span");
+      flagBadge.className = "gem-ws-conv-flag-badge";
+      flagBadge.setAttribute("title", "等待确认执行");
+      setIconHtml(
+        flagBadge,
+        `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4v17"/><path d="M5 4h11l-2.2 4.5L16 13H5"/></svg>`,
+      );
+      row.appendChild(flagBadge);
+    } else if (item.isGenerating) {
+      const spinBadge = doc.createElement("span");
+      spinBadge.className = "gem-ws-conv-spin-badge";
+      setIconHtml(spinBadge, Icons.spinnerRing);
+      row.appendChild(spinBadge);
+    }
+
+    const menuBtn = doc.createElement("button");
+    menuBtn.type = "button";
+    menuBtn.className = "gem-ws-conv-menu-btn";
+    menuBtn.setAttribute("aria-label", `${item.title} 操作菜单`);
+    menuBtn.setAttribute("data-conv-menu-trigger", item.cid);
+    setIconHtml(menuBtn, Icons.dotsVertical);
+    menuBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      openConversationMenu(item.cid, menuBtn);
+    });
+
+    row.appendChild(menuBtn);
+    return row;
+  }
+
+  function render() {
+    if (destroyed || !doc || typeof doc.createElement !== "function") return;
+    renderTempBanner();
+
+    if (!containerEl) return;
+    const state = store.getState();
+    const collapsed = Boolean(state.sidebarCollapsed);
+    const mobileOpen = Boolean(state.mobileDrawerOpen);
+    const visibleNav = getVisibleNavItems(state.user);
+    const partitioned = partitionConversations(
+      state.pinnedConversations,
+      state.conversations,
+      { query: state.conversationsQuery },
+    );
+
+    const prevActive = doc.activeElement;
+    const wasSearchFocused = Boolean(
+      prevActive &&
+        (prevActive === searchInputEl ||
+          prevActive.getAttribute?.("data-sidebar-search") === "true"),
+    );
+    const prevSelStart = wasSearchFocused ? prevActive.selectionStart : null;
+    const prevSelEnd = wasSearchFocused ? prevActive.selectionEnd : null;
+
+    // 持久化保留 <aside> 与遮罩节点，仅原地更新 .is-collapsed / .is-mobile-open 以确保桌面端与移动端展开/收起平滑动画
+    const shellMounted = Boolean(
+      rootEl && scrimEl && rootEl.parentNode === containerEl && scrimEl.parentNode === containerEl
+    );
+    if (!shellMounted) {
+      containerEl.innerHTML = "";
+      scrimEl = doc.createElement("div");
+      scrimEl.className = "gem-ws-sidebar-scrim";
+      scrimEl.setAttribute("data-overlay-backdrop", SIDEBAR_DRAWER_OVERLAY_ID);
+      scrimEl.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        setMobileDrawerOpen(false);
+      });
+
+      rootEl = doc.createElement("aside");
+      rootEl.className = "gem-ws-sidebar";
+      rootEl.setAttribute("aria-label", "Gemini 主导航");
+
+      containerEl.appendChild(scrimEl);
+      containerEl.appendChild(rootEl);
+    }
+
+    scrimEl.className = mobileOpen ? "gem-ws-sidebar-scrim is-open" : "gem-ws-sidebar-scrim";
+    scrimEl.setAttribute("aria-hidden", mobileOpen ? "false" : "true");
+
+    rootEl.className = [
+      "gem-ws-sidebar",
+      collapsed ? "is-collapsed" : "",
+      mobileOpen ? "is-mobile-open" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    rootEl.setAttribute("data-collapsed", collapsed ? "true" : "false");
+    rootEl.innerHTML = "";
+
+    // 顶部栏：展开态左侧 Gemini + 右侧搜索/折叠；折叠态顶部展示星标按钮（点击展开，1:1 对齐 off_desk_sidebar_collapsed.png）
+    const topBar = doc.createElement("div");
+    topBar.className = "gem-ws-sidebar-top";
+
+    const brand = doc.createElement("button");
+    brand.type = "button";
+    brand.className = "gem-ws-sidebar-brand";
+    brand.setAttribute("aria-label", collapsed ? UI_COPY.nav.expandSidebar : "Gemini");
+    brand.addEventListener("click", () => {
+      if (collapsed && !mobileOpen) {
+        toggleCollapse();
+      } else {
+        void navigateToView("chat");
+      }
+    });
+    const brandIcon = doc.createElement("span");
+    brandIcon.className = "gem-ws-brand-sparkle";
+    setIconHtml(brandIcon, geminiSparkleSvg(20));
+    const brandText = doc.createElement("span");
+    brandText.className = "gem-ws-brand-name";
+    brandText.textContent = "Gemini";
+    brand.appendChild(brandIcon);
+    brand.appendChild(brandText);
+
+    const topIcons = doc.createElement("div");
+    topIcons.className = "gem-ws-top-icons";
+
+    const searchToggleBtn = doc.createElement("button");
+    searchToggleBtn.type = "button";
+    const isSearchOpen = searchExpanded || Boolean(normalizeText(state.conversationsQuery));
+    searchToggleBtn.className = isSearchOpen
+      ? "gem-ws-icon-btn gem-ws-search-toggle-btn is-active"
+      : "gem-ws-icon-btn gem-ws-search-toggle-btn";
+    searchToggleBtn.setAttribute("aria-label", UI_COPY.nav.searchChats);
+    searchToggleBtn.setAttribute("title", UI_COPY.nav.searchChats);
+    searchToggleBtn.setAttribute("data-sidebar-action", "toggle-search");
+    setIconHtml(searchToggleBtn, Icons.search);
+    searchToggleBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      if (collapsed) {
+        store.setSidebarCollapsed(false);
+        searchExpanded = true;
+      } else {
+        searchExpanded = !searchExpanded;
+      }
+      render();
+      if (searchExpanded && searchInputEl) {
+        searchInputEl.focus?.();
+      }
+    });
+
+    const toggleBtn = doc.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "gem-ws-icon-btn gem-ws-collapse-btn";
+    const collapseLabel = collapsed ? UI_COPY.nav.expandSidebar : UI_COPY.nav.collapseSidebar;
+    toggleBtn.setAttribute("aria-label", collapseLabel);
+    toggleBtn.setAttribute("title", collapseLabel);
+    toggleBtn.setAttribute("data-sidebar-action", "toggle-collapse");
+    const desktopIco = doc.createElement("span");
+    desktopIco.className = "gem-ws-collapse-ico-desktop";
+    setIconHtml(desktopIco, Icons.sidebarToggle);
+    const mobileCloseIco = doc.createElement("span");
+    mobileCloseIco.className = "gem-ws-collapse-ico-mobile";
+    setIconHtml(mobileCloseIco, Icons.close);
+    toggleBtn.appendChild(desktopIco);
+    toggleBtn.appendChild(mobileCloseIco);
+    toggleBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      if (store.getState().mobileDrawerOpen) {
+        setMobileDrawerOpen(false);
+      } else {
+        toggleCollapse();
+      }
+    });
+
+    topIcons.appendChild(searchToggleBtn);
+    topIcons.appendChild(toggleBtn);
+    topBar.appendChild(brand);
+    topBar.appendChild(topIcons);
+
+    // 核心操作行：单行发起新对话胶囊（桌面端临时对话移至右上顶栏，保留 DOM 供移动抽屉与自测复用）
+    const primaryActions = doc.createElement("div");
+    primaryActions.className = "gem-ws-primary-actions";
+
+    const isNewChatActive = state.view === "chat" && !state.cid && !state.isTemporary;
+    const newChatBtn = doc.createElement("button");
+    newChatBtn.type = "button";
+    newChatBtn.className = isNewChatActive
+      ? "gem-ws-new-chat-btn is-active"
+      : "gem-ws-new-chat-btn";
+    newChatBtn.setAttribute("data-sidebar-action", "new-chat");
+    const newChatIcon = doc.createElement("span");
+    newChatIcon.className = "gem-ws-icon";
+    setIconHtml(newChatIcon, Icons.newChat);
+    const newChatLabel = doc.createElement("span");
+    newChatLabel.className = "gem-ws-nav-label";
+    newChatLabel.textContent = UI_COPY.nav.newChat;
+    newChatBtn.appendChild(newChatIcon);
+    newChatBtn.appendChild(newChatLabel);
+    newChatBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      void startNewChat();
+    });
+
+    const tempChatBtn = doc.createElement("button");
+    tempChatBtn.type = "button";
+    tempChatBtn.className = state.isTemporary
+      ? "gem-ws-temp-chat-btn is-active"
+      : "gem-ws-temp-chat-btn";
+    tempChatBtn.setAttribute("data-sidebar-action", "temp-chat");
+    tempChatBtn.setAttribute("aria-label", UI_COPY.nav.tempChat);
+    tempChatBtn.setAttribute("title", UI_COPY.nav.tempChat);
+    const tempIcon = doc.createElement("span");
+    tempIcon.className = "gem-ws-icon";
+    setIconHtml(tempIcon, Icons.tempChat);
+    const tempLabel = doc.createElement("span");
+    tempLabel.className = "gem-ws-temp-label";
+    tempLabel.textContent = UI_COPY.nav.tempChat;
+    tempChatBtn.appendChild(tempIcon);
+    tempChatBtn.appendChild(tempLabel);
+    tempChatBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      void enterTempChat();
+    });
+
+    primaryActions.appendChild(newChatBtn);
+    primaryActions.appendChild(tempChatBtn);
+
+    // 内嵌临时横幅兜底位（未提供外部 bannerContainer 时）
+    inlineBannerHostEl = doc.createElement("div");
+    inlineBannerHostEl.className = "gem-ws-inline-temp-banner-host";
+    if (!bannerHostEl) {
+      renderTempBanner(inlineBannerHostEl);
+    } else {
+      inlineBannerHostEl.hidden = true;
+    }
+
+    // 搜索对话（点击顶栏搜索图标或存在关键词时展开）
+    const searchWrap = doc.createElement("div");
+    searchWrap.className = isSearchOpen ? "gem-ws-search is-expanded" : "gem-ws-search";
+    const searchIcon = doc.createElement("span");
+    searchIcon.className = "gem-ws-search-icon";
+    setIconHtml(searchIcon, Icons.search);
+    const searchInput = doc.createElement("input");
+    searchInput.type = "search";
+    searchInput.className = "gem-ws-search-input";
+    searchInput.value = state.conversationsQuery || "";
+    searchInput.setAttribute("placeholder", UI_COPY.nav.searchChats);
+    searchInput.setAttribute("aria-label", UI_COPY.nav.searchChats);
+    searchInput.setAttribute("data-sidebar-search", "true");
+    searchInput.addEventListener("input", (ev) => {
+      const val = ev?.target?.value ?? searchInput.value ?? "";
+      void setSearchQuery(val);
+    });
+    searchInputEl = searchInput;
+    searchWrap.appendChild(searchIcon);
+    searchWrap.appendChild(searchInput);
+
+    // 严格仅保留官网截图依据项（我的内容 / 图像创作 / 笔记本）+ 原创管理员入口（管理控制台），彻底删除红框无依据项
+    const navList = doc.createElement("nav");
+    navList.className = "gem-ws-nav-list";
+    navList.setAttribute("aria-label", "工作区功能入口");
+
+    const PRIMARY_NAV_KEYS = new Set(["library", "images"]);
+    const primaryNavItems = [];
+    let notebookNavItem = null;
+    let adminNavItem = null;
+    for (const item of visibleNav) {
+      if (PRIMARY_NAV_KEYS.has(item.key)) primaryNavItems.push(item);
+      else if (item.key === "notebooks") notebookNavItem = item;
+      else if (item.key === "admin") adminNavItem = item;
+    }
+    const primaryOrder = ["library", "images"];
+    primaryNavItems.sort((a, b) => primaryOrder.indexOf(a.key) - primaryOrder.indexOf(b.key));
+
+    const buildNavButton = (item, customLabel = "", customIcon = "") => {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      const isActive = state.view === item.targetView;
+      btn.className = isActive ? "gem-ws-nav-item is-active" : "gem-ws-nav-item";
+      btn.setAttribute("data-nav-key", item.key);
+      btn.setAttribute("data-target-view", item.targetView);
+      btn.setAttribute("title", item.label);
+
+      const iconSpan = doc.createElement("span");
+      iconSpan.className = "gem-ws-icon";
+      setIconHtml(iconSpan, customIcon || Icons[item.icon] || Icons.sparkleOutline);
+      const labelSpan = doc.createElement("span");
+      labelSpan.className = "gem-ws-nav-label";
+      labelSpan.textContent = customLabel || item.label;
+
+      btn.appendChild(iconSpan);
+      btn.appendChild(labelSpan);
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void navigateToView(item.key);
+      });
+      return btn;
+    };
+
+    for (const item of primaryNavItems) {
+      navList.appendChild(buildNavButton(item));
+    }
+
+    if (adminNavItem) {
+      navList.appendChild(buildNavButton(adminNavItem));
+    }
+
+    if (notebookNavItem) {
+      const nbGroup = doc.createElement("div");
+      nbGroup.className = "gem-ws-notebooks-sec";
+      const nbHeading = doc.createElement("div");
+      nbHeading.className = "gem-ws-section-title gem-ws-notebooks-heading gem-ws-section-chevron-row";
+      const nbLbl = doc.createElement("span");
+      nbLbl.textContent = notebookNavItem.label;
+      const nbChev = doc.createElement("span");
+      nbChev.className = "gem-ws-section-chev";
+      setIconHtml(nbChev, Icons.chevronDown);
+      nbHeading.appendChild(nbLbl);
+      nbHeading.appendChild(nbChev);
+      nbGroup.appendChild(nbHeading);
+      nbGroup.appendChild(buildNavButton(notebookNavItem, UI_COPY.workspace.newNotebook, Icons.plus));
+      navList.appendChild(nbGroup);
+    }
+
+    // 历史对话滚动区：已置顶 + 近期对话 + 分页加载与错态重试条
+    const scrollArea = doc.createElement("div");
+    scrollArea.className = "gem-ws-conv-scroll";
+
+    if (partitioned.pinned.length > 0) {
+      const pinnedSec = doc.createElement("section");
+      pinnedSec.className = "gem-ws-conv-section";
+      pinnedSec.setAttribute("data-section", "pinned");
+      const heading = doc.createElement("h4");
+      heading.className = "gem-ws-section-title";
+      heading.textContent = UI_COPY.nav.pinnedSection;
+      pinnedSec.appendChild(heading);
+
+      for (const item of partitioned.pinned) {
+        pinnedSec.appendChild(renderConversationRow(item, true, state.cid));
+      }
+      scrollArea.appendChild(pinnedSec);
+    }
+
+    const recentSec = doc.createElement("section");
+    recentSec.className = "gem-ws-conv-section";
+    recentSec.setAttribute("data-section", "recent");
+    const recentHeadRow = doc.createElement("div");
+    recentHeadRow.className = "gem-ws-section-head-row";
+    const recentHeading = doc.createElement("h4");
+    recentHeading.className = "gem-ws-section-title gem-ws-section-chevron-row";
+    const recentLbl = doc.createElement("span");
+    recentLbl.textContent = UI_COPY.nav.recentSection;
+    const recentChev = doc.createElement("span");
+    recentChev.className = "gem-ws-section-chev";
+    setIconHtml(recentChev, Icons.chevronDown);
+    recentHeading.appendChild(recentLbl);
+    recentHeading.appendChild(recentChev);
+    const filterBtn = doc.createElement("button");
+    filterBtn.type = "button";
+    filterBtn.className = "gem-ws-section-filter-btn";
+    filterBtn.setAttribute("aria-label", UI_COPY.nav.searchChats);
+    filterBtn.setAttribute("title", UI_COPY.nav.searchChats);
+    setIconHtml(filterBtn, Icons.filter);
+    filterBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      searchExpanded = !searchExpanded;
+      render();
+      if (searchExpanded && searchInputEl) searchInputEl.focus?.();
+    });
+    recentHeadRow.appendChild(recentHeading);
+    recentHeadRow.appendChild(filterBtn);
+    recentSec.appendChild(recentHeadRow);
+
+    if (partitioned.recent.length > 0) {
+      for (const item of partitioned.recent) {
+        recentSec.appendChild(renderConversationRow(item, false, state.cid));
+      }
+    } else if (partitioned.total === 0 && !state.conversationsLoading) {
+      const emptyEl = doc.createElement("p");
+      emptyEl.className = "gem-ws-conv-empty";
+      emptyEl.setAttribute("data-sidebar-empty", normalizeText(state.conversationsQuery) ? "search" : "history");
+      emptyEl.textContent = normalizeText(state.conversationsQuery)
+        ? UI_COPY.emptyStates.noSearchMatch
+        : UI_COPY.emptyStates.noHistory;
+      recentSec.appendChild(emptyEl);
+    }
+    scrollArea.appendChild(recentSec);
+
+    // 底部游标分页与温和错态重试条（分页失败保留既有列表）
+    const activeErr = paginationError || listError;
+    if (activeErr) {
+      const errStrip = doc.createElement("div");
+      errStrip.className = "gem-ws-error-strip gem-ws-error-strip--compact";
+      errStrip.setAttribute("role", "alert");
+      errStrip.setAttribute("data-sidebar-pagination-error", "true");
+
+      const errMsg = doc.createElement("span");
+      errMsg.className = "gem-ws-error-text";
+      errMsg.textContent = activeErr.message || UI_COPY.feedback.serviceUnavailable;
+
+      const retryBtn = doc.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "gem-ws-retry-btn";
+      retryBtn.setAttribute("data-sidebar-retry", "true");
+      retryBtn.textContent = UI_COPY.feedback.clickToRetry;
+      retryBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void retryLoadMore();
+      });
+
+      errStrip.appendChild(errMsg);
+      errStrip.appendChild(retryBtn);
+      scrollArea.appendChild(errStrip);
+    }
+
+    if (state.conversationsHasMore && state.conversationsCursor) {
+      const moreBtn = doc.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "gem-ws-load-more-btn";
+      moreBtn.setAttribute("data-sidebar-load-more", "true");
+      moreBtn.disabled = loadingMore || state.conversationsLoading;
+      moreBtn.textContent = UI_COPY.nav.loadMoreChats;
+      moreBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void loadMoreConversations();
+      });
+      scrollArea.appendChild(moreBtn);
+    }
+
+    // 底部：用户头像 + 账号/Ultra 等级 + 设置齿轮（1:1 对齐官方底栏；三态主题与直出按钮由设置菜单承载并保留兼容 DOM）
+    const footer = doc.createElement("div");
+    footer.className = "gem-ws-sidebar-footer";
+
+    const themeSeg = doc.createElement("div");
+    themeSeg.className = "gem-ws-theme-segment gem-ws-desktop-sr";
+    themeSeg.setAttribute("role", "group");
+    themeSeg.setAttribute("aria-label", "主题模式");
+
+    for (const opt of SIDEBAR_THEME_OPTIONS) {
+      const tBtn = doc.createElement("button");
+      tBtn.type = "button";
+      tBtn.className =
+        state.themeMode === opt.mode
+          ? "gem-ws-theme-btn is-active"
+          : "gem-ws-theme-btn";
+      tBtn.setAttribute("data-theme-mode", opt.mode);
+      tBtn.setAttribute("aria-pressed", state.themeMode === opt.mode ? "true" : "false");
+      tBtn.textContent = opt.label;
+      tBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        setThemeMode(opt.mode);
+      });
+      themeSeg.appendChild(tBtn);
+    }
+
+    const footerRow = doc.createElement("div");
+    footerRow.className = "gem-ws-footer-actions";
+
+    const displayName =
+      normalizeText(state.slotStatus?.googleDisplayName) ||
+      normalizeText(state.slotStatus?.health?.googleDisplayName) ||
+      normalizeText(state.user?.username) ||
+      "Gemini User";
+    const tierText =
+      normalizeText(state.slotStatus?.googleTier) ||
+      normalizeText(state.slotStatus?.health?.googleTier) ||
+      "Ultra";
+    const avatarInitial = (displayName[0] || "G").toUpperCase();
+    const avatarStreamUrl =
+      normalizeText(state.slotStatus?.googleAvatarStreamUrl) ||
+      normalizeText(state.slotStatus?.health?.googleAvatarStreamUrl) ||
+      "";
+
+    const profileLeft = doc.createElement("div");
+    profileLeft.className = "gem-ws-profile-left";
+    const avatarEl = doc.createElement("span");
+    avatarEl.className = avatarStreamUrl
+      ? "gem-ws-profile-avatar has-img"
+      : "gem-ws-profile-avatar";
+    if (avatarStreamUrl) {
+      const avatarImg = doc.createElement("img");
+      avatarImg.className = "gem-ws-profile-avatar-img";
+      avatarImg.src = avatarStreamUrl;
+      avatarImg.alt = "";
+      avatarImg.addEventListener("error", () => {
+        avatarImg.remove?.();
+        avatarEl.classList?.remove?.("has-img");
+        avatarEl.textContent = avatarInitial;
+      });
+      avatarEl.appendChild(avatarImg);
+    } else {
+      avatarEl.textContent = avatarInitial;
+    }
+    const metaCol = doc.createElement("span");
+    metaCol.className = "gem-ws-profile-meta gem-ws-nav-label";
+    const nameLine = doc.createElement("span");
+    nameLine.className = "gem-ws-profile-name";
+    nameLine.textContent = displayName;
+    const tierLine = doc.createElement("span");
+    tierLine.className = "gem-ws-profile-tier";
+    tierLine.textContent = tierText;
+    metaCol.appendChild(nameLine);
+    metaCol.appendChild(tierLine);
+    profileLeft.appendChild(avatarEl);
+    profileLeft.appendChild(metaCol);
+    profileLeft.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      openSettingsMenu(settingsBtn);
+    });
+
+    const settingsBtn = doc.createElement("button");
+    settingsBtn.type = "button";
+    settingsBtn.className = "gem-ws-icon-btn gem-ws-footer-gear-btn";
+    settingsBtn.setAttribute("data-sidebar-action", "settings-menu");
+    settingsBtn.setAttribute("aria-label", "设置与账号");
+    settingsBtn.setAttribute("title", "设置与账号");
+    const gearIcon = doc.createElement("span");
+    gearIcon.className = "gem-ws-icon";
+    setIconHtml(gearIcon, Icons.gear);
+    settingsBtn.appendChild(gearIcon);
+    settingsBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      openSettingsMenu(settingsBtn);
+    });
+
+    const logoutBtn = doc.createElement("button");
+    logoutBtn.type = "button";
+    logoutBtn.className = "gem-ws-footer-btn gem-ws-footer-btn--logout gem-ws-desktop-sr";
+    logoutBtn.setAttribute("data-sidebar-action", "logout");
+    logoutBtn.setAttribute("title", UI_COPY.nav.logout);
+    const logoutIcon = doc.createElement("span");
+    logoutIcon.className = "gem-ws-icon";
+    setIconHtml(logoutIcon, Icons.logout);
+    const logoutText = doc.createElement("span");
+    logoutText.className = "gem-ws-nav-label";
+    logoutText.textContent = UI_COPY.nav.logout;
+    logoutBtn.appendChild(logoutIcon);
+    logoutBtn.appendChild(logoutText);
+    logoutBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      void logout();
+    });
+
+    footerRow.appendChild(profileLeft);
+    footerRow.appendChild(settingsBtn);
+    footerRow.appendChild(logoutBtn);
+
+    footer.appendChild(themeSeg);
+    footer.appendChild(footerRow);
+
+    rootEl.appendChild(topBar);
+    rootEl.appendChild(primaryActions);
+    rootEl.appendChild(inlineBannerHostEl);
+    rootEl.appendChild(searchWrap);
+    rootEl.appendChild(navList);
+    rootEl.appendChild(scrollArea);
+    rootEl.appendChild(footer);
+
+    if (wasSearchFocused && searchInputEl) {
+      searchInputEl.focus?.();
+      if (
+        typeof searchInputEl.setSelectionRange === "function" &&
+        Number.isInteger(prevSelStart) &&
+        Number.isInteger(prevSelEnd)
+      ) {
+        try {
+          searchInputEl.setSelectionRange(prevSelStart, prevSelEnd);
+        } catch {
+          // 忽略非文本控件选区恢复异常
+        }
+      }
+    }
+  }
+
+  async function mount(nextContainer = null, nextBanner = null) {
+    if (destroyed) return;
+    if (nextContainer) containerEl = nextContainer;
+    if (nextBanner) bannerHostEl = nextBanner;
+
+    syncActiveTempFromStore(store.getState());
+
+    if (!unsubscribeStore) {
+      unsubscribeStore = store.subscribe((nextState) => {
+        if (destroyed) return;
+        const wasTemp = prevStoreIsTemporary;
+        const oldTempId = prevStoreTempId;
+        const nowTemp = Boolean(nextState.isTemporary);
+        const newTempId = nowTemp ? normalizeText(nextState.tempId || nextState.cid) : "";
+        const leftTempToOtherView = nowTemp && nextState.view !== "chat";
+
+        // 外部状态切换离开临时对话时自动免拦幂等销毁
+        if (wasTemp && oldTempId && (!nowTemp || newTempId !== oldTempId || nextState.view !== "chat")) {
+          void disposeActiveTempChat({ tempId: oldTempId, reason: "route_or_chat_leave" });
+        }
+
+        if (leftTempToOtherView) {
+          prevStoreIsTemporary = false;
+          prevStoreTempId = "";
+          activeTempId = "";
+          store.setActiveConversation("", { isTemporary: false, tempId: null });
+          return;
+        }
+
+        if (nowTemp && newTempId && nextState.view === "chat") {
+          activeTempId = newTempId;
+          drafts?.markTemporary?.(newTempId);
+        } else if (!nowTemp) {
+          activeTempId = "";
+        }
+        prevStoreIsTemporary = nowTemp && nextState.view === "chat";
+        prevStoreTempId = nowTemp && nextState.view === "chat" ? newTempId : "";
+        render();
+      });
+    }
+
+    if (!pagehideBound && win && typeof win.addEventListener === "function") {
+      win.addEventListener("pagehide", handlePageHide);
+      pagehideBound = true;
+    }
+    if (!resizeBound && win && typeof win.addEventListener === "function") {
+      win.addEventListener("resize", handleWindowResize);
+      resizeBound = true;
+    }
+
+    mounted = true;
+    render();
+    if (autoLoad) {
+      await loadConversations();
+    }
+  }
+
+  function getState() {
+    const s = store.getState();
+    const partitioned = partitionConversations(
+      s.pinnedConversations,
+      s.conversations,
+      { query: s.conversationsQuery },
+    );
+    return Object.freeze({
+      mounted,
+      destroyed,
+      view: s.view,
+      cid: s.cid,
+      isTemporary: Boolean(s.isTemporary),
+      tempId: s.isTemporary ? s.tempId || activeTempId || null : null,
+      sidebarCollapsed: Boolean(s.sidebarCollapsed),
+      mobileDrawerOpen: Boolean(s.mobileDrawerOpen),
+      themeMode: s.themeMode,
+      resolvedTheme: s.resolvedTheme,
+      role: getRole(),
+      visibleNavKeys: Object.freeze(getVisibleNavItems(s.user).map((i) => i.key)),
+      pinnedCount: partitioned.pinned.length,
+      recentCount: partitioned.recent.length,
+      totalCount: partitioned.total,
+      hasMore: Boolean(s.conversationsHasMore),
+      cursor: s.conversationsCursor ?? null,
+      query: s.conversationsQuery,
+      loading: Boolean(s.conversationsLoading),
+      loadingMore,
+      paginationError: paginationError ? { ...paginationError } : null,
+      listError: listError ? { ...listError } : null,
+      openMenuCid,
+      renameTargetCid,
+      settingsMenuOpen,
+    });
+  }
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    listRequestSeq += 1;
+    paginationSeq += 1;
+    inFlightPagination = false;
+    loadingMore = false;
+    clearSearchTimer(true);
+    searchInputEl = null;
+    closeConversationMenu();
+    closeSettingsMenu();
+    closeRenameModal();
+    if (overlays?.has?.(SIDEBAR_DRAWER_OVERLAY_ID)) {
+      overlays.unregister(SIDEBAR_DRAWER_OVERLAY_ID);
+    }
+    if (unsubscribeStore) {
+      unsubscribeStore();
+      unsubscribeStore = null;
+    }
+    if (pagehideBound && win && typeof win.removeEventListener === "function") {
+      win.removeEventListener("pagehide", handlePageHide);
+      pagehideBound = false;
+    }
+    if (resizeBound && win && typeof win.removeEventListener === "function") {
+      win.removeEventListener("resize", handleWindowResize);
+      resizeBound = false;
+    }
+    if (containerEl) {
+      containerEl.innerHTML = "";
+    }
+    if (bannerHostEl) {
+      bannerHostEl.innerHTML = "";
+    }
+  }
+
+  return {
+    mount,
+    render,
+    renderTempBanner,
+    loadConversations,
+    loadMoreConversations,
+    retryLoadMore,
+    setSearchQuery,
+    startNewChat,
+    enterTempChat,
+    exitTempChat,
+    disposeActiveTempChat,
+    selectConversation,
+    navigateToView,
+    toggleCollapse,
+    setMobileDrawerOpen,
+    openConversationMenu,
+    closeConversationMenu,
+    openRenameModal,
+    closeRenameModal,
+    renameConversation,
+    togglePinConversation,
+    deleteConversation,
+    setThemeMode,
+    openSettingsMenu,
+    closeSettingsMenu,
+    logout,
+    handlePageHide,
+    getState,
+    destroy,
+  };
+}

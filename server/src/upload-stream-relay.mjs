@@ -1,0 +1,873 @@
+import crypto from "node:crypto";
+import https from "node:https";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { getConfig } from "./db.mjs";
+import { normalizeProxyUrl, createProxyAgent } from "./proxy-net.mjs";
+import {
+  DEFAULT_LOCAL_PROXY_URL,
+  GOOGLE_RESUMABLE_UPLOAD_URL,
+  RELAY_ERROR_CODES,
+  createRelayError,
+  initGoogleResumableUpload,
+  isAllowedGoogleUrl,
+  sanitizeMediaFilename,
+  sanitizeMimeType,
+} from "./relay-provider.mjs";
+
+/**
+ * Unified zero-disk, zero-buffering streaming upload relay (M01):
+ * - POST /api/gemini/upload/stream: backpressure-pipes Express raw request body through node:https
+ *   directly (or via user-configured proxy) to Google's resumable upload session URL.
+ * - DELETE /api/gemini/upload/:uploadId: immediately aborts the active upstream PUT/init request
+ *   and removes the AbortController handle from the registry.
+ * - Never writes temporary files to disk and never buffers whole file payloads in RAM.
+ */
+
+export const DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+export const MAX_UPLOAD_RESPONSE_BYTES = 64 * 1024; // 64 KiB cap for tiny Google uploadPath response
+export const MAX_STAGED_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB per-file in-memory staging cap (zero disk writes)
+export const MAX_STAGED_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB total in-memory staging cap across all users
+export const STAGED_FILE_TTL_MS = 10 * 60 * 1000; // 10 min ephemeral RAM TTL
+
+const DEFAULT_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const VALID_UPLOAD_ID_RE = /^[a-zA-Z0-9._-]{4,128}$/;
+const MIME_HEADER_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}(?:\s*;[^\r\n]*)?$/i;
+
+const ERROR_DEFAULT_STATUS = Object.freeze({
+  PROXY_10808_ERROR: 502,
+  SLOT_AUTH_EXPIRED: 401,
+  MEDIA_TOKEN_EXPIRED: 410,
+  UPSTREAM_TIMEOUT: 504,
+  UPSTREAM_BUSY: 503,
+  UNSUPPORTED_FILE: 400,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+});
+
+const defaultConfigStore = Object.freeze({
+  getConfig,
+});
+
+function createAbortError(reason) {
+  if (reason instanceof Error && (reason.name === "AbortError" || reason.code === "ABORT_ERR")) {
+    return reason;
+  }
+  const err = new Error(typeof reason === "string" && reason ? reason : "上传已取消");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function isAbortLikeError(err) {
+  return Boolean(
+    err &&
+      (err.name === "AbortError" ||
+        err.code === "ABORT_ERR" ||
+        err.code === "ERR_STREAM_PREMATURE_CLOSE" ||
+        err.code === "ERR_STREAM_DESTROYED")
+  );
+}
+
+function readHeader(req, name) {
+  const lower = name.toLowerCase();
+  const raw = req?.headers?.[lower];
+  if (Array.isArray(raw)) return String(raw[0] ?? "");
+  return raw === undefined || raw === null ? "" : String(raw);
+}
+
+function setSecurityHeaders(res) {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+}
+
+function sendJson(res, status, body) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  setSecurityHeaders(res);
+  if (typeof res.json === "function") {
+    res.status(status).json(body);
+    return;
+  }
+  const json = JSON.stringify(body);
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(Buffer.byteLength(json, "utf8")));
+  res.end(json);
+}
+
+function classifyUploadError(err) {
+  if (err && typeof err.code === "string" && RELAY_ERROR_CODES.includes(err.code)) {
+    return {
+      status: Number.isInteger(err.status) ? err.status : ERROR_DEFAULT_STATUS[err.code] || 502,
+      code: err.code,
+      message: err.message || "流式上传失败",
+    };
+  }
+  if (err?.code === "ETIMEDOUT" || /timed?\s*out/i.test(String(err?.message || ""))) {
+    return {
+      status: 504,
+      code: "UPSTREAM_TIMEOUT",
+      message: "本次响应超时，点击即可原地重试",
+    };
+  }
+  return {
+    status: 502,
+    code: "PROXY_10808_ERROR",
+    message: "本机 10808 中转通道连接异常，请管理员检查代理服务",
+  };
+}
+
+export function parseUploadRequestMeta(req, { maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES } = {}) {
+  const rawUploadId = readHeader(req, "x-upload-id").trim();
+  let uploadId;
+  if (rawUploadId) {
+    if (!VALID_UPLOAD_ID_RE.test(rawUploadId)) {
+      throw createRelayError(400, "UNSUPPORTED_FILE", "无效的上传任务标识");
+    }
+    uploadId = rawUploadId;
+  } else {
+    uploadId = `upl_${crypto.randomUUID()}`;
+  }
+
+  const rawFileNameHeader = readHeader(req, "x-file-name").trim();
+  let decodedName = "upload.bin";
+  if (rawFileNameHeader) {
+    try {
+      decodedName = decodeURIComponent(rawFileNameHeader);
+    } catch {
+      throw createRelayError(400, "UNSUPPORTED_FILE", "文件名编码格式无效");
+    }
+  }
+  const filename = sanitizeMediaFilename(decodedName, "upload.bin");
+
+  const rawMimeHeader = readHeader(req, "x-file-mime").trim();
+  let mimeType = "application/octet-stream";
+  if (rawMimeHeader) {
+    if (/[\r\n\x00-\x1f\x7f]/.test(rawMimeHeader) || !MIME_HEADER_RE.test(rawMimeHeader)) {
+      throw createRelayError(400, "UNSUPPORTED_FILE", "文件 MIME 类型无效");
+    }
+    mimeType = sanitizeMimeType(rawMimeHeader, "application/octet-stream");
+  } else {
+    const contentTypeHeader = readHeader(req, "content-type").trim();
+    if (contentTypeHeader && !contentTypeHeader.toLowerCase().startsWith("multipart/")) {
+      mimeType = sanitizeMimeType(contentTypeHeader, "application/octet-stream");
+    }
+  }
+
+  const rawSizeHeader = (readHeader(req, "x-file-size") || readHeader(req, "content-length")).trim();
+  if (!rawSizeHeader || !/^\d+$/.test(rawSizeHeader)) {
+    throw createRelayError(400, "UNSUPPORTED_FILE", "缺少有效的文件大小请求头");
+  }
+  const size = Number(rawSizeHeader);
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw createRelayError(400, "UNSUPPORTED_FILE", "文件大小数值无效");
+  }
+  if (size > maxUploadBytes) {
+    throw createRelayError(413, "UNSUPPORTED_FILE", "文件格式不支持或超出当前限制，请更换后重试");
+  }
+
+  return { uploadId, filename, mimeType, size };
+}
+
+function extractUploadPathFromResponse(rawText) {
+  const trimmed = String(rawText ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const candidate = parsed?.uploadPath || parsed?.path || parsed?.fileUri || "";
+      if (typeof candidate === "string" && candidate.trim()) {
+        return candidate.trim();
+      }
+    } catch {}
+  }
+  return trimmed;
+}
+
+/**
+ * Pipes a Node Readable stream directly into Google's resumable upload session URL via HTTPS PUT
+ * routed through the direct host network or user-configured proxy.
+ * Enforces O(1) memory overhead with full Node.js backpressure, strict declared-length checks,
+ * bounded response reading (64 KiB max), and instant AbortSignal socket teardown.
+ */
+export function pipeStreamToGoogleResumablePut({
+  uploadUrl,
+  inputStream,
+  size,
+  mimeType = "application/octet-stream",
+  cookieHeader = "",
+  proxyUrl = "",
+  signal = null,
+  idleTimeoutMs = 60000,
+  finalizeTimeoutMs = 30000,
+  tlsOptions = {},
+  httpsRequest = https.request,
+  store = defaultConfigStore,
+  onChunk = null,
+}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError(signal.reason));
+      return;
+    }
+
+    const targetUrl = String(uploadUrl ?? "").trim();
+    if (!isAllowedGoogleUrl(targetUrl)) {
+      reject(createRelayError(403, "FORBIDDEN", "安全策略拦截：上传目标地址不在受信任 Google HTTPS 白名单内"));
+      return;
+    }
+
+    const expectedSize = Number(size);
+    if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) {
+      reject(createRelayError(400, "UNSUPPORTED_FILE", "无效的上传字节长度"));
+      return;
+    }
+
+    if (!inputStream || typeof inputStream.pipe !== "function") {
+      reject(createRelayError(400, "UNSUPPORTED_FILE", "无效的上传输入流"));
+      return;
+    }
+
+    const configuredProxy = String(proxyUrl || "").trim() || store?.getConfig?.("default_proxy", DEFAULT_LOCAL_PROXY_URL);
+    const effectiveProxy = normalizeProxyUrl(configuredProxy || DEFAULT_LOCAL_PROXY_URL);
+    const agent = createProxyAgent(effectiveProxy);
+    const safeMime = sanitizeMimeType(mimeType, "application/octet-stream");
+    const u = new URL(targetUrl);
+
+    let settled = false;
+    let idleTimer = null;
+    let finalizeTimer = null;
+    let bytesTransferred = 0;
+    let upReq = null;
+    let upRes = null;
+    let sizeGuard = null;
+
+    const clearTimers = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (finalizeTimer) {
+        clearTimeout(finalizeTimer);
+        finalizeTimer = null;
+      }
+    };
+
+    const detachAll = () => {
+      clearTimers();
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      inputStream.off("aborted", onInputAborted);
+      inputStream.off("close", onInputClose);
+      inputStream.off("error", onInputError);
+      if (sizeGuard) {
+        try {
+          inputStream.unpipe(sizeGuard);
+        } catch {}
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      detachAll();
+      if (upRes && !upRes.destroyed) {
+        upRes.on("error", () => {});
+        try {
+          upRes.destroy();
+        } catch {}
+      }
+      if (sizeGuard && !sizeGuard.destroyed) {
+        sizeGuard.on("error", () => {});
+        try {
+          sizeGuard.destroy();
+        } catch {}
+      }
+      if (upReq && !upReq.destroyed) {
+        upReq.on("error", () => {});
+        try {
+          upReq.destroy();
+        } catch {}
+      }
+      reject(err);
+    };
+
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0) {
+        idleTimer = setTimeout(() => {
+          fail(createRelayError(504, "UPSTREAM_TIMEOUT", "流式上传空闲超时，请重试"));
+        }, idleTimeoutMs);
+      }
+    };
+
+    const startFinalizeTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (finalizeTimer) clearTimeout(finalizeTimer);
+      if (Number.isFinite(finalizeTimeoutMs) && finalizeTimeoutMs > 0) {
+        finalizeTimer = setTimeout(() => {
+          fail(createRelayError(504, "UPSTREAM_TIMEOUT", "等待上游完成上传确认超时，请重试"));
+        }, finalizeTimeoutMs);
+      }
+    };
+
+    const onAbort = () => {
+      try {
+        inputStream.pause();
+      } catch {}
+      fail(createAbortError(signal?.reason));
+    };
+
+    const onInputAborted = () => {
+      fail(createAbortError("CLIENT_DISCONNECTED"));
+    };
+
+    const onInputClose = () => {
+      if (!inputStream.readableEnded && !settled) {
+        fail(createAbortError("INPUT_STREAM_CLOSED"));
+      }
+    };
+
+    const onInputError = (err) => {
+      fail(isAbortLikeError(err) ? createAbortError(err) : createRelayError(400, "UNSUPPORTED_FILE", "读取上传流中断", err));
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    inputStream.once("aborted", onInputAborted);
+    inputStream.once("close", onInputClose);
+    inputStream.once("error", onInputError);
+
+    upReq = httpsRequest(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || 443,
+        path: u.pathname + u.search,
+        method: "PUT",
+        agent,
+        maxHeaderSize: 131072,
+        ...tlsOptions,
+        headers: {
+          "User-Agent": DEFAULT_USER_AGENT,
+          "Push-ID": "feeds/mcudyrk2a4khkz",
+          "X-Goog-Upload-Protocol": "resumable",
+          "X-Goog-Upload-Command": "upload, finalize",
+          "X-Goog-Upload-Offset": "0",
+          "Content-Length": String(expectedSize),
+          "Content-Type": safeMime,
+          Origin: "https://gemini.google.com",
+          Referer: "https://gemini.google.com/",
+          ...(cookieHeader ? { Cookie: String(cookieHeader) } : {}),
+        },
+      },
+      (res) => {
+        upRes = res;
+        if (settled) {
+          res.on("error", () => {});
+          res.destroy();
+          return;
+        }
+        const chunks = [];
+        let receivedBytes = 0;
+
+        res.on("data", (chunk) => {
+          if (receivedBytes >= MAX_UPLOAD_RESPONSE_BYTES) return;
+          const remaining = MAX_UPLOAD_RESPONSE_BYTES - receivedBytes;
+          const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          chunks.push(slice);
+          receivedBytes += slice.length;
+        });
+
+        res.on("error", (err) => {
+          if (signal?.aborted) {
+            fail(createAbortError(signal.reason));
+            return;
+          }
+          fail(createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err));
+        });
+
+        res.on("end", () => {
+          if (settled) return;
+          const status = res.statusCode || 0;
+          const rawText = Buffer.concat(chunks).toString("utf8");
+
+          if (status === 401 || status === 403) {
+            fail(createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证"));
+            return;
+          }
+          if (status === 429 || status === 503) {
+            fail(createRelayError(503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试"));
+            return;
+          }
+          if (status < 200 || status >= 300) {
+            const code = status >= 500 ? "UPSTREAM_BUSY" : "PROXY_10808_ERROR";
+            const mappedStatus = status >= 500 ? 503 : 502;
+            fail(createRelayError(mappedStatus, code, `上游流式上传失败 (HTTP ${status})`));
+            return;
+          }
+
+          const uploadPath = extractUploadPathFromResponse(rawText);
+          if (!uploadPath) {
+            fail(createRelayError(502, "PROXY_10808_ERROR", "上游未返回有效的文件引用路径"));
+            return;
+          }
+
+          settled = true;
+          detachAll();
+          resolve({
+            status,
+            uploadPath,
+            headers: res.headers,
+            bytesTransferred,
+          });
+        });
+      }
+    );
+
+    upReq.on("error", (err) => {
+      if (signal?.aborted) {
+        fail(createAbortError(signal.reason));
+        return;
+      }
+      if (err?.code === "ETIMEDOUT") {
+        fail(createRelayError(504, "UPSTREAM_TIMEOUT", "流式上传连接超时，请重试", err));
+        return;
+      }
+      fail(createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err));
+    });
+
+    if (expectedSize === 0) {
+      startFinalizeTimer();
+      try {
+        inputStream.resume();
+      } catch {}
+      upReq.end();
+      return;
+    }
+
+    resetIdleTimer();
+
+    // O(1) zero-copy passthrough Transform enforcing exact declared byte length with full backpressure.
+    sizeGuard = new Transform({
+      transform(chunk, _encoding, callback) {
+        bytesTransferred += chunk.length;
+        resetIdleTimer();
+        if (bytesTransferred > expectedSize) {
+          callback(createRelayError(413, "UNSUPPORTED_FILE", "实际上传字节数超出声明大小"));
+          return;
+        }
+        if (typeof onChunk === "function") {
+          try {
+            onChunk(chunk);
+          } catch {}
+        }
+        callback(null, chunk);
+      },
+      flush(callback) {
+        if (bytesTransferred !== expectedSize) {
+          callback(createRelayError(400, "UNSUPPORTED_FILE", "上传流提前结束，字节数与声明大小不符"));
+          return;
+        }
+        callback();
+      },
+    });
+
+    // Pipe inputStream -> sizeGuard and pipeline sizeGuard -> upReq so backpressure propagates end-to-end
+    // while allowing instant unpipe + upstream destroy on DELETE cancel without prematurely resetting client res.
+    inputStream.pipe(sizeGuard);
+    pipeline(sizeGuard, upReq)
+      .then(() => {
+        if (!settled) {
+          startFinalizeTimer();
+        }
+      })
+      .catch((pipeErr) => {
+        if (settled) return;
+        if (signal?.aborted || isAbortLikeError(pipeErr)) {
+          fail(createAbortError(signal?.reason || pipeErr));
+          return;
+        }
+        if (pipeErr?.code && RELAY_ERROR_CODES.includes(pipeErr.code)) {
+          fail(pipeErr);
+          return;
+        }
+        fail(createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", pipeErr));
+      });
+  });
+}
+
+export function createUploadStreamRelay({
+  getSlotContext,
+  getDefaultProxyUrl = null,
+  initUpload = initGoogleResumableUpload,
+  streamPut = pipeStreamToGoogleResumablePut,
+  maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES,
+  initTimeoutMs = 20000,
+  idleTimeoutMs = 60000,
+  finalizeTimeoutMs = 30000,
+  tlsOptions = {},
+  store = defaultConfigStore,
+} = {}) {
+  if (typeof getSlotContext !== "function") {
+    throw new TypeError("createUploadStreamRelay requires a getSlotContext(slotId, req) function");
+  }
+
+  /** @type {Map<string, { uploadId: string, userId: string, slotId: string, controller: AbortController, startedAt: number, abort: (reason?: string) => void }>} */
+  const activeUploads = new Map();
+
+  // Ephemeral bounded in-memory attachment staging (zero disk writes) so small/medium files (<=25MB)
+  // can be attached directly via Google Gemini's native browser composer for 100% multimodal & Task parity.
+  const stagedFiles = new Map(); // uploadId -> { uploadId, userId, name, mimeType, size, buffer, createdAt }
+  let stagedTotalBytes = 0;
+
+  function pruneStagedFiles(now = Date.now()) {
+    for (const [id, item] of stagedFiles.entries()) {
+      if (now - item.createdAt > STAGED_FILE_TTL_MS) {
+        stagedFiles.delete(id);
+        stagedTotalBytes = Math.max(0, stagedTotalBytes - item.size);
+      }
+    }
+    while (stagedTotalBytes > MAX_STAGED_TOTAL_BYTES && stagedFiles.size > 0) {
+      const oldestKey = stagedFiles.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = stagedFiles.get(oldestKey);
+      stagedFiles.delete(oldestKey);
+      stagedTotalBytes = Math.max(0, stagedTotalBytes - (oldest?.size || 0));
+    }
+  }
+
+  function storeStagedFile({ uploadId, userId, name, mimeType, buffer }) {
+    if (!uploadId || !userId || !Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > MAX_STAGED_FILE_BYTES) {
+      return;
+    }
+    pruneStagedFiles();
+    if (stagedFiles.has(uploadId)) {
+      const prev = stagedFiles.get(uploadId);
+      stagedFiles.delete(uploadId);
+      stagedTotalBytes = Math.max(0, stagedTotalBytes - (prev?.size || 0));
+    }
+    stagedFiles.set(uploadId, {
+      uploadId,
+      userId: String(userId),
+      name: String(name || "upload.bin"),
+      mimeType: String(mimeType || "application/octet-stream"),
+      size: buffer.length,
+      buffer,
+      createdAt: Date.now(),
+    });
+    stagedTotalBytes += buffer.length;
+    pruneStagedFiles();
+  }
+
+  function consumeStagedFile(userId, uploadId) {
+    pruneStagedFiles();
+    const id = String(uploadId ?? "").trim();
+    if (!id || !stagedFiles.has(id)) return null;
+    const item = stagedFiles.get(id);
+    if (String(userId ?? "").trim() && item.userId !== String(userId).trim()) {
+      return null;
+    }
+    stagedFiles.delete(id);
+    stagedTotalBytes = Math.max(0, stagedTotalBytes - item.size);
+    return {
+      uploadId: item.uploadId,
+      name: item.name,
+      mimeType: item.mimeType,
+      size: item.size,
+      buffer: item.buffer,
+    };
+  }
+
+  function deleteStagedFile(userId, uploadId, { role = "user" } = {}) {
+    const id = String(uploadId ?? "").trim();
+    if (!id || !stagedFiles.has(id)) return false;
+    const item = stagedFiles.get(id);
+    if (userId !== null && role !== "admin" && item.userId !== String(userId).trim()) {
+      return false;
+    }
+    stagedFiles.delete(id);
+    stagedTotalBytes = Math.max(0, stagedTotalBytes - item.size);
+    return true;
+  }
+
+  function abortUpload(uploadId, { userId = null, role = "user", reason = "UPLOAD_CANCELLED" } = {}) {
+    const id = String(uploadId ?? "").trim();
+    deleteStagedFile(userId, id, { role });
+    if (!id || !activeUploads.has(id)) {
+      throw createRelayError(404, "NOT_FOUND", "未找到进行中的上传任务");
+    }
+    const entry = activeUploads.get(id);
+    if (userId !== null && role !== "admin" && entry.userId !== String(userId).trim()) {
+      throw createRelayError(403, "FORBIDDEN", "无权取消其他用户的上传任务");
+    }
+    activeUploads.delete(id);
+    entry.abort(reason);
+    return { ok: true, uploadId: id, cancelled: true };
+  }
+
+  function abortAll(reason = "SHUTDOWN") {
+    stagedFiles.clear();
+    stagedTotalBytes = 0;
+    const entries = Array.from(activeUploads.values());
+    activeUploads.clear();
+    for (const entry of entries) {
+      try {
+        entry.abort(reason);
+      } catch {}
+    }
+    return entries.length;
+  }
+
+  function getActiveUploadCount() {
+    return activeUploads.size;
+  }
+
+  function hasActiveUpload(uploadId) {
+    return activeUploads.has(String(uploadId ?? "").trim());
+  }
+
+  async function handleUploadStream(req, res) {
+    setSecurityHeaders(res);
+
+    const userId = String(req.user?.id ?? "").trim();
+    if (!userId) {
+      sendJson(res, 403, { ok: false, code: "FORBIDDEN", error: "未鉴权的上传请求" });
+      return;
+    }
+
+    const slotId = String(req.user?.slotId ?? "").trim();
+    if (!slotId) {
+      sendJson(res, 409, { ok: false, code: "FORBIDDEN", error: "当前账号未绑定可用槽位，请联系管理员配置" });
+      return;
+    }
+
+    let meta;
+    try {
+      meta = parseUploadRequestMeta(req, { maxUploadBytes });
+    } catch (err) {
+      const mapped = classifyUploadError(err);
+      sendJson(res, mapped.status, { ok: false, code: mapped.code, error: mapped.message });
+      return;
+    }
+
+    const { uploadId, filename, mimeType, size } = meta;
+
+    if (activeUploads.has(uploadId)) {
+      sendJson(res, 409, { ok: false, code: "UPSTREAM_BUSY", error: "相同上传标识的任务正在进行中" });
+      return;
+    }
+
+    if (size > 0 && req.readableEnded) {
+      sendJson(res, 400, { ok: false, code: "UNSUPPORTED_FILE", error: "上传请求流已被提前消费或为空" });
+      return;
+    }
+
+    const controller = new AbortController();
+    let clientDisconnected = false;
+    let cancelReason = null;
+
+    const entry = {
+      uploadId,
+      userId,
+      slotId,
+      controller,
+      startedAt: Date.now(),
+      abort: (reason = "UPLOAD_CANCELLED") => {
+        if (cancelReason === null) cancelReason = reason;
+        if (!controller.signal.aborted) {
+          controller.abort(new Error(reason));
+        }
+      },
+    };
+
+    // Register BEFORE any async I/O so DELETE /api/gemini/upload/:uploadId works immediately.
+    activeUploads.set(uploadId, entry);
+
+    const onClientDisconnect = () => {
+      clientDisconnected = true;
+      entry.abort("CLIENT_DISCONNECTED");
+    };
+    const onReqClose = () => {
+      if (!req.complete) onClientDisconnect();
+    };
+    const onResClose = () => {
+      if (!res.writableEnded) onClientDisconnect();
+    };
+
+    req.once("aborted", onClientDisconnect);
+    req.once("close", onReqClose);
+    res.once("close", onResClose);
+
+    try {
+      // Strictly concurrent read-only slot lookup: NEVER call slotCtx.enqueue().
+      const slotCtx = await getSlotContext(slotId, req);
+      if (!slotCtx) {
+        sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: "未找到绑定的账号槽位" });
+        return;
+      }
+
+      if (controller.signal.aborted) {
+        throw createAbortError(controller.signal.reason);
+      }
+
+      const rawProxy =
+        (typeof slotCtx.getProxyUrl === "function" ? slotCtx.getProxyUrl() : "") ||
+        (typeof getDefaultProxyUrl === "function" ? getDefaultProxyUrl() : "") ||
+        store.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL);
+      const effectiveProxy = normalizeProxyUrl(rawProxy || DEFAULT_LOCAL_PROXY_URL);
+
+      const cookieHeader =
+        typeof slotCtx.getGoogleCookieHeader === "function"
+          ? String((await slotCtx.getGoogleCookieHeader(GOOGLE_RESUMABLE_UPLOAD_URL)) || "")
+          : "";
+
+      if (controller.signal.aborted) {
+        throw createAbortError(controller.signal.reason);
+      }
+
+      const initResult = await initUpload({
+        filename,
+        size,
+        mimeType,
+        cookieHeader,
+        proxyUrl: effectiveProxy,
+        signal: controller.signal,
+        timeoutMs: initTimeoutMs,
+        tlsOptions,
+        store,
+      });
+
+      if (controller.signal.aborted) {
+        throw createAbortError(controller.signal.reason);
+      }
+
+      const shouldStageInRam = size > 0 && size <= MAX_STAGED_FILE_BYTES && streamPut === pipeStreamToGoogleResumablePut;
+      const stagedChunks = shouldStageInRam ? [] : null;
+      let stagedBytes = 0;
+
+      const putResult = await streamPut({
+        uploadUrl: initResult.uploadUrl,
+        inputStream: req,
+        size,
+        mimeType,
+        cookieHeader,
+        proxyUrl: effectiveProxy,
+        signal: controller.signal,
+        idleTimeoutMs,
+        finalizeTimeoutMs,
+        tlsOptions,
+        store,
+        onChunk: stagedChunks
+          ? (chunk) => {
+              const buf = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk);
+              stagedBytes += buf.length;
+              if (stagedBytes <= MAX_STAGED_FILE_BYTES) {
+                stagedChunks.push(buf);
+              }
+            }
+          : null,
+      });
+
+      if (stagedChunks && stagedBytes === size) {
+        storeStagedFile({
+          uploadId,
+          userId,
+          name: filename,
+          mimeType,
+          buffer: Buffer.concat(stagedChunks, stagedBytes),
+        });
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        uploadId,
+        uploadPath: putResult.uploadPath,
+        name: filename,
+        mimeType,
+        size,
+      });
+    } catch (err) {
+      if (clientDisconnected || res.destroyed || res.writableEnded) {
+        return;
+      }
+      if (isAbortLikeError(err) || controller.signal.aborted) {
+        if (!res.headersSent) {
+          res.setHeader("Connection", "close");
+          sendJson(res, 499, {
+            ok: false,
+            code: "UPSTREAM_TIMEOUT",
+            cancelled: true,
+            uploadId,
+            error: "操作已取消",
+          });
+        }
+        return;
+      }
+      const mapped = classifyUploadError(err);
+      if (!res.headersSent) {
+        res.setHeader("Connection", "close");
+        sendJson(res, mapped.status, {
+          ok: false,
+          code: mapped.code,
+          error: mapped.message,
+        });
+      }
+    } finally {
+      req.off("aborted", onClientDisconnect);
+      req.off("close", onReqClose);
+      res.off("close", onResClose);
+      if (activeUploads.get(uploadId) === entry) {
+        activeUploads.delete(uploadId);
+      }
+    }
+  }
+
+  function handleAbortUpload(req, res) {
+    setSecurityHeaders(res);
+    const userId = String(req.user?.id ?? "").trim();
+    if (!userId) {
+      sendJson(res, 403, { ok: false, code: "FORBIDDEN", error: "未鉴权的取消请求" });
+      return;
+    }
+
+    try {
+      const result = abortUpload(req.params?.uploadId, {
+        userId,
+        role: req.user?.role || "user",
+        reason: "UPLOAD_CANCELLED",
+      });
+      sendJson(res, 200, result);
+    } catch (err) {
+      const mapped = classifyUploadError(err);
+      sendJson(res, mapped.status, {
+        ok: false,
+        code: mapped.code,
+        error: mapped.message,
+      });
+    }
+  }
+
+  function registerUploadRoutes(app, ...middlewares) {
+    app.post("/api/gemini/upload/stream", ...middlewares, handleUploadStream);
+    app.delete("/api/gemini/upload/:uploadId", ...middlewares, handleAbortUpload);
+  }
+
+  return {
+    handleUploadStream,
+    handleAbortUpload,
+    abortUpload,
+    abortAll,
+    getActiveUploadCount,
+    hasActiveUpload,
+    consumeStagedFile,
+    deleteStagedFile,
+    registerUploadRoutes,
+  };
+}

@@ -1,0 +1,5031 @@
+/* 1:1 Google Gemini Luminous (lr26) Design System — Desktop & Mobile */
+:root {
+  --vvh: 100dvh;
+  --font-display: "Google Sans Flex", "Google Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", sans-serif;
+  --font-body: "Google Sans Text", "Google Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", Roboto, Arial, sans-serif;
+  --font-mono: "Google Sans Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Official Luminous Light Tokens (1:1 verified against gemini.google.com screenshots) */
+  --surface: #ffffff;
+  --sidebar-bg: #ffffff;
+  --stage-surface: #ffffff;
+  --surface-bright: #ffffff;
+  --surface-low: #f8f9fa;
+  --surface-container: #f3f4f6;
+  --surface-dim: #f2f2f2;
+  --seg-track-bg: transparent;
+  --surface-active-pill: #f0f0f0;
+  --surface-hover: rgba(0, 0, 0, 0.055);
+  --surface-pressed: rgba(0, 0, 0, 0.09);
+  --on-surface: #1f1f1f;
+  --on-surface-strong: #000000;
+  --on-surface-variant: #444746;
+  --on-surface-muted: #5f6368;
+  --on-surface-low: #727676;
+  --outline-low: #e5e7eb;
+  --outline-variant: #d6d9dc;
+  --primary: #0b57d0;
+  --primary-container: #d3e3fd;
+  --on-primary-container: #041e49;
+  --mobile-action-bg: #e5f0ff;
+  --scrim: rgba(19, 19, 20, 0.4);
+
+  --glow-chat-1: rgba(147, 205, 255, 0.56);
+  --glow-chat-2: rgba(196, 228, 255, 0.34);
+  --glow-task-1: rgba(138, 132, 255, 0.46);
+  --glow-task-2: rgba(178, 176, 255, 0.28);
+
+  --composer-bg: #ffffff;
+  --composer-shadow: 0 0 16px 0 rgba(0, 0, 0, 0.08), 0 0 2px 0 rgba(0, 0, 0, 0.06);
+  --composer-mobile-shadow: 0 0 20px 0 rgba(0, 0, 0, 0.05), 0 0 2px 0 rgba(0, 0, 0, 0.05);
+  --seg-active-bg: #ffffff;
+  --seg-active-shadow: 0 0 10px rgba(0, 0, 0, 0.05);
+  --menu-bg: #ffffff;
+  --menu-shadow: 0 4px 24px rgba(0, 0, 0, 0.1), 0 0 1px rgba(0, 0, 0, 0.06);
+
+  --code-hdr-bg: #141414;
+  --code-hdr-text: #ffffff;
+  --code-bg: #141414;
+  --code-text: #ffffff;
+  --red: #d93025;
+  --red-bg: rgba(217, 48, 37, 0.08);
+  --green: #188038;
+  --amber: #e37400;
+}
+
+html.dark {
+  --surface: #131314;
+  --sidebar-bg: #0f0f0f;
+  --stage-surface: #131314;
+  --surface-bright: #1e1f20;
+  --surface-low: #18191b;
+  --surface-container: #1e1f20;
+  --surface-dim: #282a2c;
+  --seg-track-bg: #282a2c;
+  --surface-active-pill: #333538;
+  --surface-hover: rgba(255, 255, 255, 0.07);
+  --surface-pressed: rgba(255, 255, 255, 0.12);
+  --on-surface: #e3e3e3;
+  --on-surface-strong: #ffffff;
+  --on-surface-variant: #c4c7c5;
+  --on-surface-muted: #9aa0a6;
+  --on-surface-low: #8e918f;
+  --outline-low: #2d2f31;
+  --outline-variant: #3c4043;
+  --primary: #a8c7fa;
+  --primary-container: #0842a0;
+  --on-primary-container: #d3e3fd;
+  --mobile-action-bg: rgba(168, 199, 250, 0.18);
+  --scrim: rgba(0, 0, 0, 0.6);
+
+  --glow-chat-1: rgba(66, 133, 244, 0.16);
+  --glow-chat-2: rgba(120, 175, 255, 0.08);
+  --glow-task-1: rgba(102, 118, 255, 0.2);
+  --glow-task-2: rgba(138, 130, 255, 0.09);
+
+  --composer-bg: #1e1f20;
+  --composer-shadow: 0 4px 20px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --composer-mobile-shadow: 0 4px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --seg-active-bg: #282a2c;
+  --seg-active-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  --menu-bg: #242527;
+  --menu-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+  --code-hdr-bg: #17181a;
+  --code-hdr-text: #e3e3e3;
+  --code-bg: #17181a;
+  --code-text: #f3f4f6;
+  --red: #f28b82;
+  --red-bg: rgba(242, 139, 130, 0.14);
+  --green: #81c995;
+  --amber: #fdd663;
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-button {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.14);
+  border-radius: 9999px;
+}
+html.dark *::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--surface);
+  color: var(--on-surface);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+#app {
+  height: var(--vvh);
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+}
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+input, textarea, select {
+  font-family: inherit;
+  color: var(--on-surface);
+  background: var(--surface);
+  border: 1px solid var(--outline-variant);
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus, textarea:focus, select:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.12);
+}
+
+/* Reusable Buttons */
+.btn-primary {
+  background: var(--primary);
+  color: #ffffff;
+  font-weight: 500;
+  padding: 9px 18px;
+  border-radius: 9999px;
+  font-size: 14px;
+  transition: opacity 0.15s, transform 0.1s;
+}
+html.dark .btn-primary { color: #062e6f; }
+.btn-primary:hover { opacity: 0.92; }
+
+.btn-tonal {
+  background: var(--surface-dim);
+  color: var(--on-surface);
+  font-weight: 500;
+  padding: 8px 16px;
+  border-radius: 9999px;
+  font-size: 13.5px;
+  transition: background 0.15s;
+}
+.btn-tonal:hover { background: var(--surface-hover); }
+
+.btn-outline {
+  background: transparent;
+  color: var(--on-surface);
+  border: 1px solid var(--outline-variant);
+  padding: 7px 14px;
+  border-radius: 9999px;
+  font-size: 13px;
+}
+.btn-outline:hover { background: var(--surface-hover); }
+
+.btn-danger {
+  background: var(--red-bg);
+  color: var(--red);
+  padding: 7px 13px;
+  border-radius: 9999px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.err-banner {
+  background: var(--red-bg);
+  color: var(--red);
+  border: 1px solid rgba(217, 48, 37, 0.22);
+  border-radius: 14px;
+  padding: 11px 14px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  margin-bottom: 12px;
+  max-width: 100%;
+  max-height: 180px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+/* ========= Official Gemini @property Dynamic Ambient Glow (Smooth Chat <-> Task Gradient Morph) ========= */
+@property --lm-glow-base {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgba(157, 210, 255, 0.62);
+}
+@property --lm-glow-mid {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgba(196, 228, 255, 0.36);
+}
+@property --lm-glow-edge {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgba(232, 244, 255, 0.08);
+}
+@property --lm-glow-x {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 54%;
+}
+@property --lm-glow-y {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 48%;
+}
+
+.lm-glow {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  --lm-glow-base: rgba(157, 210, 255, 0.62);
+  --lm-glow-mid: rgba(196, 228, 255, 0.36);
+  --lm-glow-edge: rgba(232, 244, 255, 0.08);
+  --lm-glow-x: 54%;
+  --lm-glow-y: 48%;
+  transition:
+    --lm-glow-base 650ms cubic-bezier(0.2, 0, 0, 1),
+    --lm-glow-mid 650ms cubic-bezier(0.2, 0, 0, 1),
+    --lm-glow-edge 650ms cubic-bezier(0.2, 0, 0, 1),
+    --lm-glow-x 650ms cubic-bezier(0.2, 0, 0, 1),
+    --lm-glow-y 650ms cubic-bezier(0.2, 0, 0, 1);
+}
+.lm-glow.mode-task {
+  --lm-glow-base: rgba(49, 134, 255, 0.44);
+  --lm-glow-mid: rgba(82, 89, 253, 0.34);
+  --lm-glow-edge: rgba(150, 157, 255, 0.12);
+  --lm-glow-x: 62%;
+  --lm-glow-y: 52%;
+}
+html.dark .lm-glow {
+  --lm-glow-base: rgba(66, 133, 244, 0.22);
+  --lm-glow-mid: rgba(120, 175, 255, 0.11);
+  --lm-glow-edge: rgba(66, 133, 244, 0.02);
+}
+html.dark .lm-glow.mode-task {
+  --lm-glow-base: rgba(49, 134, 255, 0.24);
+  --lm-glow-mid: rgba(82, 89, 253, 0.22);
+  --lm-glow-edge: rgba(150, 157, 255, 0.05);
+}
+.lm-glow::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  transform: translate(-50%, -50%);
+  width: min(1320px, 165%);
+  height: min(880px, 126%);
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse 48% 58% at var(--lm-glow-x) var(--lm-glow-y),
+    var(--lm-glow-base) 0%,
+    var(--lm-glow-mid) 44%,
+    var(--lm-glow-edge) 72%,
+    transparent 100%
+  );
+  filter: blur(48px);
+  animation: lmGlowBreath 8s ease-in-out infinite alternate;
+  transition: opacity 420ms ease, transform 650ms cubic-bezier(0.2, 0, 0, 1);
+}
+.lm-glow.mode-task::before {
+  transform: translate(-50%, -50%) scale(1.06);
+}
+.lm-glow::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  transform: translate(-50%, -50%);
+  width: min(760px, 95%);
+  height: min(440px, 64%);
+  border-radius: 50%;
+  background: radial-gradient(ellipse 52% 52% at 50% 48%, rgba(255, 255, 255, 0.56) 0%, transparent 72%);
+  filter: blur(28px);
+  opacity: 0.72;
+  transition: opacity 420ms ease;
+}
+html.dark .lm-glow::after {
+  opacity: 0.06;
+}
+.lm-glow.chat-active::before {
+  opacity: 0.14;
+}
+.lm-glow.chat-active::after {
+  opacity: 0;
+}
+@keyframes lmGlowBreath {
+  0% { filter: blur(46px); }
+  100% { filter: blur(54px); }
+}
+
+/* ========= Login Screen (Clean Official Google Light Sheet) ========= */
+.login-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--surface);
+  overflow: auto;
+}
+.login-card {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 400px;
+  background: var(--surface-bright);
+  border-radius: 28px;
+  padding: 36px 32px 32px;
+  box-shadow: var(--menu-shadow);
+}
+.login-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+.login-brand h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+.login-brand p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--on-surface-muted);
+}
+.field { margin-bottom: 14px; }
+.field label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  margin-bottom: 6px;
+}
+.field input, .field select, .field textarea { width: 100%; font-size: 16px; }
+
+/* ========= App Shell (Desktop + Mobile) ========= */
+.app-shell {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  position: relative;
+  background: var(--surface);
+}
+
+/* ========= Desktop Left Sidebar (Exact 288px Expanded #fff / 52px Collapsed #faf9f9 Luminous Rail) ========= */
+.drawer-scrim {
+  display: none;
+}
+.rail-only {
+  display: none !important;
+}
+.sidebar {
+  width: 288px;
+  min-width: 288px;
+  height: 100%;
+  background: var(--surface-bright);
+  display: flex;
+  flex-direction: column;
+  padding: 8px 8px 12px;
+  z-index: 30;
+  transition: width 0.2s cubic-bezier(0.2, 0, 0, 1), min-width 0.2s cubic-bezier(0.2, 0, 0, 1), background-color 0.2s ease, transform 0.24s cubic-bezier(0.2, 0, 0, 1);
+  border-right: 1px solid rgba(0, 0, 0, 0.03);
+}
+html.dark .sidebar { border-right-color: rgba(255, 255, 255, 0.05); }
+
+.sidebar.collapsed {
+  width: 52px;
+  min-width: 52px;
+  background: var(--surface);
+  border-right: none;
+  padding: 10px 8px 14px;
+}
+.sidebar.collapsed .hide-col { display: none !important; }
+.sidebar.collapsed .rail-only { display: inline-flex !important; }
+.sidebar.collapsed .side-header { justify-content: center; padding: 0; height: 36px; margin-bottom: 14px; }
+.sidebar.collapsed .side-logo-btn { width: 36px; height: 36px; padding: 0; justify-content: center; border-radius: 9999px; }
+.sidebar.collapsed .nav-group { gap: 4px; align-items: center; }
+.sidebar.collapsed .nav-row { justify-content: center; padding: 0; width: 36px; height: 36px; margin: 0 auto; }
+.sidebar.collapsed .side-footer {
+  margin-top: auto;
+  flex-direction: column-reverse;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0 0;
+}
+.sidebar.collapsed .side-user-btn {
+  flex: 0 0 auto;
+  padding: 0;
+  width: 36px;
+  height: 36px;
+  justify-content: center;
+}
+
+.side-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 44px;
+  padding: 0 4px 0 8px;
+  margin-bottom: 8px;
+}
+.side-logo-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  font-family: var(--font-display);
+  font-size: 17.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+  letter-spacing: -0.01em;
+}
+.side-logo-btn:hover { background: var(--surface-hover); }
+
+.side-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.circle-icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+  transition: background 0.15s, color 0.15s;
+}
+.circle-icon-btn:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+
+.side-search-wrap {
+  padding: 0 4px 8px;
+}
+.side-search-wrap input {
+  width: 100%;
+  height: 34px;
+  border-radius: 9999px;
+  background: var(--surface-dim);
+  border: none;
+  padding: 0 14px;
+  font-size: 13.5px;
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--on-surface);
+  text-align: left;
+  width: 100%;
+  transition: background 0.12s;
+}
+.nav-row svg { flex-shrink: 0; color: var(--on-surface); }
+.nav-row:hover { background: var(--surface-hover); }
+.nav-row.active {
+  background: var(--surface-dim);
+  font-weight: 500;
+}
+
+.side-notebooks-wrap {
+  padding: 14px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.side-notebooks-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 4px 10px 4px 12px;
+  border-radius: 9999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  text-align: left;
+  transition: background 0.12s;
+}
+.side-notebooks-hdr:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+.side-nb-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-muted);
+  transform: rotate(-90deg);
+  transition: transform 0.18s cubic-bezier(0.2, 0, 0, 1);
+}
+.side-nb-chev.open {
+  transform: rotate(0deg);
+}
+.side-nb-new {
+  font-size: 13.5px;
+}
+
+.side-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 8px 4px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+}
+
+.recent-scroll {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-right: 2px;
+}
+.recent-scroll::-webkit-scrollbar { width: 5px; }
+.recent-scroll::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.12); border-radius: 999px; }
+
+.conv-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  font-size: 13.5px;
+  color: var(--on-surface);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+.conv-item:hover { background: var(--surface-hover); }
+.conv-item.active {
+  background: #e8f0fe;
+  color: #041e49;
+  font-weight: 500;
+}
+html.dark .conv-item.active {
+  background: rgba(168, 199, 250, 0.18);
+  color: #d3e3fd;
+}
+.conv-item-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes gemSpin {
+  to { transform: rotate(360deg); }
+}
+.conv-running-spin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-left: 6px;
+  color: var(--on-surface-variant);
+  animation: gemSpin 0.95s linear infinite;
+}
+.conv-item:hover .conv-running-spin {
+  display: none;
+}
+.conv-item-acts {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  margin-left: 6px;
+}
+.conv-item:hover .conv-item-acts { display: flex; }
+.conv-act-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-muted);
+}
+.conv-act-btn:hover { background: var(--surface-pressed); color: var(--on-surface); }
+
+/* Sidebar Bottom Account Footer (Exact 1:1 with lemi musili / Ultra + Gear) */
+.side-footer {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 4px 2px 6px;
+  margin-top: 6px;
+}
+.side-user-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 9999px;
+  text-align: left;
+}
+.side-user-btn:hover { background: var(--surface-hover); }
+.avatar-circle {
+  width: 30px;
+  height: 30px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
+  background: linear-gradient(135deg, #4285f4 0%, #8e63f6 100%);
+  position: relative;
+}
+.avatar-circle.has-img {
+  background: transparent;
+  padding: 0;
+  overflow: hidden;
+}
+.avatar-circle-img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+.avatar-status-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid var(--surface-bright);
+  background: var(--green);
+}
+.avatar-status-dot.amber { background: var(--amber); }
+.avatar-status-dot.red { background: var(--red); }
+
+.user-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+.user-meta-name {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.user-meta-sub {
+  font-size: 11.5px;
+  color: var(--on-surface-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ========= Main Content Stage ========= */
+.main-stage {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--stage-surface);
+}
+
+/* Desktop Floating Top-Right Bar */
+.desktop-top-right {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px;
+  border-radius: 9999px;
+  background: rgba(250, 250, 250, 0.86);
+  backdrop-filter: blur(8px);
+}
+html.dark .desktop-top-right {
+  background: rgba(19, 19, 20, 0.84);
+}
+.top-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  background: var(--surface-dim);
+  color: var(--on-surface);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 0.15s;
+}
+.top-pill-btn:hover { background: var(--surface-hover); }
+.top-pill-btn.status-pill-ro {
+  cursor: default;
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+.top-pill-btn.status-pill-ro:hover { background: var(--surface-dim); }
+.top-pill-btn.admin-pill-subtle {
+  opacity: 0.78;
+}
+.top-pill-btn.admin-pill-subtle:hover { opacity: 1; }
+
+/* Narrow/Mobile Header (Hidden on >= 960px Desktop) */
+.mobile-header {
+  display: none;
+}
+
+/* Workspace Body (Chat + optional Split Remote Browser / Canvas Drawer — NO trapped stacking context!) */
+.workspace-split {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.chat-pane {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 1;
+}
+
+/* ========= Zero-State Center Hero (Desktop 1:1 — Heading ~334px, Composer ~418px on 900px) ========= */
+.zero-state-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 10vh 24px 0;
+  width: 100%;
+  overflow-y: auto;
+}
+.zero-sparkle-mobile {
+  display: none;
+}
+.zero-title {
+  margin: 0 0 36px;
+  font-family: var(--font-display);
+  font-size: 36px;
+  font-weight: 400;
+  line-height: 44px;
+  letter-spacing: -0.015em;
+  color: var(--on-surface);
+  text-align: center;
+  transition: opacity 180ms ease, transform 240ms cubic-bezier(0.2, 0, 0, 1);
+}
+.zero-title.mode-fading,
+.suggestions-list.mode-fading {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+/* ========= Floating White Pill Composer (Exact 660x64 Desktop / 358x62 Mobile) ========= */
+.composer-dock {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.chat-pane.has-messages .composer-dock {
+  position: relative;
+  z-index: 6;
+  padding: 6px 24px 10px;
+  background: var(--stage-surface);
+}
+.chat-pane.has-messages .composer-dock::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 8px;
+  top: -36px;
+  height: 36px;
+  background: linear-gradient(to bottom, rgba(250, 250, 250, 0) 0%, var(--stage-surface) 92%);
+  pointer-events: none;
+  z-index: 4;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+.chat-pane.has-messages .composer-dock.has-scroll-fade::before {
+  opacity: 1;
+}
+html.dark .chat-pane.has-messages .composer-dock::before {
+  background: linear-gradient(to bottom, rgba(19, 19, 20, 0) 0%, var(--stage-surface) 92%);
+}
+.chat-pane.has-messages .mode-seg-wrap {
+  display: none !important;
+}
+.scroll-bottom-btn {
+  position: absolute;
+  top: -40px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  color: var(--on-surface-variant);
+  border: 1px solid var(--outline-low);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 15;
+  transition: background 0.15s, transform 0.15s;
+}
+.scroll-bottom-btn.visible { display: inline-flex; }
+.scroll-bottom-btn:hover { background: var(--surface-dim); color: var(--on-surface); }
+
+.composer-disclaimer {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--on-surface-muted);
+  text-align: center;
+}
+
+.tool-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 6px 8px;
+}
+.tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 9999px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.tool-chip button {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+}
+.tool-chip button:hover { background: rgba(0, 0, 0, 0.08); }
+.composer-pill {
+  position: relative;
+  width: min(660px, 100%);
+  background: var(--composer-bg);
+  border-radius: 32px;
+  box-shadow: var(--composer-shadow);
+  padding: 10px 12px 10px 14px;
+  transition: box-shadow 0.2s, border-radius 0.2s;
+}
+.composer-pill.dragover {
+  box-shadow: 0 0 0 2px var(--primary), var(--composer-shadow);
+}
+.composer-pill.multiline {
+  border-radius: 26px;
+}
+/* 1:1 Official 3-Row Image Mode Composer (final_step_279.png / Image 3 Right — 708px in active chat) */
+.composer-pill.gem-chat-img-composer {
+  width: min(660px, 100%);
+  border-radius: 28px;
+  padding: 14px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chat-pane.has-messages .composer-pill.gem-chat-img-composer {
+  width: min(708px, 100%);
+  border-radius: 28px;
+  padding: 14px 16px 14px;
+}
+.composer-ta.gem-img-ta {
+  padding: 4px 4px;
+  min-height: 32px;
+  font-size: 15.5px;
+}
+.gem-images-tool-pill.is-deselectable {
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.gem-images-tool-pill.is-deselectable:hover {
+  background: var(--surface-active-pill);
+}
+
+.attach-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 4px 10px;
+}
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface-container);
+  border-radius: 14px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--on-surface);
+  max-width: 260px;
+}
+.attach-chip img {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.attach-chip-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+.attach-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.attach-chip-sub {
+  font-size: 11px;
+  color: var(--on-surface-muted);
+}
+
+.composer-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+}
+.plus-btn {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface);
+  flex-shrink: 0;
+  transition: background 0.15s, transform 0.18s;
+}
+.plus-btn:hover { background: var(--surface-hover); }
+.plus-btn.open {
+  background: var(--surface-dim);
+}
+.plus-blue-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #0b57d0;
+}
+.plus-btn.open .plus-blue-dot { display: none; }
+
+.composer-ta {
+  flex: 1;
+  min-width: 0;
+  min-height: 36px;
+  border: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  resize: none;
+  padding: 6px 4px;
+  font-size: 16px;
+  line-height: 24px;
+  max-height: 168px;
+  overflow-y: auto;
+  color: var(--on-surface);
+}
+.composer-ta::placeholder { color: var(--on-surface-muted); opacity: 1; }
+
+.model-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--on-surface);
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background 0.15s;
+}
+.model-trigger:hover { background: var(--surface-dim); }
+.model-trigger.open { background: var(--surface-active-pill); }
+.model-trigger .tier-sub {
+  font-weight: 400;
+  color: var(--on-surface-muted);
+}
+
+.composer-action-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
+  transition: background 0.15s, color 0.15s, transform 0.12s;
+}
+.composer-action-btn:hover { background: var(--surface-hover); color: var(--on-surface); }
+.composer-action-btn.send-ready {
+  background: var(--primary);
+  color: #ffffff;
+  transition: background 360ms cubic-bezier(0.2, 0, 0, 1), transform 0.12s;
+}
+.composer-pill.mode-task .composer-action-btn.send-ready {
+  background: linear-gradient(135deg, #3186ff 0%, #5259fd 100%);
+}
+html.dark .composer-action-btn.send-ready { color: #062e6f; }
+html.dark .composer-pill.mode-task .composer-action-btn.send-ready { color: #ffffff; }
+.composer-action-btn.stop-ready {
+  background: var(--on-surface);
+  color: var(--surface);
+}
+.mobile-live-btn { display: none; }
+
+/* ========= Segmented Chat | Task Pill (1:1 Official .gem-segmented-button-row + Gliding Slider) ========= */
+.mode-seg-wrap {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  height: 40px;
+  padding: 2px;
+  border-radius: 9999px;
+  margin-top: 14px;
+  background: var(--seg-track-bg);
+}
+html.dark .mode-seg-wrap {
+  background: var(--seg-track-bg);
+}
+.mode-seg-slider {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 9999px;
+  background: var(--seg-active-bg);
+  box-shadow: var(--seg-active-shadow);
+  transform: translateX(0%);
+  transition: transform 300ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 300ms ease;
+  pointer-events: none;
+  z-index: 0;
+}
+html.dark .mode-seg-slider {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+.mode-seg-wrap[data-mode="task"] .mode-seg-slider {
+  transform: translateX(100%);
+}
+.mode-seg-btn {
+  position: relative;
+  z-index: 1;
+  height: 36px;
+  min-width: 58px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--on-surface-variant);
+  transition: color 220ms ease;
+  text-align: center;
+}
+.mode-seg-btn:hover { color: var(--on-surface-strong); }
+.mode-seg-btn.active {
+  color: var(--on-surface-strong);
+  font-weight: 500;
+}
+
+/* ========= Desktop 3-Row Suggestion List (1:1 with Official Ultra final_step_101.png) ========= */
+.suggestions-list {
+  width: min(636px, 100%);
+  margin-top: 22px;
+  padding: 0 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  transition: opacity 180ms ease, transform 240ms cubic-bezier(0.2, 0, 0, 1);
+}
+.suggestion-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 46px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  font-size: 14.5px;
+  color: var(--on-surface);
+  text-align: left;
+  transition: background 0.15s;
+}
+.suggestion-row svg { flex-shrink: 0; color: var(--on-surface-variant); }
+.suggestion-row:hover {
+  background: rgba(255, 255, 255, 0.72);
+}
+html.dark .suggestion-row:hover { background: var(--surface-hover); }
+
+/* ========= Active Chat Messages Thread (1:1 Official Luminous LR26 Conversation) ========= */
+.thread-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 56px 24px 44px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 0, 0, 0.16) transparent;
+}
+html.dark .thread-scroll {
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+.thread-scroll::-webkit-scrollbar { width: 6px; }
+.thread-scroll::-webkit-scrollbar-track { background: transparent; }
+.thread-scroll::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 999px; }
+html.dark .thread-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.18); }
+.thread-inner {
+  max-width: 708px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.msg-row {
+  margin-bottom: 24px;
+}
+.msg-row.user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.user-bubble {
+  position: relative;
+  max-width: min(508px, 85%);
+  background: var(--surface-dim);
+  color: var(--on-surface);
+  border-radius: 36px;
+  padding: 18px 26px;
+  font-size: 16px;
+  line-height: 1.56;
+  word-break: break-word;
+}
+.user-bubble.has-expand {
+  padding-right: 48px;
+}
+.user-bubble.is-clamped .user-bubble-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.user-bubble-expand-btn {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: 28px;
+  height: 28px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  color: var(--on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+  transition: background 0.15s, color 0.15s;
+}
+.user-bubble-expand-btn:hover {
+  background: var(--surface-active-pill);
+  color: var(--on-surface);
+}
+.user-bubble-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.user-bubble-atts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.user-msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.msg-row.user:hover .user-msg-actions { opacity: 1; }
+
+.msg-row.assistant {
+  display: block;
+}
+.ai-content-col {
+  width: 100%;
+  min-width: 0;
+  font-size: 16px;
+  line-height: 1.72;
+  color: var(--on-surface);
+}
+.ai-content-col h1, .ai-content-col h2, .ai-content-col h3, .ai-content-col h4 {
+  font-family: var(--font-display);
+  font-weight: 500;
+  color: var(--on-surface);
+  line-height: 1.4;
+  margin: 22px 0 10px;
+}
+.ai-content-col h3 { font-size: 18px; }
+.ai-content-col p { margin: 0 0 14px; }
+.ai-content-col p:last-child { margin-bottom: 0; }
+
+/* Exact 1:1 Official Gemini LR26 Hollow-Circle Unordered Bullets (.enable-lr26-markdown-styling ul > li::before) */
+.ai-content-col ul {
+  list-style-type: none;
+  margin: 10px 0 18px;
+  padding-inline-start: 3px;
+}
+.ai-content-col ul > li {
+  position: relative;
+  padding-inline-start: 34px;
+  margin-bottom: 12px;
+  line-height: 1.68;
+}
+.ai-content-col ul > li::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0.62em;
+  width: 8.5px;
+  height: 8.5px;
+  background-color: var(--on-surface);
+  -webkit-mask-image: url("data:image/svg+xml;utf8,<svg width='9' height='9' viewBox='0 0 9 9' fill='none' xmlns='http://www.w3.org/2000/svg'><circle cx='4.3' cy='4.3' r='3.65' stroke='black' stroke-width='1.3'/></svg>");
+  mask-image: url("data:image/svg+xml;utf8,<svg width='9' height='9' viewBox='0 0 9 9' fill='none' xmlns='http://www.w3.org/2000/svg'><circle cx='4.3' cy='4.3' r='3.65' stroke='black' stroke-width='1.3'/></svg>");
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+.ai-content-col ol {
+  list-style-type: decimal;
+  margin: 10px 0 18px;
+  padding-inline-start: 18px;
+}
+.ai-content-col ol > li {
+  padding-inline-start: 18px;
+  margin-bottom: 12px;
+  line-height: 1.68;
+}
+.ai-content-col a {
+  color: var(--primary);
+  text-decoration: underline solid var(--primary);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+  transition: opacity 0.14s, color 0.14s;
+}
+.ai-content-col a:hover {
+  opacity: 0.84;
+}
+.ai-content-col blockquote {
+  position: relative;
+  margin: 14px 0 18px 8px;
+  padding: 2px 0 2px 28px;
+  border-left: none;
+  font-family: var(--font-mono);
+  font-size: 15.5px;
+  line-height: 1.6;
+  font-style: italic;
+  color: var(--on-surface-variant);
+}
+.ai-content-col blockquote::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  background-image: radial-gradient(circle, var(--on-surface-muted) 1px, transparent 1.2px);
+  background-size: 2px 6px;
+  background-repeat: repeat-y;
+}
+.ai-content-col hr {
+  border: 0;
+  border-top: 1px solid var(--outline-low);
+  margin: 18px 0;
+}
+
+/* 1:1 Official Gemini Scrollable Table Block (table-block) */
+.gem-table-wrap {
+  margin: 18px 0 20px;
+  width: 100%;
+  max-width: 100%;
+}
+.gem-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  padding-bottom: 6px;
+}
+.gem-table-scroll::-webkit-scrollbar { height: 6px; }
+.gem-table-scroll::-webkit-scrollbar-track { background: transparent; }
+.gem-table-scroll::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.16); border-radius: 999px; }
+html.dark .gem-table-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); }
+.gem-table-scroll table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--on-surface);
+}
+.gem-table-scroll thead th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--on-surface);
+  padding: 12px 16px 12px 0;
+  border-bottom: 1px solid var(--outline-variant);
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+.gem-table-scroll tbody td {
+  padding: 14px 16px 14px 0;
+  border-bottom: 1px solid var(--outline-low);
+  vertical-align: top;
+  max-width: 280px;
+  word-break: break-word;
+}
+.gem-table-scroll tbody tr:last-child td {
+  border-bottom: 1px solid var(--outline-low);
+}
+.gem-table-scroll tbody tr:hover td {
+  background: var(--surface-low);
+}
+.gem-table-scroll a {
+  color: var(--primary);
+  text-decoration: underline solid var(--primary);
+  text-underline-offset: 3px;
+}
+.gem-table-scroll a:hover {
+  opacity: 0.84;
+}
+.ai-content-col p code, .ai-content-col li code, .gem-table-scroll code {
+  background: #eef2f6;
+  color: #3c4043;
+  border-radius: 7px;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+}
+html.dark .ai-content-col p code,
+html.dark .ai-content-col li code,
+html.dark .gem-table-scroll code {
+  background: #2b2d30;
+  color: #e3e3e3;
+}
+
+/* =========================================================================
+   1:1 OFFICIAL GEMINI INLINE CANVAS CARD (.gem-inline-canvas — Image 2 & step_264_shot_1..3.png)
+   ========================================================================= */
+.ai-segments-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  width: 100%;
+  min-width: 0;
+}
+.gem-inline-canvas {
+  width: 100%;
+  max-width: 708px;
+  box-sizing: border-box;
+  margin: 16px 0 22px;
+  background: var(--surface-bright);
+  border-radius: 28px;
+  border: 1px solid rgba(0, 0, 0, 0.055);
+  box-shadow: 0 2px 18px rgba(0, 0, 0, 0.035), 0 1px 2px rgba(0, 0, 0, 0.02);
+  padding: 18px 32px 32px;
+}
+html.dark .gem-inline-canvas {
+  background: #1e1f20;
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.35);
+}
+/* NO horizontal border-bottom line between header and body (Exact Image 2 match!) */
+.gem-inline-canvas-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 0 14px;
+  border-bottom: none;
+}
+.gem-inline-canvas-title {
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gem-inline-canvas-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.gem-ic-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+  transition: background 0.14s, color 0.14s, opacity 0.14s;
+}
+.gem-ic-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+.gem-ic-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+.gem-ic-export-pill {
+  height: 36px;
+  padding: 0 12px 0 14px;
+  margin: 0 4px;
+  border-radius: 9999px;
+  background: var(--surface-dim);
+  color: var(--on-surface);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.14s;
+}
+.gem-ic-export-pill:hover,
+.gem-ic-export-pill.open {
+  background: var(--surface-active-pill);
+}
+.gem-inline-canvas-doc h1 {
+  font-family: var(--font-display);
+  font-size: 24px;
+  line-height: 1.38;
+  font-weight: 500;
+  margin: 6px 0 18px;
+  color: var(--on-surface);
+}
+.gem-inline-canvas-doc h2 {
+  font-family: var(--font-display);
+  font-size: 18.5px;
+  line-height: 1.44;
+  font-weight: 500;
+  margin: 22px 0 12px;
+  color: var(--on-surface);
+}
+.gem-inline-canvas-doc h3 {
+  font-family: var(--font-display);
+  font-size: 16.5px;
+  line-height: 1.45;
+  font-weight: 500;
+  margin: 18px 0 10px;
+  color: var(--on-surface);
+}
+.gem-inline-canvas-doc p,
+.gem-inline-canvas-doc li {
+  font-size: 15.5px;
+  line-height: 1.72;
+  color: var(--on-surface);
+}
+.gem-inline-canvas-doc a {
+  color: var(--primary);
+  text-decoration: underline solid var(--primary);
+  text-underline-offset: 3px;
+}
+.gem-canvas-loading-shimmer {
+  padding: 20px 0;
+  font-size: 14px;
+  color: var(--on-surface-muted);
+}
+
+/* 1:1 Official Gemini Inline SVG Diagram Card (div.svg-preview — step_289_shot_1.png, Pure Native <svg>!) */
+.gem-svg-preview-card {
+  width: 100%;
+  max-width: 708px;
+  box-sizing: border-box;
+  margin: 18px 0 22px;
+  padding: 24px 28px;
+  border-radius: 28px;
+  background: var(--surface-bright);
+  border: 1px solid rgba(0, 0, 0, 0.045);
+  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.03);
+  overflow-x: auto;
+  /* Exact Luminous GenUI CSS variables from official #genui-host-injected-css */
+  --text-primary: #000000;
+  --text-secondary: rgba(0, 0, 0, 0.58);
+  --text-tertiary: rgba(0, 0, 0, 0.08);
+  --bg: #faf9f9;
+  --bg-card: #e9eef6;
+  --border: rgba(0, 0, 0, 0.1);
+  --grid: rgba(0, 0, 0, 0.08);
+  --accent: #4285f4;
+  --accent-container: #dcf1ff;
+  --success: #008052;
+  --success-container: #daf9d4;
+  --danger: #de2d29;
+  --danger-container: #ffdeec;
+  --warning: #00639b;
+  --warning-container: #c2e7ff;
+  color: var(--text-primary);
+  font-family: "Noto Sans SC", var(--font-sans);
+}
+html.dark .gem-svg-preview-card {
+  background: #1e1f20;
+  border-color: rgba(255, 255, 255, 0.08);
+  --text-primary: #f1f3f4;
+  --text-secondary: rgba(241, 243, 244, 0.65);
+  --text-tertiary: rgba(255, 255, 255, 0.1);
+  --bg: #1e1f20;
+  --bg-card: #2b2f36;
+  --border: rgba(255, 255, 255, 0.14);
+  --grid: rgba(255, 255, 255, 0.08);
+  --accent: #8ab4f8;
+  --accent-container: #1b3a5c;
+  --success: #81c995;
+  --success-container: #143823;
+  --danger: #f28b82;
+  --danger-container: #4a1c1d;
+  --warning: #78d9ec;
+  --warning-container: #173a47;
+}
+.gem-svg-preview-card svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* Collapsed <gem-processing-card> / <immersive-entry-chip> Card */
+.gem-processing-chip {
+  width: 100%;
+  max-width: 708px;
+  box-sizing: border-box;
+  margin: 12px 0 16px;
+  padding: 14px 16px 14px 18px;
+  border-radius: 20px;
+  background: var(--surface-dim);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.gem-proc-chip-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+.gem-proc-chip-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  background: var(--surface-bright);
+  color: var(--on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.gem-proc-chip-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.gem-proc-chip-title {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gem-proc-chip-sub {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+}
+.gem-proc-chip-open {
+  height: 36px;
+  padding: 0 18px;
+  border-radius: 9999px;
+  background: var(--primary);
+  color: #ffffff;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  transition: opacity 0.14s, transform 0.12s;
+}
+html.dark .gem-proc-chip-open {
+  color: #062e6f;
+}
+.gem-proc-chip-open:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+/* =========================================================================
+   1:1 OFFICIAL GEMINI GENERATED IMAGE CARD (.gem-gen-image-card — Image 3 Right & final_step_279.png)
+   ========================================================================= */
+.gem-gen-image-card {
+  position: relative;
+  width: 100%;
+  max-width: 708px;
+  margin: 14px 0 16px;
+  border-radius: 28px;
+  overflow: hidden;
+  background: var(--surface-dim);
+  line-height: 0;
+}
+.gem-gen-img {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 28px;
+  cursor: zoom-in;
+}
+.gem-gen-img-controls {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 3;
+}
+.gem-gen-img-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  background: rgba(226, 230, 235, 0.78);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #1f1f1f;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+  transition: background 0.15s, transform 0.12s;
+}
+.gem-gen-img-btn:hover {
+  background: rgba(245, 247, 250, 0.94);
+  transform: scale(1.04);
+}
+html.dark .gem-gen-img-btn {
+  background: rgba(30, 31, 32, 0.72);
+  color: #f1f3f4;
+}
+html.dark .gem-gen-img-btn:hover {
+  background: rgba(45, 47, 50, 0.9);
+}
+
+@keyframes gemImgShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.gem-gen-image-shimmer {
+  width: 100%;
+  max-width: 708px;
+  aspect-ratio: 16 / 9;
+  margin: 14px 0 16px;
+  border-radius: 28px;
+  background: linear-gradient(110deg, var(--surface-dim) 25%, var(--surface-bright) 48%, var(--surface-dim) 72%);
+  background-size: 220% 100%;
+  animation: gemImgShimmer 1.8s ease-in-out infinite;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--outline-low);
+}
+.gem-gen-shimmer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  color: var(--on-surface-variant);
+  font-size: 13.5px;
+  font-weight: 500;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
+}
+
+@media (max-width: 600px) {
+  .gem-inline-canvas {
+    padding: 14px 18px 22px;
+    border-radius: 22px;
+  }
+  .gem-inline-canvas-tools .gem-ic-hist:disabled {
+    display: none;
+  }
+  .gem-ic-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .gem-ic-export-pill {
+    height: 32px;
+    padding: 0 9px 0 10px;
+    margin: 0 2px;
+    font-size: 12.5px;
+    gap: 4px;
+  }
+  .gem-inline-canvas-doc h1 {
+    font-size: 20px;
+  }
+  .gem-inline-canvas-doc h2 {
+    font-size: 17px;
+  }
+  .gem-gen-image-card,
+  .gem-gen-img,
+  .gem-gen-image-shimmer {
+    border-radius: 22px;
+  }
+}
+
+/* 1:1 Official Gemini LR26 Luminous Code Block (step_208_shot_2.png — Unified #141414 Card + Icon Header) */
+.gem-code-block {
+  margin: 16px 0 20px;
+  border-radius: 22px;
+  overflow: hidden;
+  background: var(--code-bg);
+}
+.gem-code-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 14px 4px 20px;
+  background: var(--code-hdr-bg);
+  color: var(--code-hdr-text);
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 500;
+}
+.gem-code-hdr-btns {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.gem-code-hdr-btns button {
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.85);
+  transition: background 0.14s, color 0.14s;
+}
+.gem-code-hdr-btns button:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
+
+.gem-code-block pre {
+  margin: 0;
+  background: var(--code-bg);
+  color: var(--code-text);
+  overflow-x: auto;
+}
+.gem-code-block pre code {
+  display: block;
+  padding: 10px 20px 20px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 1.55;
+  color: #ffffff;
+  background: transparent !important;
+}
+/* Official Luminous Code Syntax Palette */
+.gem-code-block .hljs-comment,
+.gem-code-block .hljs-quote { color: #808080; font-style: normal; }
+.gem-code-block .hljs-string,
+.gem-code-block .hljs-regexp,
+.gem-code-block .hljs-addition { color: #2a9c00; }
+.gem-code-block .hljs-keyword,
+.gem-code-block .hljs-selector-tag { color: #3186ff; }
+.gem-code-block .hljs-title,
+.gem-code-block .hljs-section,
+.gem-code-block .hljs-function { color: #7372fe; }
+.gem-code-block .hljs-built_in,
+.gem-code-block .hljs-type { color: #fb71f4; }
+.gem-code-block .hljs-number,
+.gem-code-block .hljs-literal { color: #ffbe00; }
+.gem-code-block .hljs-variable,
+.gem-code-block .hljs-attr,
+.gem-code-block .hljs-property { color: #00bba4; }
+.gem-code-block .hljs-deletion { color: #ff5e16; }
+
+.msg-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 10px;
+}
+.msg-act-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+  transition: background 0.12s, color 0.12s;
+}
+.msg-act-btn:hover { background: var(--surface-hover); color: var(--on-surface); }
+.msg-act-btn.active { color: var(--primary); background: var(--primary-container); }
+
+/* 1:1 Official Gemini LR26 Collapsible spark-thinking-steps Timeline */
+.spark-thinking {
+  margin: 0 0 16px;
+}
+.spark-thinking-hdr {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 15px;
+  line-height: 1.5;
+  font-weight: 400;
+  color: var(--on-surface-variant);
+  user-select: none;
+  padding: 4px 0;
+}
+.spark-thinking-hdr::-webkit-details-marker { display: none; }
+.spark-thinking-hdr:hover { color: var(--on-surface); }
+.spark-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
+  transition: transform 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+.spark-thinking[open] .spark-chevron {
+  transform: rotate(90deg);
+}
+.spark-steps-list {
+  margin-top: 8px;
+  padding: 2px 0 6px;
+  display: flex;
+  flex-direction: column;
+}
+.spark-step-row {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  min-height: 30px;
+}
+.spark-step-marker {
+  width: 20px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+  position: relative;
+}
+.spark-vert-line {
+  width: 1.5px;
+  height: 100%;
+  min-height: 28px;
+  background: var(--outline-variant);
+  border-radius: 2px;
+}
+.spark-step-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--on-surface-muted);
+  padding: 4px 0;
+}
+.spark-step-row.has-icon .spark-step-text {
+  color: var(--on-surface-variant);
+}
+
+/* 1:1 Official Gemini Follow-Up Suggestion Cards (.elicitations-container) */
+.elicitations-block {
+  margin-top: 22px;
+}
+.elicitations-heading {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--on-surface);
+  margin-bottom: 12px;
+}
+.elicitations-grid {
+  display: flex;
+  flex-flow: row wrap;
+  gap: 12px;
+}
+.elicitation-card {
+  flex: 1 1 112px;
+  min-height: 148px;
+  padding: 16px;
+  border-radius: 20px;
+  background: var(--surface-container);
+  color: var(--on-surface);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-start;
+  text-align: left;
+  gap: 14px;
+  font-size: 14px;
+  line-height: 1.5;
+  transition: background 0.16s ease, transform 0.16s ease;
+}
+.elicitation-card:hover {
+  background: var(--surface-active-pill);
+  transform: translateY(-1px);
+}
+.elicitation-card:active {
+  transform: translateY(0);
+}
+.elicitation-card-icon {
+  display: inline-flex;
+  color: var(--on-surface-variant);
+}
+
+/* 1:1 Official Gemini Task Complete Status Footer (remy-goal-status-footer) */
+.goal-status-footer {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 18px;
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+.goal-status-icon {
+  display: inline-flex;
+  color: #3186ff;
+}
+
+/* 1:1 Official Gemini Task "Remote browser" Split Panel (>= 960px Side-by-Side / <= 959px Clean Full Card Below Header) */
+.workspace-split.has-remote-browser .chat-pane {
+  flex: 0 0 min(468px, 40%);
+  max-width: 488px;
+}
+.workspace-split.has-remote-browser .thread-scroll {
+  padding: 54px 20px 24px;
+}
+.workspace-split.has-remote-browser .thread-inner {
+  max-width: 100%;
+}
+.workspace-split.has-remote-browser .composer-dock {
+  padding: 8px 16px 10px;
+}
+.remote-browser-pane {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 20px 24px 20px 8px;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 2;
+}
+.rb-panel-card {
+  flex: 1;
+  min-height: 0;
+  background: var(--surface-bright);
+  border-radius: 28px;
+  border: 1px solid rgba(0, 0, 0, 0.04);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.045), 0 1px 2px rgba(0, 0, 0, 0.03);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+html.dark .rb-panel-card {
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 6px 32px rgba(0, 0, 0, 0.4);
+}
+.rb-panel-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 20px 12px 24px;
+  flex-shrink: 0;
+}
+.rb-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+.rb-panel-body {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 22px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.rb-panel-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 14px;
+  border: 1px solid rgba(0, 0, 0, 0.05);
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.04);
+  display: block;
+}
+html.dark .rb-panel-img { border-color: rgba(255, 255, 255, 0.08); }
+.rb-panel-caption {
+  padding: 10px 24px 20px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--on-surface-muted);
+  flex-shrink: 0;
+}
+
+/* Thoughts & Task Card (Clean Material 3 Card) */
+.thoughts-card {
+  background: var(--surface-low);
+  border: 1px solid var(--outline-low);
+  border-radius: 16px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  font-size: 13.5px;
+  color: var(--on-surface-variant);
+}
+.thoughts-card summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+.task-card {
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  border-radius: 20px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+}
+.task-card-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--primary);
+  margin-bottom: 8px;
+}
+.task-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  padding: 4px 0;
+  color: var(--on-surface);
+}
+
+/* Generated File Download Cards */
+.artifact-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+.artifact-card {
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  border-radius: 16px;
+  padding: 12px 14px;
+  max-width: 340px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+}
+.artifact-card img {
+  max-width: 260px;
+  border-radius: 12px;
+  display: block;
+  margin-bottom: 8px;
+}
+.artifact-dl-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--primary);
+}
+.artifact-dl-link:hover { text-decoration: underline; }
+.artifact-dl-link:disabled { opacity: 0.6; cursor: wait; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* ========= Floating Popover Menus (Exact 1:1 LR26 Model Switcher, + Tools, Settings) ========= */
+.popover-menu {
+  position: fixed;
+  z-index: 80;
+  background: var(--menu-bg);
+  border-radius: 20px;
+  box-shadow: var(--menu-shadow);
+  padding: 8px;
+  min-width: 220px;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  border: 1px solid rgba(0, 0, 0, 0.04);
+}
+.popover-menu.model-menu {
+  width: 222px;
+}
+.popover-menu.plus-menu {
+  width: 240px;
+}
+.popover-menu.settings-menu {
+  width: 244px;
+}
+.popover-submenu {
+  position: fixed;
+  z-index: 85;
+  background: var(--menu-bg);
+  border-radius: 20px;
+  box-shadow: var(--menu-shadow);
+  padding: 8px;
+  width: 204px;
+  border: 1px solid rgba(0, 0, 0, 0.04);
+}
+html.dark .popover-menu, html.dark .popover-submenu { border-color: rgba(255, 255, 255, 0.08); }
+
+.pop-sec-hdr {
+  padding: 6px 12px 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--on-surface-muted);
+  letter-spacing: 0.01em;
+}
+.pop-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  font-size: 14px;
+  color: var(--on-surface);
+  text-align: left;
+  transition: background 0.12s;
+}
+.pop-item:hover, .pop-item.sub-open { background: var(--surface-hover); }
+.pop-item-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.pop-item-left svg { flex-shrink: 0; color: var(--on-surface-variant); }
+
+/* Leading Left-Checkmark Radio Row (Exact 1:1 with final_step_101.png!) */
+.pop-radio-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px 9px 8px;
+  border-radius: 12px;
+  text-align: left;
+  color: var(--on-surface);
+  transition: background 0.12s;
+}
+.pop-radio-item:hover { background: var(--surface-hover); }
+.pop-check-col {
+  width: 22px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface);
+}
+.pop-radio-body {
+  flex: 1;
+  min-width: 0;
+}
+.pop-radio-title {
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.3;
+  color: var(--on-surface);
+}
+.pop-radio-item.checked .pop-radio-title {
+  font-weight: 500;
+}
+.pop-item-sub {
+  display: block;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--on-surface-muted);
+  margin-top: 2px;
+}
+.pop-divider {
+  height: 1px;
+  background: var(--outline-low);
+  margin: 6px 6px;
+}
+.pop-inline-sub {
+  margin: 4px 0 4px 14px;
+  padding-left: 8px;
+  border-left: 2px solid var(--outline-low);
+}
+
+/* ========= Canvas Right / Fullscreen Drawer ========= */
+.canvas-drawer {
+  width: 50%;
+  max-width: 720px;
+  background: var(--surface-bright);
+  border-left: 1px solid var(--outline-low);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 40;
+}
+.canvas-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 58px;
+  padding: 8px 16px 8px 20px;
+  border-bottom: 1px solid var(--outline-low);
+  font-size: 14.5px;
+  font-weight: 500;
+}
+.canvas-hdr-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.canvas-hdr-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.canvas-body {
+  flex: 1;
+  overflow: auto;
+  padding: 22px 28px 32px;
+}
+.canvas-body pre {
+  margin: 0;
+  background: var(--code-bg);
+  color: var(--code-text);
+  padding: 16px;
+  border-radius: 14px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  overflow-x: auto;
+}
+.canvas-editor-ta {
+  width: 100%;
+  min-height: 66dvh;
+  background: var(--surface-low);
+  color: var(--on-surface);
+  border: 1px solid var(--outline-low);
+  border-radius: 16px;
+  padding: 16px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 1.62;
+  resize: vertical;
+}
+
+/* Lightbox & Toast */
+.gem-lightbox-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  background: rgba(12, 13, 15, 0.88);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 64px 20px 24px;
+}
+.gem-lightbox-topbar {
+  position: fixed;
+  top: 14px;
+  left: 20px;
+  right: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  z-index: 152;
+}
+.gem-lightbox-title {
+  color: #f1f3f4;
+  font-size: 14.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gem-lightbox-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.gem-lightbox-img {
+  max-width: min(94vw, 1376px);
+  max-height: 84dvh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 20px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.5);
+}
+.gem-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  transform: translate(-50%, 14px);
+  z-index: 220;
+  background: #303134;
+  color: #f8f9fa;
+  padding: 10px 18px;
+  border-radius: 9999px;
+  font-size: 13.5px;
+  font-weight: 500;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s cubic-bezier(0.2, 0, 0, 1);
+}
+.gem-toast.visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+/* ========= Admin Control Plane & Nav Views (Clean Material 3 Light/Dark) ========= */
+.page-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 28px 28px 40px;
+  position: relative;
+  z-index: 1;
+}
+.page-inner {
+  max-width: 1080px;
+  margin: 0 auto;
+}
+.page-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.page-hdr h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 500;
+}
+.admin-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.admin-tab {
+  padding: 8px 16px;
+  border-radius: 9999px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  background: var(--surface-dim);
+}
+.admin-tab.active {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+.m3-card {
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  border-radius: 20px;
+  padding: 20px;
+  margin-bottom: 16px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.03);
+}
+.m3-card h3 {
+  margin: 0 0 14px;
+  font-size: 15.5px;
+  font-weight: 600;
+}
+.form-inline {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.tbl-wrap { overflow-x: auto; }
+table.m3-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  min-width: 640px;
+}
+table.m3-table th, table.m3-table td {
+  text-align: left;
+  padding: 11px 10px;
+  border-bottom: 1px solid var(--outline-low);
+}
+table.m3-table th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--on-surface-muted);
+}
+.slot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+.slot-card {
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  border-radius: 20px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.03);
+}
+.slot-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  font-size: 12px;
+  background: var(--surface-container);
+  color: var(--on-surface-variant);
+}
+.dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.dot.green { background: var(--green); }
+.dot.amber { background: var(--amber); }
+.dot.red { background: var(--red); }
+
+/* Modal */
+.modal-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: var(--scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+.modal-card {
+  width: 100%;
+  max-width: 560px;
+  max-height: 88dvh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--surface-bright);
+  border-radius: 24px;
+  padding: 24px;
+  box-shadow: var(--menu-shadow);
+}
+.modal-card-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.modal-card-hdr h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 500;
+  min-width: 0;
+}
+.modal-card h3 { margin: 0 0 10px; font-size: 18px; font-weight: 500; }
+.modal-card textarea {
+  width: 100%;
+  min-height: 150px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.wiz-info-box {
+  background: var(--surface-container);
+  border-radius: 16px;
+  padding: 14px 16px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--on-surface);
+  margin: 12px 0 14px;
+}
+.wiz-success-box {
+  background: rgba(24, 128, 56, 0.1);
+  border: 1px solid rgba(24, 128, 56, 0.25);
+  color: var(--green);
+  border-radius: 16px;
+  padding: 16px;
+  font-size: 14px;
+  line-height: 1.6;
+  margin: 12px 0 16px;
+}
+.wiz-number-badge {
+  width: 76px;
+  height: 76px;
+  border-radius: 50%;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-family: var(--font-display);
+  font-size: 32px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 14px auto;
+}
+.wiz-opt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+.wiz-opt-btn {
+  width: 100%;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface);
+  color: var(--on-surface);
+  font-size: 14px;
+  transition: background 0.12s, border-color 0.12s;
+}
+.wiz-opt-btn:hover {
+  background: var(--surface-container);
+  border-color: var(--primary);
+}
+.modal-card.wide-modal {
+  max-width: min(980px, 96vw);
+  max-height: 94dvh;
+  padding: 18px 20px;
+}
+.rb-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  background: var(--surface-container);
+  border-radius: 14px;
+  margin: 10px 0;
+}
+.rb-url-bar {
+  flex: 1;
+  min-width: 160px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: var(--on-surface-muted);
+  background: var(--surface);
+  border: 1px solid var(--outline-low);
+  border-radius: 9999px;
+  padding: 5px 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rb-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1024 / 680;
+  max-height: 58dvh;
+  background: #141414;
+  border-radius: 14px;
+  border: 2px solid var(--outline-variant);
+  overflow: hidden;
+  cursor: pointer;
+  outline: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+.rb-viewport:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.16);
+}
+.rb-viewport img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+}
+.rb-click-dot {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid #3186ff;
+  background: rgba(49, 134, 255, 0.25);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  animation: rbPulse 0.45s ease-out forwards;
+}
+@keyframes rbPulse {
+  from { transform: translate(-50%, -50%) scale(0.5); opacity: 1; }
+  to { transform: translate(-50%, -50%) scale(1.6); opacity: 0; }
+}
+.rb-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.rb-quick-bar input {
+  flex: 1;
+  min-width: 180px;
+  height: 38px;
+  padding: 6px 12px;
+  font-size: 14px;
+}
+.rb-standalone-shell {
+  width: 100%;
+  height: var(--vvh);
+  background: var(--stage-surface);
+  display: flex;
+  flex-direction: column;
+  padding: 14px 18px;
+  overflow-y: auto;
+}
+.rb-standalone-card {
+  width: 100%;
+  max-width: 1060px;
+  margin: 0 auto;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  border-radius: 20px;
+  padding: 16px 20px;
+  box-shadow: var(--menu-shadow);
+  display: flex;
+  flex-direction: column;
+}
+.rb-standalone-card .rb-viewport {
+  max-height: 66dvh;
+}
+.relay-node-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.relay-node-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-low);
+}
+.relay-node-meta {
+  flex: 1;
+  min-width: 220px;
+}
+.relay-node-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.deploy-code-pre {
+  background: #141414;
+  color: #e3e3e3;
+  padding: 14px 16px;
+  border-radius: 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
+  margin-top: 10px;
+}
+
+/* =========================================================================
+   1:1 OFFICIAL GEMINI SECONDARY ROUTES (/library, /images, /scheduled, /daily-brief)
+   ========================================================================= */
+.gem-route-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  position: relative;
+  z-index: 1;
+  padding: 24px 28px 48px;
+}
+.gem-route-scroll.gem-route-centered {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+}
+.gem-route-h1 {
+  margin: 0 0 28px;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 32px;
+  color: var(--on-surface);
+}
+
+/* /library (step_226_shot_1.png) */
+.gem-library-wrap {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+}
+.gem-lib-h2 {
+  margin: 0 0 14px;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+.gem-lib-doc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.gem-lib-doc-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 20px;
+  border-radius: 16px;
+  background: var(--surface-dim);
+  color: var(--on-surface);
+  text-align: left;
+  transition: background 0.14s ease;
+}
+.gem-lib-doc-card:hover { background: var(--surface-active-pill); }
+.gem-lib-doc-card.is-skeleton { opacity: 0.72; cursor: default; }
+.gem-lib-doc-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
+}
+.gem-lib-doc-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.gem-lib-doc-title {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gem-lib-doc-sub {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+}
+.gem-lib-empty-inline {
+  font-size: 14px;
+  color: var(--on-surface-muted);
+  padding: 10px 0;
+}
+.gem-lib-media-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 20px;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--on-surface-muted);
+}
+.gem-lib-media-empty-icon {
+  color: var(--on-surface-variant);
+  display: inline-flex;
+}
+.gem-media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 12px;
+}
+.gem-media-card {
+  position: relative;
+  border-radius: 18px;
+  overflow: hidden;
+  background: var(--surface-dim);
+  aspect-ratio: 1 / 1;
+}
+.gem-media-card img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.gem-media-dl {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  background: rgba(20, 20, 20, 0.72);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* /images (step_226_shot_2.png) */
+.gem-images-hero {
+  width: 100%;
+  max-width: 604px;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 16px 0;
+}
+.gem-images-badge {
+  color: var(--on-surface);
+  margin-bottom: 12px;
+  display: inline-flex;
+}
+.gem-images-h1 {
+  margin: 0 0 10px;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 400;
+  line-height: 36px;
+  color: var(--on-surface);
+  text-align: center;
+}
+.gem-images-sub {
+  margin: 0 0 28px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--on-surface-variant);
+  text-align: center;
+}
+.gem-images-composer {
+  width: 100%;
+  background: var(--surface-bright);
+  border-radius: 28px;
+  box-shadow: var(--composer-shadow);
+  padding: 16px 18px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.gem-images-input {
+  width: 100%;
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 4px 2px;
+  font-size: 15.5px;
+  color: var(--on-surface);
+}
+.gem-images-mid-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.gem-images-mid-left, .gem-images-mid-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.gem-images-tool-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  background: var(--surface-dim);
+  color: var(--on-surface);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.gem-images-opt-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.gem-images-opt-btn {
+  height: 36px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--on-surface-variant);
+  background: transparent;
+  transition: background 0.14s;
+}
+.gem-images-opt-btn:hover { background: var(--surface-hover); color: var(--on-surface); }
+.gem-images-templates {
+  margin-top: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.gem-img-tpl-card {
+  width: 92px;
+  height: 118px;
+  border-radius: 26px;
+  padding: 12px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+.gem-img-tpl-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.16);
+}
+.gem-img-tpl-label {
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+.gem-img-tpl-quad {
+  width: 84px;
+  height: 108px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 4px;
+}
+.gem-img-tpl-quad span {
+  border-radius: 12px;
+  display: block;
+}
+
+/* /scheduled (step_226_shot_3.png) */
+.gem-scheduled-wrap {
+  width: 100%;
+  max-width: 708px;
+  margin: 24px auto 0;
+}
+.gem-sched-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.gem-sched-filter-pill {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  background: var(--surface-dim);
+  color: var(--on-surface);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.gem-sched-sub {
+  margin: 0 0 22px;
+  font-size: 14px;
+  color: var(--on-surface-variant);
+}
+.gem-dotted-link {
+  text-decoration: underline dotted var(--on-surface-muted);
+  text-underline-offset: 3px;
+}
+.gem-sched-input-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 32px;
+}
+.gem-sched-pill {
+  flex: 1;
+  height: 56px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  box-shadow: var(--composer-shadow);
+  padding: 0 12px 0 22px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.gem-sched-pill input {
+  flex: 1;
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 0;
+  font-size: 15px;
+}
+.gem-sched-create-btn {
+  width: 48px;
+  height: 48px;
+  border-radius: 9999px;
+  background: var(--surface-dim);
+  color: var(--on-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background 0.14s;
+}
+.gem-sched-create-btn:hover { background: var(--surface-active-pill); }
+.gem-sched-sec-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  margin-bottom: 12px;
+}
+.gem-sched-card {
+  background: var(--surface-bright);
+  border-radius: 24px;
+  padding: 6px 24px;
+  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.03);
+}
+.gem-sched-row {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--outline-low);
+  text-align: left;
+  transition: opacity 0.14s;
+}
+.gem-sched-row:last-child { border-bottom: none; }
+.gem-sched-row:hover { opacity: 0.78; }
+.gem-sched-row-title {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+.gem-sched-row-sub {
+  font-size: 13px;
+  color: var(--on-surface-muted);
+}
+
+/* /daily-brief (step_226_shot_4.png) */
+.gem-brief-hero {
+  width: 100%;
+  max-width: 400px;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 20px 0;
+}
+.gem-brief-avatar-cluster {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 22px;
+}
+.gem-brief-avatar-main {
+  width: 72px;
+  height: 72px;
+  border-radius: 9999px;
+  background: linear-gradient(135deg, #4285f4 0%, #8e63f6 100%);
+  color: #ffffff;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.1);
+}
+.gem-brief-float-badge {
+  position: absolute;
+  width: 30px;
+  height: 30px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.gem-brief-float-badge.top-right { top: 0; right: 2px; }
+.gem-brief-float-badge.bottom-left { bottom: 6px; left: 2px; }
+.gem-brief-float-badge.bottom-right { bottom: 4px; right: 4px; width: 26px; height: 26px; }
+.gem-brief-h1 {
+  margin: 0 0 28px;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 400;
+  line-height: 36px;
+  color: var(--on-surface);
+  text-align: center;
+}
+.gem-brief-features {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-bottom: 32px;
+}
+.gem-brief-feat {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.gem-brief-feat-icon {
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
+  display: inline-flex;
+}
+.gem-brief-feat-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+.gem-brief-feat-sub {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+  margin-top: 2px;
+}
+.gem-brief-cta {
+  height: 48px;
+  padding: 0 24px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 500;
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.06);
+  transition: transform 0.14s, background 0.14s;
+}
+.gem-brief-cta:hover {
+  background: var(--surface-low);
+  transform: translateY(-1px);
+}
+
+/* =========================================================================
+   TIER 1 NARROW / SPLIT-PANE BREAKPOINT (<= 959px — Exact Official bard-sidenav Breakpoint!)
+   ========================================================================= */
+@media (max-width: 959px) {
+  .desktop-top-right { display: none !important; }
+  .desktop-only { display: none !important; }
+
+  /* Slide-Out Sidebar Drawer below 960px */
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 304px;
+    min-width: 304px;
+    max-width: 85vw;
+    background: var(--surface-bright);
+    transform: translateX(-105%);
+    box-shadow: 0 12px 48px rgba(0, 0, 0, 0.22);
+    z-index: 60;
+    padding: max(10px, env(safe-area-inset-top)) 8px max(12px, env(safe-area-inset-bottom));
+  }
+  .sidebar.mobile-open {
+    transform: translateX(0);
+  }
+  .sidebar.collapsed {
+    width: 304px;
+    min-width: 304px;
+    background: var(--surface-bright);
+    padding: max(10px, env(safe-area-inset-top)) 8px max(12px, env(safe-area-inset-bottom));
+  }
+  .sidebar.collapsed .hide-col { display: flex !important; }
+  .sidebar.collapsed .rail-only { display: none !important; }
+  .sidebar.collapsed .side-header { justify-content: space-between; height: 44px; padding: 0 4px 0 8px; margin-bottom: 8px; }
+  .sidebar.collapsed .side-logo-btn { width: auto; height: auto; padding: 4px 6px; border-radius: 10px; }
+  .sidebar.collapsed .nav-group { align-items: stretch; gap: 2px; }
+  .sidebar.collapsed .nav-row { justify-content: flex-start; padding: 0 12px; width: 100%; height: 36px; }
+  .sidebar.collapsed .side-footer { flex-direction: row; justify-content: space-between; padding: 8px 4px 2px 6px; }
+  .sidebar.collapsed .side-user-btn { flex: 1; width: auto; height: auto; padding: 5px 8px; justify-content: flex-start; }
+
+  .drawer-scrim.open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: var(--scrim);
+    z-index: 50;
+  }
+
+  /* Narrow/Mobile Top Header (Exact 60px: = Hamburger + "Gemini Carbon v" + Context Controls) */
+  .mobile-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: calc(60px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 12px 0 8px;
+    position: relative;
+    z-index: 20;
+    flex-shrink: 0;
+    background: var(--surface-bright);
+  }
+  html.dark .mobile-header {
+    background: var(--surface);
+  }
+  .mobile-hdr-left {
+    display: flex;
+    align-items: center;
+    gap: 0;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+  .mobile-hdr-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .mobile-hdr-btn {
+    width: 46px;
+    height: 46px;
+    border-radius: 9999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--on-surface);
+    flex-shrink: 0;
+  }
+  .mobile-hdr-btn:hover, .mobile-hdr-btn:active { background: var(--surface-hover); }
+  .mobile-hdr-icon-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 9999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--on-surface);
+    transition: background 0.14s;
+  }
+  .mobile-hdr-icon-btn:hover, .mobile-hdr-icon-btn:active { background: var(--surface-hover); }
+  .hdr-status-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 9999px;
+    background: var(--surface-dim);
+    color: var(--on-surface);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .mobile-avatar-ring-btn {
+    width: 40px;
+    height: 40px;
+    padding: 2px;
+    border-radius: 9999px;
+    background: conic-gradient(#ea4335 0deg 90deg, #4285f4 90deg 210deg, #34a853 210deg 300deg, #fbbc05 300deg 360deg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-left: 4px;
+  }
+  .mobile-avatar-ring-btn .avatar-circle {
+    width: 34px;
+    height: 34px;
+    border: 2px solid var(--surface-bright);
+  }
+  .mobile-model-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 42px;
+    padding: 0 8px;
+    border-radius: 9999px;
+    font-family: var(--font-display);
+    font-size: 17px;
+    color: var(--on-surface);
+    white-space: nowrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .mobile-model-btn:hover { background: var(--surface-hover); }
+  .gem-brand-word {
+    font-weight: 500;
+    color: var(--on-surface);
+  }
+  .gem-model-word {
+    font-weight: 400;
+    color: var(--on-surface-muted);
+  }
+  .mobile-model-btn svg {
+    color: var(--on-surface-muted);
+  }
+
+  /* 1:1 Narrow/Mobile Remote Browser & Canvas Card — Flows Cleanly BELOW .mobile-header (ZERO Scrim, ZERO Overlap!) */
+  .workspace-split.has-remote-browser,
+  .workspace-split.has-canvas {
+    background: var(--surface-low);
+  }
+  .workspace-split.has-remote-browser .chat-pane,
+  .workspace-split.has-canvas .chat-pane {
+    display: none !important;
+  }
+  .remote-browser-pane {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    padding: 16px 24px 24px;
+    position: relative;
+    background: transparent;
+  }
+  .canvas-drawer {
+    flex: 1;
+    width: calc(100% - 32px);
+    max-width: none;
+    margin: 12px 16px 16px;
+    border-radius: 24px;
+    border: 1px solid var(--outline-low);
+    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.05);
+    overflow: hidden;
+  }
+
+  .thread-scroll {
+    padding: 20px 20px 20px;
+  }
+  .composer-pill .model-trigger {
+    display: none;
+  }
+  .user-msg-actions {
+    opacity: 0.88;
+  }
+  .gem-code-block {
+    background: #000000;
+  }
+  .gem-code-hdr, .gem-code-block pre {
+    background: #000000;
+  }
+}
+
+/* =========================================================================
+   TIER 2 MOBILE & COMPACT SPLIT-PANE ADAPTATION (<= 768px — Matches Official step_217_shot_1 & _2!)
+   ========================================================================= */
+@media (max-width: 768px) {
+  :root { --stage-surface: var(--surface-bright); }
+  html.dark { --stage-surface: var(--surface); }
+
+  /* Mobile Ambient Glow (Uses @property for silky smooth Chat <-> Task gradient transition!) */
+  .lm-glow::before {
+    top: 78%;
+    width: 175%;
+    height: 80%;
+    background: radial-gradient(
+      ellipse 72% 58% at var(--lm-glow-x) 62%,
+      var(--lm-glow-base) 0%,
+      var(--lm-glow-mid) 45%,
+      transparent 100%
+    );
+    filter: blur(36px);
+  }
+  .elicitations-grid {
+    flex-direction: column;
+  }
+  .elicitation-card {
+    min-height: 0;
+    padding: 14px 16px;
+    gap: 8px;
+  }
+  .popover-menu.model-menu {
+    width: min(258px, calc(100vw - 24px));
+  }
+  .popover-menu.plus-menu {
+    width: min(240px, calc(100vw - 24px));
+  }
+  .chat-pane.has-messages .composer-disclaimer {
+    margin-top: 6px;
+    font-size: 11px;
+  }
+
+  /* Zero-State <= 768px: Centered 4-Color Sparkle + Greeting in Middle, Segmented Toggle + 80px Pill Docked at Bottom! */
+  .chat-pane.is-empty {
+    justify-content: space-between;
+  }
+  .zero-state-wrap {
+    flex: 1;
+    justify-content: center;
+    padding: 0 24px 16px;
+  }
+  .zero-sparkle-mobile {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 18px;
+  }
+  .zero-title {
+    font-size: 28px;
+    line-height: 36px;
+    font-weight: 400;
+    max-width: 480px;
+    margin: 0;
+  }
+  .suggestions-list { display: none; }
+
+  /* Bottom Dock (Chat | Task ABOVE the 80px border-radius: 40px floating pill composer!) */
+  .composer-dock {
+    width: 100%;
+    padding: 0 16px max(12px, env(safe-area-inset-bottom));
+    flex-direction: column-reverse;
+  }
+  .chat-pane.has-messages .composer-dock {
+    padding: 6px 16px max(12px, env(safe-area-inset-bottom));
+    flex-direction: column;
+  }
+  .chat-pane.has-messages .composer-dock::before {
+    background: linear-gradient(to bottom, rgba(255, 255, 255, 0) 0%, var(--stage-surface) 92%);
+  }
+  html.dark .chat-pane.has-messages .composer-dock::before {
+    background: linear-gradient(to bottom, rgba(19, 19, 20, 0) 0%, var(--stage-surface) 92%);
+  }
+  .mode-seg-wrap {
+    margin-top: 0;
+    margin-bottom: 16px;
+    background: rgba(255, 255, 255, 0.55);
+    backdrop-filter: blur(10px);
+  }
+  html.dark .mode-seg-wrap {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .composer-pill {
+    width: 100%;
+    max-width: 100%;
+    border-radius: 40px;
+    padding: 16px 18px;
+    box-shadow: var(--composer-mobile-shadow);
+  }
+  .chat-pane.has-messages .composer-pill {
+    border-radius: 36px;
+    padding: 10px 14px 10px 16px;
+  }
+  .composer-pill.gem-chat-img-composer,
+  .chat-pane.has-messages .composer-pill.gem-chat-img-composer {
+    border-radius: 26px;
+    padding: 12px 14px 12px;
+  }
+  .composer-row {
+    min-height: 44px;
+  }
+  .composer-pill .model-trigger { display: none; }
+  .composer-action-btn.send-ready {
+    width: 40px;
+    height: 40px;
+  }
+
+  /* Chat Thread & Remote Browser Padding on <= 768px */
+  .thread-scroll {
+    padding: 14px 16px 42px;
+  }
+  .user-bubble {
+    max-width: min(508px, 86%);
+    border-radius: 32px;
+    padding: 16px 22px;
+    font-size: 15.5px;
+  }
+  .ai-content-col { font-size: 15.5px; }
+  .remote-browser-pane {
+    padding: 12px 18px 18px;
+  }
+  .gem-images-opt-row {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  /* Compact Phone Header Sizing (<= 480px — Matches Official step_203.json v390Closed with ZERO overlap!) */
+  @media (max-width: 480px) {
+    .mobile-header {
+      padding-left: 6px;
+      padding-right: 8px;
+    }
+    .mobile-hdr-btn {
+      width: 42px;
+      height: 42px;
+    }
+    .mobile-model-btn {
+      font-size: 16px;
+      gap: 4px;
+      padding: 0 6px;
+    }
+    .mobile-hdr-right {
+      gap: 2px;
+    }
+    .mobile-hdr-icon-btn {
+      width: 32px;
+      height: 32px;
+    }
+    #btn-mobile-rb-open {
+      width: 28px;
+      height: 28px;
+    }
+    .hdr-status-pill {
+      height: 25px;
+      padding: 0 9px;
+      font-size: 12px;
+    }
+  }
+
+  /* Mobile Admin View */
+  .page-scroll, .gem-route-scroll { padding: 16px 16px 28px; }
+  .modal-bg { padding: 10px; }
+  .modal-card { padding: 16px; border-radius: 20px; max-height: 92dvh; }
+  .modal-card.wide-modal { max-width: 100%; padding: 14px; }
+  .page-hdr h2 { font-size: 20px; }
+  .m3-card { padding: 16px 14px; border-radius: 18px; }
+  .form-inline input, .form-inline select, .form-inline button { width: 100%; }
+  .slot-grid { grid-template-columns: 1fr; }
+  table.m3-table { min-width: 0; display: block; }
+  table.m3-table thead { display: none; }
+  table.m3-table tbody { display: flex; flex-direction: column; gap: 10px; }
+  table.m3-table tr {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--outline-low);
+    border-radius: 14px;
+    background: var(--surface-low);
+  }
+  table.m3-table td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0;
+    border-bottom: none;
+    font-size: 13.5px;
+  }
+  table.m3-table td::before {
+    content: attr(data-label);
+    font-size: 12px;
+    color: var(--on-surface-muted);
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+  table.m3-table td[data-label="操作"] {
+    padding-top: 6px;
+    border-top: 1px solid var(--outline-low);
+    justify-content: flex-end;
+  }
+  table.m3-table td[data-label="操作"]::before { display: none; }
+}
+/* =========================================================================
+   MODULAR INTEGRATION SHELL (M07-M13 ASSEMBLY OVER LUMINOUS LR26 BASELINE)
+   ========================================================================= */
+
+.gem-inline-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.gem-login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gem-login-submit {
+  width: 100%;
+  height: 44px;
+  margin-top: 8px;
+  font-size: 15px;
+}
+
+.gem-remote-login-root {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.gem-sidebar-host {
+  flex: 0 0 auto;
+  height: 100%;
+  display: flex;
+  z-index: 30;
+}
+
+.gem-slot-banner {
+  position: relative;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 10px 20px 0;
+  padding: 10px 16px;
+  border-radius: 14px;
+  background: var(--red-bg);
+  color: var(--red);
+  border: 1px solid rgba(217, 48, 37, 0.22);
+  font-size: 13.5px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+.gem-slot-banner[hidden] {
+  display: none !important;
+}
+
+.gem-slot-banner-btn {
+  padding: 6px 14px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  border: 1px solid var(--outline-variant);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gem-slot-banner-btn:hover {
+  background: var(--surface-hover);
+}
+
+.gem-temp-banner-host {
+  position: relative;
+  z-index: 14;
+  padding: 10px 20px 0;
+  flex-shrink: 0;
+}
+
+.gem-temp-banner-host:empty {
+  display: none;
+}
+
+.gem-active-gem-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 18px;
+  padding: 6px 12px 6px 14px;
+  border-radius: 9999px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.gem-active-gem-badge[hidden] {
+  display: none !important;
+}
+
+.gem-active-gem-clear {
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+}
+
+.gem-active-gem-clear:hover {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.gem-quick-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 660px;
+  margin-top: 8px;
+}
+
+.gem-quick-prompt-chip {
+  padding: 8px 15px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+  color: var(--on-surface-variant);
+  font-size: 13.5px;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.gem-quick-prompt-chip:hover {
+  background: var(--surface-container);
+  border-color: var(--outline-variant);
+  color: var(--on-surface);
+}
+
+.gem-chat-scroll {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 68px 24px 36px;
+}
+
+.gem-chat-scroll[hidden] {
+  display: none !important;
+}
+
+.gem-chat-thread-inner {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.gem-chat-loading {
+  padding: 28px 0;
+  text-align: center;
+  font-size: 14px;
+  color: var(--on-surface-muted);
+}
+
+.gem-chat-loading[hidden] {
+  display: none !important;
+}
+
+.gem-chat-error-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--red-bg);
+  color: var(--red);
+  border: 1px solid rgba(217, 48, 37, 0.22);
+  font-size: 13.5px;
+}
+
+.gem-chat-error-bar[hidden] {
+  display: none !important;
+}
+
+.gem-chat-error-retry {
+  padding: 6px 14px;
+  border-radius: 9999px;
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  border: 1px solid var(--outline-variant);
+  font-size: 12.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.gem-chat-error-retry:hover {
+  background: var(--surface-hover);
+}
+
+.gem-composer-host {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 20px max(16px, env(safe-area-inset-bottom));
+  flex-shrink: 0;
+  z-index: 6;
+}
+
+.gem-composer-mount {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.chat-pane.is-empty {
+  justify-content: center;
+}
+
+.chat-pane.is-empty .zero-state-wrap {
+  flex: 0 1 auto;
+  padding: 24px 24px 18px;
+}
+
+.gem-split-panel-slot {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+}
+
+.gem-split-panel-slot[hidden] {
+  display: none !important;
+}
+
+.gem-canvas-host {
+  flex: 0 0 auto;
+}
+
+.gem-task-host {
+  flex: 1 1 46%;
+  max-width: 56%;
+}
+
+.gem-view-host {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--stage-surface);
+}
+
+.gem-view-host[hidden],
+.workspace-split[hidden],
+.zero-state-wrap[hidden],
+.desktop-top-right[hidden],
+.top-pill-btn[hidden],
+.top-icon-circle-btn[hidden],
+.mobile-hdr-icon-btn[hidden],
+[hidden] {
+  display: none !important;
+}
+
+/* =========================================================================
+   1:1 OFFICIAL GEMINI.GOOGLE.COM/APP ALIGNMENT OVERRIDES (DESKTOP + MOBILE)
+   ========================================================================= */
+
+/* 1. Sidebar 280px Pure White Surface, Smooth Collapse/Slide Animation & Collapsed Rail (1:1 Official) */
+#app .gem-ws-sidebar {
+  width: 280px;
+  min-width: 280px;
+  gap: 4px;
+  padding: 10px 12px 12px;
+  background: #ffffff;
+  border-right: none;
+  transition:
+    width 240ms cubic-bezier(0.2, 0, 0, 1),
+    min-width 240ms cubic-bezier(0.2, 0, 0, 1),
+    transform 260ms cubic-bezier(0.2, 0, 0, 1),
+    padding 240ms ease;
+}
+
+html.dark #app .gem-ws-sidebar {
+  background: #1e1f20;
+  border-right: none;
+}
+
+#app .gem-ws-sidebar.is-collapsed {
+  width: 64px;
+  min-width: 64px;
+  padding: 10px 8px 12px;
+  background: #ffffff;
+  border-right: none;
+}
+
+html.dark #app .gem-ws-sidebar.is-collapsed {
+  background: #131314;
+}
+
+@media (min-width: 960px) {
+  .gem-sidebar-host {
+    position: relative !important;
+    width: auto !important;
+  }
+
+  #app .gem-ws-sidebar {
+    position: relative !important;
+    transform: none !important;
+  }
+}
+
+.gem-ws-sidebar-top {
+  justify-content: space-between;
+  padding: 2px 2px 4px 6px;
+  min-height: 40px;
+}
+
+.gem-ws-sidebar-brand {
+  cursor: pointer;
+  font-size: 19px;
+  font-weight: 500;
+}
+
+.gem-ws-top-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.gem-ws-sidebar.is-collapsed .gem-ws-notebooks-heading,
+.gem-ws-sidebar.is-collapsed .gem-ws-profile-meta {
+  display: none !important;
+}
+
+/* Official collapsed desktop rail keeps Search magnifying glass right under New Chat */
+.gem-ws-sidebar.is-collapsed .gem-ws-search-toggle-btn {
+  display: inline-flex !important;
+  width: 40px;
+  height: 40px;
+}
+
+.gem-ws-icon-btn {
+  width: 36px;
+  height: 36px;
+}
+
+.gem-ws-icon-btn.is-active {
+  background: #f0f0f0;
+  color: #1f1f1f;
+}
+
+html.dark .gem-ws-icon-btn.is-active {
+  background: #2c2d2e;
+  color: #e3e3e3;
+}
+
+.gem-ws-new-chat-btn {
+  min-height: 36px;
+  height: 36px;
+  padding: 0 12px;
+  background: transparent;
+  border: none;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.gem-ws-new-chat-btn:hover {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+.gem-ws-new-chat-btn.is-active {
+  background: #f0f0f0;
+  color: #1f1f1f;
+}
+
+html.dark .gem-ws-new-chat-btn:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+html.dark .gem-ws-new-chat-btn.is-active {
+  background: #2c2d2e;
+  color: #e3e3e3;
+}
+
+/* Hide legacy inline temp-chat button, 3-tab theme bar, and inline logout at ALL widths (kept in DOM for M12 tests) */
+.gem-ws-primary-actions .gem-ws-temp-chat-btn,
+.gem-ws-desktop-sr {
+  display: none !important;
+}
+
+.gem-ws-search {
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  margin: 0;
+  pointer-events: none;
+  transition: max-height 180ms ease, opacity 150ms ease, margin 180ms ease;
+}
+
+.gem-ws-search.is-expanded {
+  max-height: 42px;
+  opacity: 1;
+  margin: 2px 0 4px;
+  pointer-events: auto;
+}
+
+.gem-ws-nav-item {
+  min-height: 34px;
+  padding: 5px 12px;
+  font-size: 13.5px;
+  font-weight: 400;
+  color: #1f1f1f;
+}
+
+.gem-ws-nav-item.is-active {
+  background: #f2f0f0;
+  color: #1f1f1f;
+  font-weight: 500;
+}
+
+html.dark .gem-ws-nav-item {
+  color: #e3e3e3;
+}
+
+html.dark .gem-ws-nav-item.is-active {
+  background: #333537;
+  color: #e3e3e3;
+}
+
+.gem-ws-more-group {
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 6px;
+}
+
+.gem-ws-more-group.is-expanded {
+  display: flex;
+}
+
+.gem-ws-notebooks-sec {
+  margin-top: 6px;
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gem-ws-notebooks-heading {
+  margin: 2px 12px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.gem-ws-section-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 6px;
+}
+
+.gem-ws-section-filter-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-muted);
+}
+
+.gem-ws-section-filter-btn:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+
+.gem-ws-conv-select {
+  height: 34px;
+  font-size: 13.5px;
+}
+
+.gem-ws-conv-item.is-active {
+  background: #f2f0f0;
+  color: #1f1f1f;
+}
+
+.gem-ws-conv-item.is-active .gem-ws-conv-title {
+  font-weight: 500;
+}
+
+html.dark .gem-ws-conv-item.is-active {
+  background: #333537;
+  color: #e3e3e3;
+}
+
+.gem-ws-conv-flag-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #e8710a;
+  margin-right: 6px;
+  flex-shrink: 0;
+}
+
+.gem-ws-conv-spin-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-muted);
+  margin-right: 6px;
+  flex-shrink: 0;
+}
+
+.gem-ws-conv-item:hover .gem-ws-conv-flag-badge,
+.gem-ws-conv-item:hover .gem-ws-conv-spin-badge {
+  display: none;
+}
+
+.gem-ws-sidebar-footer {
+  border-top: none;
+  padding-top: 4px;
+}
+
+.gem-ws-footer-actions {
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gem-ws-profile-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  padding: 4px 6px;
+  border-radius: 9999px;
+  cursor: pointer;
+  transition: background-color 150ms ease;
+}
+
+.gem-ws-profile-left:hover {
+  background: var(--surface-hover);
+}
+
+.gem-ws-profile-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #0b57d0;
+  color: #ffffff;
+  font-size: 13.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.gem-ws-profile-avatar.has-img {
+  background: transparent;
+  padding: 0;
+  overflow: hidden;
+}
+
+.gem-ws-profile-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+}
+
+.gem-ws-profile-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.gem-ws-profile-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-ws-profile-tier {
+  font-size: 11.5px;
+  color: var(--on-surface-muted);
+  white-space: nowrap;
+}
+
+.gem-ws-footer-btn {
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.gem-ws-footer-btn > span:not(.gem-ws-icon) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-ws-footer-btn--logout {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* 2. Top-Right Utility Controls, Mobile Header & Chat Disclaimer */
+.desktop-top-right {
+  top: 12px;
+  right: 18px;
+  background: rgba(253, 252, 252, 0.88);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  padding: 4px 6px 4px 10px;
+  border-radius: 9999px;
+  gap: 8px;
+}
+
+html.dark .desktop-top-right {
+  background: rgba(19, 19, 20, 0.88);
+}
+
+.top-icon-circle-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant, #444746);
+  background: transparent;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.top-icon-circle-btn:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.06));
+  color: var(--on-surface);
+}
+
+.top-icon-circle-btn.is-active {
+  background: #d3e3fd;
+  color: #0b57d0;
+}
+
+.mobile-model-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 2px;
+  font-weight: 400;
+  color: var(--on-surface-muted, #5f6368);
+}
+
+.mobile-model-sub[hidden],
+.mobile-step-pill[hidden],
+.mobile-avatar-ring-btn[hidden] {
+  display: none !important;
+}
+
+.mobile-model-caret {
+  display: inline-flex;
+  align-items: center;
+  color: var(--on-surface-muted, #5f6368);
+}
+
+.mobile-hdr-icon-btn.mobile-hdr-task-circle {
+  width: 30px;
+  height: 30px;
+  background: var(--surface-dim, #f2f0f0);
+}
+
+.mobile-hdr-icon-btn.is-active {
+  background: #d3e3fd;
+  color: #0b57d0;
+}
+
+.mobile-avatar-ring-btn {
+  width: 34px;
+  height: 34px;
+  padding: 2px;
+  border-radius: 50%;
+  background: conic-gradient(
+    #ea4335 0deg 85deg,
+    #4285f4 85deg 210deg,
+    #34a853 210deg 300deg,
+    #fbbc05 300deg 360deg
+  );
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+.mobile-avatar-inner {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  border: 1.5px solid var(--stage-surface, #fdfcfc);
+  background: #0b57d0;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.mobile-avatar-inner img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+}
+
+#app .gem-chat-disclaimer {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--on-surface-muted, #5f6368);
+  text-align: center;
+}
+
+/* Official Gemini hides the disclaimer completely on zero-state (both Desktop & Mobile) */
+#app .chat-pane.is-empty .gem-chat-disclaimer {
+  display: none !important;
+}
+
+/* 3. Zero-State Hero, Desktop 3-Row Suggestions & Official Composer Pill */
+#app .chat-pane.is-empty .zero-state-wrap {
+  padding: 0 24px 28px;
+}
+
+#app .zero-title {
+  margin: 0;
+  font-size: 36px;
+  line-height: 44px;
+  font-weight: 400;
+}
+
+.gem-zero-suggestions {
+  width: min(660px, 100%);
+  margin-top: 22px;
+  padding: 0 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.gem-zero-suggestions[hidden],
+.chat-pane.has-messages .gem-zero-suggestions {
+  display: none !important;
+}
+
+#app .gem-composer-pill {
+  width: min(668px, 100%);
+  border-radius: 32px;
+  padding: 10px 12px 10px 14px;
+  border: none;
+  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.06), 0 0 1px rgba(0, 0, 0, 0.05);
+}
+
+html.dark #app .gem-composer-pill {
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+#app .chat-pane.has-messages .gem-composer-pill {
+  width: min(740px, 100%);
+}
+
+#app .gem-composer-pill .gem-model-tier {
+  display: none !important;
+}
+
+#app .gem-composer-mic-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-surface-variant, #444746);
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+#app .gem-composer-mic-btn[hidden] {
+  display: none !important;
+}
+
+#app .gem-composer-mic-btn:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.055));
+  color: var(--on-surface, #1f1f1f);
+}
+
+#app .gem-composer-mic-btn.is-listening {
+  background: #fce8e6;
+  color: #d93025;
+}
+
+#app .gem-composer-action-btn:disabled:not(.stop-ready) {
+  display: none !important;
+}
+
+#app .gem-composer-pill.is-image-mode .gem-plus-dot {
+  display: none;
+}
+
+#app .gem-composer-pill.is-image-mode .gem-images-opt-row {
+  flex-wrap: nowrap;
+}
+
+#app .gem-composer-pill.is-image-mode .gem-images-opt-btn {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+/* 4. Conversation Turns & Compact 4-Icon Action Bar */
+#app .gem-model-avatar {
+  display: none !important;
+}
+
+#app .gem-user-bubble {
+  border-radius: 24px 6px 24px 24px;
+}
+
+#app .gem-user-edit-trigger {
+  opacity: 0;
+}
+
+#app .gem-turn-user:hover .gem-user-edit-trigger,
+#app .gem-turn-user:focus-within .gem-user-edit-trigger {
+  opacity: 1;
+}
+
+#app .gem-turn-actions {
+  gap: 2px;
+}
+
+#app .gem-turn-action-btn {
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+/* 5. Split-Pane Canvas Drawer (Zero Right Void, Rounded Card, Unclipped Toolbar) */
+.workspace-split.has-canvas {
+  background: #f8fafd;
+}
+
+html.dark .workspace-split.has-canvas {
+  background: #131314;
+}
+
+.gem-canvas-host {
+  flex: 0 0 var(--gem-canvas-width, 52%);
+  width: var(--gem-canvas-width, 52%);
+  min-width: 380px;
+  max-width: 72%;
+  padding: 12px 16px 12px 6px;
+  box-sizing: border-box;
+}
+
+.gem-canvas-host > .gem-canvas-workbench {
+  flex: 1 1 100%;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0;
+  height: 100%;
+  border-radius: 24px;
+  border: 1px solid var(--outline-low, #e3e3e3);
+  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.05);
+}
+
+.gem-canvas-workbench .gem-canvas-header {
+  gap: 8px;
+  padding: 8px 12px 8px 16px;
+  flex-wrap: nowrap;
+}
+
+.gem-canvas-workbench .gem-canvas-title-group {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.gem-canvas-workbench .gem-canvas-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+
+.gem-canvas-workbench .gem-canvas-toolbar {
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.gem-canvas-workbench .gem-canvas-sync-btn {
+  padding: 0 10px;
+  height: 32px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+/* 6. Secondary Pages Official Showcase Cards (Scheduled & Daily Brief) */
+.gem-ws-official-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.gem-ws-beta-pill {
+  align-self: flex-start;
+  padding: 2px 10px;
+  border-radius: 9999px;
+  background: #d3e3fd;
+  color: #0b57d0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.gem-ws-hero-sub {
+  margin: 0;
+  font-size: 14.5px;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-quick-task-pill {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 18px;
+  border-radius: 9999px;
+  background: var(--surface-bright, #ffffff);
+  border: 1px solid var(--outline-low, #e3e3e3);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  cursor: pointer;
+}
+
+.gem-ws-quick-task-placeholder {
+  flex: 1;
+  color: var(--on-surface-muted);
+  font-size: 14.5px;
+}
+
+.gem-ws-sug-heading {
+  margin: 8px 0 2px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+.gem-ws-sug-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.gem-ws-sug-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 16px;
+  border-radius: 18px;
+  background: var(--surface-container, #f0f4f9);
+  border: 1px solid transparent;
+  text-align: left;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.gem-ws-sug-card:hover {
+  background: #e4ebf5;
+  border-color: var(--outline-variant);
+}
+
+html.dark .gem-ws-sug-card:hover {
+  background: #2b2d30;
+}
+
+.gem-ws-sug-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+.gem-ws-sug-card-desc {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--on-surface-variant);
+}
+
+.gem-ws-sug-card-meta {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--primary, #0b57d0);
+  font-weight: 500;
+}
+
+.gem-ws-brief-showcase {
+  max-width: 560px;
+  margin: 16px auto 20px;
+  padding: 28px 28px 24px;
+  border-radius: 24px;
+  background: var(--surface-container, #f0f4f9);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+}
+
+.gem-ws-brief-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gem-ws-brief-app-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--surface-bright, #ffffff);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gem-ws-brief-showcase-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 500;
+  color: var(--on-surface);
+}
+
+.gem-ws-brief-feature-list {
+  margin: 0;
+  padding: 0 0 0 18px;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--on-surface-variant);
+}
+
+/* 7. Mobile & Tablet Responsive Overrides (<= 959px & <= 768px — 1:1 Official Mobile) */
+.gem-chat-disclaimer {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--on-surface-muted, #5f6368);
+  text-align: center;
+}
+
+/* Official Gemini hides suggestions in Chat zero-state and shows them ONLY in Task zero-state */
+#app .chat-pane[data-mode="chat"] .gem-zero-suggestions {
+  display: none !important;
+}
+
+/* Official Computer dropdown popover ([🖥 View remote browser]) */
+.gem-computer-popover-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: transparent;
+}
+
+.gem-computer-popover {
+  position: fixed;
+  z-index: 96;
+  min-width: 210px;
+  padding: 6px;
+  border-radius: 16px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+html.dark .gem-computer-popover {
+  background: #1e1f20;
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
+.gem-computer-popover-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--on-surface, #1f1f1f);
+  font-size: 14px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.gem-computer-popover-item:hover {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+html.dark .gem-computer-popover-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.gem-ws-collapse-ico-desktop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gem-ws-collapse-ico-mobile {
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.gem-ws-section-chevron-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gem-ws-section-chev {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.7;
+}
+
+#app .gem-ws-new-chat-btn {
+  background: transparent;
+  border: none;
+  border-radius: 9999px;
+}
+
+#app .gem-ws-new-chat-btn:hover,
+#app .gem-ws-new-chat-btn.is-active {
+  background: var(--surface-active-pill, #f0f0f0);
+}
+
+#app .gem-ws-profile-avatar {
+  width: 28px;
+  height: 28px;
+  font-size: 12px;
+}
+
+@media (max-width: 959px) {
+  .desktop-top-right {
+    display: none !important;
+  }
+
+  .mobile-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: calc(56px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 12px 0 6px;
+    background: transparent;
+  }
+
+  .gem-sidebar-host {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 0;
+    overflow: visible;
+    z-index: 60;
+  }
+
+  #app .gem-ws-sidebar {
+    width: min(308px, 85vw);
+    min-width: min(308px, 85vw);
+    background: #ffffff;
+  }
+
+  html.dark #app .gem-ws-sidebar {
+    background: #0f0f0f;
+  }
+
+  .gem-ws-collapse-ico-desktop {
+    display: none !important;
+  }
+
+  .gem-ws-collapse-ico-mobile {
+    display: inline-flex !important;
+  }
+
+  #app .gem-ws-new-chat-btn,
+  #app .gem-ws-nav-item {
+    min-height: 44px;
+    padding: 0 16px;
+    gap: 12px;
+    font-size: 15px;
+  }
+
+  #app .gem-ws-conv-select {
+    height: 44px;
+    padding: 0 8px 0 16px;
+    font-size: 15px;
+  }
+
+  #app .gem-ws-conv-menu-btn {
+    opacity: 0.72;
+  }
+
+  .gem-task-host,
+  .gem-canvas-host {
+    flex: 1 1 100%;
+    max-width: 100%;
+    width: 100%;
+    min-width: 0;
+    padding: 8px 12px 12px;
+  }
+
+  .gem-chat-scroll {
+    padding: 12px 16px 24px;
+  }
+
+  .gem-slot-banner,
+  .gem-temp-banner-host {
+    margin-left: 12px;
+    margin-right: 12px;
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+
+@media (max-width: 768px) {
+  #app .chat-pane.is-empty {
+    justify-content: space-between;
+  }
+
+  #app .chat-pane.is-empty .zero-state-wrap {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 0 24px 6vh;
+  }
+
+  #app .chat-pane.is-empty .zero-sparkle-mobile {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 14px;
+  }
+
+  #app .zero-title {
+    font-size: 27px;
+    line-height: 36px;
+    font-weight: 400;
+  }
+
+  .gem-quick-prompts {
+    display: none !important;
+  }
+
+  /* Official mobile Task zero-state shows 3 suggestion rows cleanly ABOVE the [Chat | Task] pill & composer */
+  #app .chat-pane.is-empty[data-mode="task"] .gem-composer-host {
+    display: flex;
+    flex-direction: column;
+  }
+
+  #app .chat-pane.is-empty[data-mode="task"] .gem-zero-suggestions {
+    display: flex !important;
+    order: -1;
+    width: 100%;
+    max-width: 340px;
+    margin: 0 auto 20px;
+    padding: 0 12px;
+    gap: 2px;
+  }
+
+  #app .chat-pane.is-empty[data-mode="task"] .gem-zero-suggestions .suggestion-row {
+    font-size: 14.5px;
+    padding: 8px 6px;
+  }
+
+  .gem-composer-host {
+    padding: 4px 12px max(14px, env(safe-area-inset-bottom));
+  }
+
+  #app .gem-composer-pill {
+    width: 100%;
+    max-width: 100%;
+  }
+}

@@ -1,0 +1,2592 @@
+import crypto from "node:crypto";
+import express from "express";
+import { createMediaStreamRelay } from "./media-stream-relay.mjs";
+import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
+import {
+  classifySlotError,
+  createSlotError,
+  formatSafeErrorResponse,
+} from "./slot-pool.mjs";
+import {
+  normalizeCid,
+  listConversations,
+  getConversation,
+  getConversationMediaUrls,
+  pinConversation,
+  renameConversation,
+  deleteConversation,
+  disposeTempChat,
+  refreshMediaTokens,
+} from "./slot-conversations.mjs";
+import {
+  streamChatMessage,
+  stopGeneration,
+  editUserTurn,
+  regenerateTurn,
+  switchDraft,
+  modifyResponse,
+  submitFeedback,
+  createShareLink,
+  openCanvas,
+  syncCanvasEdit,
+  exportCanvas,
+  approveDeepResearch,
+  confirmTurnAction,
+  downloadGeneratedFile,
+  validateModifyStyle,
+  validateFeedbackRating,
+  validateShareMode,
+  validateResearchAction,
+  validateActionDecision,
+} from "./slot-chat-actions.mjs";
+import {
+  getLibrary,
+  getImagesStudio,
+  generateStudioImage,
+  listScheduledTasks,
+  createScheduledTask,
+  updateScheduledTask,
+  deleteScheduledTask,
+  getDailyBrief,
+  refreshDailyBrief,
+  listGems,
+  createGem,
+  updateGem,
+  deleteGem,
+  listSavedInfo,
+  createSavedInfo,
+  updateSavedInfo,
+  deleteSavedInfo,
+  listExtensions,
+  toggleExtension,
+  listNotebooks,
+  createNotebook,
+  attachNotebookSource,
+} from "./slot-workspace-features.mjs";
+import {
+  attachTaskStream,
+  takeoverTask,
+  releaseTask,
+  forwardTaskInput,
+} from "./slot-task-browser.mjs";
+
+/**
+ * M06B Workspace Router (/api/gemini/* & deprecated /api/relay/*):
+ * - Enforces authentication & strict user-bound slot isolation (cross-slot & cross-user -> 403 FORBIDDEN).
+ * - Mounts M01 mediaStreamRelay (GET/HEAD /api/gemini/media/:token & /api/gemini/images/:imgId/png) and
+ *   uploadStreamRelay (POST /api/gemini/upload/stream & DELETE /api/gemini/upload/:uploadId) BEFORE
+ *   express.json({ limit: "2mb" }) and completely bypassing slot.enqueue().
+ * - Exposes 100% of routes aligned with locked M07 api-client.js across M03, M04, and M05.
+ * - Installs 15s .unref() SSE keep-alive heartbeat on every SSE endpoint, unconditionally cleaned up on close.
+ * - Explicitly rejects legacy inlineFiles in /api/gemini/chat/stream & /api/gemini/images/generate (400 UNSUPPORTED_FILE).
+ * - Explicitly retires legacy POST /api/relay/upload/init & POST /api/relay/download/sign (404 NOT_FOUND).
+ * - Decoupled from admin/login modules with zero direct imports.
+ */
+
+export const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
+
+function resolveDbHandle(dbInput) {
+  if (!dbInput) return null;
+  if (typeof dbInput.prepare === "function") return dbInput;
+  if (dbInput.db && typeof dbInput.db.prepare === "function") return dbInput.db;
+  return null;
+}
+
+function setWorkspaceSecurityHeaders(req, res, next) {
+  res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  next();
+}
+
+export function hasInlineFilesPayload(inlineFiles) {
+  if (inlineFiles === undefined || inlineFiles === null) return false;
+  if (Array.isArray(inlineFiles)) return inlineFiles.length > 0;
+  if (typeof inlineFiles === "string") return inlineFiles.trim().length > 0;
+  if (typeof inlineFiles === "object") return Object.keys(inlineFiles).length > 0;
+  return Boolean(inlineFiles);
+}
+
+function generateRequestId(prefix = "req") {
+  return `${prefix}_${crypto.randomBytes(8).toString("hex")}`;
+}
+
+function isAdminUser(user) {
+  return Boolean(user && user.role === "admin");
+}
+
+function sendWorkspaceError(req, res, err, { fallbackStatus = 500, fallbackCode = "PROXY_10808_ERROR", fallbackMessage } = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  const formatted = formatSafeErrorResponse(err, {
+    isAdmin: isAdminUser(req.user),
+    fallbackStatus,
+    fallbackCode,
+    fallbackMessage,
+  });
+  res.status(formatted.status).json(formatted.body);
+}
+
+function createRequestAbortTracker(req, res) {
+  const controller = new AbortController();
+  const abort = (reason = "CLIENT_DISCONNECTED") => {
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort(reason);
+      } catch {}
+    }
+  };
+  const onReqAborted = () => abort("CLIENT_ABORTED");
+  const onReqClose = () => {
+    // Node 18/22 emits req 'close' immediately after POST body is consumed (req.complete === true)
+    if (!req.complete) abort("CLIENT_REQ_CLOSED");
+  };
+  const onResClose = () => {
+    if (!res.writableEnded) abort("CLIENT_RES_CLOSED");
+  };
+
+  req.once("aborted", onReqAborted);
+  req.once("close", onReqClose);
+  res.once("close", onResClose);
+
+  const cleanup = () => {
+    req.off("aborted", onReqAborted);
+    req.off("close", onReqClose);
+    res.off("close", onResClose);
+  };
+
+  return {
+    controller,
+    signal: controller.signal,
+    abort,
+    cleanup,
+  };
+}
+
+/**
+ * Manages a single SSE response lifecycle with:
+ * - Standard event/data framing & guaranteed { userId, cid, requestId } triplet injection
+ * - 15s .unref() ': keep-alive\n\n' heartbeat timer unconditionally cleared on finish/disconnect
+ * - Compatible with M04 createTripletEmitter / startSseHeartbeat and M05 createSafeEmitter
+ */
+export function createSseSession(
+  req,
+  res,
+  {
+    userId = "",
+    cid = "",
+    requestId = "",
+    heartbeatIntervalMs = DEFAULT_SSE_HEARTBEAT_MS,
+    onCidResolved = null,
+  } = {}
+) {
+  const safeUserId = String(userId ?? "").trim();
+  const safeRequestId = String(requestId ?? "").trim() || generateRequestId("sse");
+  let currentCid = normalizeCid(cid);
+  let lastNotifiedCid = currentCid;
+  const safeInterval = Math.max(20, Number(heartbeatIntervalMs) || DEFAULT_SSE_HEARTBEAT_MS);
+
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "private, no-store, no-transform");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  }
+
+  let closed = false;
+  let terminalEmitted = false;
+  let lastWriteAt = Date.now();
+  let heartbeatTimer = null;
+  const abortTracker = createRequestAbortTracker(req, res);
+
+  const canWrite = () => !closed && !res.writableEnded && !res.destroyed;
+
+  const writeRaw = (chunk) => {
+    if (!canWrite()) return false;
+    try {
+      res.write(chunk);
+      lastWriteAt = Date.now();
+      return true;
+    } catch {
+      close();
+      return false;
+    }
+  };
+
+  const writeComment = (comment = ": keep-alive\n\n") => {
+    const text = String(comment || ": keep-alive\n\n");
+    const formatted = text.endsWith("\n\n") ? text : `${text.replace(/\n+$/, "")}\n\n`;
+    return writeRaw(formatted);
+  };
+
+  const emit = (eventName, data = {}) => {
+    if (!canWrite()) return false;
+    const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
+    if (safeEvent === "heartbeat") {
+      return writeComment(": keep-alive\n\n");
+    }
+    const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
+    const nextCid = normalizeCid(payloadObj.cid || currentCid);
+    if (nextCid) {
+      currentCid = nextCid;
+      if (nextCid !== lastNotifiedCid && typeof onCidResolved === "function") {
+        lastNotifiedCid = nextCid;
+        try {
+          onCidResolved(nextCid);
+        } catch {}
+      }
+    }
+    const enriched = {
+      ...payloadObj,
+      userId: safeUserId,
+      cid: nextCid,
+      requestId: safeRequestId,
+    };
+    if (safeEvent === "done" || safeEvent === "error") {
+      terminalEmitted = true;
+    }
+    return writeRaw(`event: ${safeEvent}\ndata: ${JSON.stringify(enriched)}\n\n`);
+  };
+
+  emit.emit = emit;
+  emit.writeComment = writeComment;
+  emit.heartbeat = writeComment;
+  emit.write = writeRaw;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    abortTracker.cleanup();
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.end();
+      } catch {}
+    }
+  };
+
+  const onSocketClose = () => {
+    if (!closed) {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      closed = true;
+      abortTracker.cleanup();
+    }
+  };
+
+  res.once("close", onSocketClose);
+
+  heartbeatTimer = setInterval(() => {
+    if (!canWrite()) {
+      close();
+      return;
+    }
+    // Avoid double-writing immediately after an internal heartbeat or event frame
+    if (Date.now() - lastWriteAt >= Math.max(15, safeInterval - 15)) {
+      writeComment(": keep-alive\n\n");
+    }
+  }, safeInterval);
+  heartbeatTimer.unref?.();
+
+  const emitErrorOnce = (err) => {
+    if (terminalEmitted || !canWrite()) return;
+    const mapped = classifySlotError(err);
+    emit("error", {
+      code: mapped.code,
+      status: mapped.status,
+      message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+      error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+    });
+  };
+
+  return {
+    emit,
+    signal: abortTracker.signal,
+    requestId: safeRequestId,
+    getCid: () => currentCid,
+    setCid: (nextCid) => {
+      const clean = normalizeCid(nextCid);
+      if (clean) currentCid = clean;
+      return currentCid;
+    },
+    isTerminalEmitted: () => terminalEmitted,
+    emitErrorOnce,
+    close: () => {
+      res.off("close", onSocketClose);
+      close();
+    },
+  };
+}
+
+function buildRequestBaseUrl(req) {
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() || (req.secure ? "https" : "http");
+  const host = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+  if (!host) return "";
+  return `${proto}://${host}`;
+}
+
+const MAX_BEACON_TEXT_BODY_BYTES = 16 * 1024;
+
+async function readPlainTextJsonBody(req, maxBytes = MAX_BEACON_TEXT_BODY_BYTES) {
+  if (req._body) {
+    return req.body && typeof req.body === "object" ? req.body : {};
+  }
+  const contentType = String(req.headers?.["content-type"] || "");
+  if (!/^text\/plain\b/i.test(contentType) || req.readableEnded) {
+    return req.body && typeof req.body === "object" ? req.body : {};
+  }
+  return await new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+    };
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onData = (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        finishReject(createSlotError(413, "UNSUPPORTED_FILE", "请求体超出 16KB 限制"));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        finishResolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        finishResolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {});
+      } catch {
+        finishResolve({});
+      }
+    };
+    const onError = () => finishResolve({});
+    const onAborted = () => finishResolve({});
+
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("error", onError);
+    req.once("aborted", onAborted);
+  });
+}
+
+function parseTurnIndexParam(raw) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw createSlotError(400, "FORBIDDEN", "参数 turnIndex 必须为非负整数");
+  }
+  return n;
+}
+
+export function createWorkspaceRouter({
+  db = null,
+  slotPool,
+  requireAuth,
+  mediaStreamRelay = null,
+  uploadStreamRelay = null,
+  conversationsMod = null,
+  chatActionsMod = null,
+  workspaceFeaturesMod = null,
+  taskBrowserMod = null,
+  sseHeartbeatIntervalMs = DEFAULT_SSE_HEARTBEAT_MS,
+} = {}) {
+  if (!slotPool || typeof slotPool.getSlotRuntime !== "function") {
+    throw new TypeError("createWorkspaceRouter requires an injected slotPool instance");
+  }
+  if (typeof requireAuth !== "function") {
+    throw new TypeError("createWorkspaceRouter requires a requireAuth middleware function");
+  }
+
+  const dbHandle = resolveDbHandle(db) || resolveDbHandle(slotPool.db);
+  const useProdListSwr = !conversationsMod;
+  const slotListSwrCache = new Map(); // slotId -> { ts, data, inFlight }
+  const LIST_SWR_TTL_MS = 25_000;
+
+  const invalidateSlotListSwr = (slotId) => {
+    const sid = String(slotId || "").trim();
+    if (sid) slotListSwrCache.delete(sid);
+  };
+
+  // Resumable in-memory SSE stream job ring buffer (zero disk writes, survives CDN/EdgeOne 30s disconnects)
+  const streamJobs = new Map(); // requestId -> job
+  const MAX_STREAM_JOBS = 128;
+  const STREAM_JOB_TTL_MS = 5 * 60_000;
+  const MAX_JOB_EVENTS = 600;
+
+  const pruneStreamJobs = () => {
+    const now = Date.now();
+    for (const [k, j] of streamJobs.entries()) {
+      if (j.done && j.doneAt > 0 && now - j.doneAt > STREAM_JOB_TTL_MS) {
+        streamJobs.delete(k);
+      }
+    }
+    while (streamJobs.size > MAX_STREAM_JOBS) {
+      const oldest = streamJobs.keys().next().value;
+      if (oldest === undefined) break;
+      streamJobs.delete(oldest);
+    }
+  };
+
+  const writeSseFrameToRes = (res, { seq = 0, event = "message", data = {} }) => {
+    if (!res || res.writableEnded || res.destroyed) return false;
+    try {
+      const idLine = seq > 0 ? `id: ${seq}\n` : "";
+      res.write(`${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const attachResToStreamJob = (job, req, res, { afterSeq = 0, heartbeatMs = sseHeartbeatIntervalMs } = {}) => {
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "private, no-store, no-transform");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (typeof res.flushHeaders === "function") {
+      res.flushHeaders();
+    }
+    // Kick CDN/reverse-proxy buffers (e.g. EdgeOne) so first SSE frame flushes with zero buffering delay
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.write(`: ${" ".repeat(2048)}\n\n`);
+      } catch {}
+    }
+
+    let closed = false;
+    let lastWriteAt = Date.now();
+    const safeInterval = Math.max(20, Number(heartbeatMs) || DEFAULT_SSE_HEARTBEAT_MS);
+
+    const subscriber = {
+      res,
+      send(frame) {
+        if (closed) return false;
+        const ok = writeSseFrameToRes(res, frame);
+        if (ok) {
+          lastWriteAt = Date.now();
+          return true;
+        }
+        detach();
+        return false;
+      },
+      sendComment(comment = ": keep-alive\n\n") {
+        if (closed || res.writableEnded || res.destroyed) return false;
+        try {
+          res.write(comment);
+          lastWriteAt = Date.now();
+          return true;
+        } catch {
+          detach();
+          return false;
+        }
+      },
+      close() {
+        detach();
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.end();
+          } catch {}
+        }
+      },
+    };
+
+    const heartbeatTimer = setInterval(() => {
+      if (closed || res.writableEnded || res.destroyed) {
+        detach();
+        return;
+      }
+      if (Date.now() - lastWriteAt >= Math.max(15, safeInterval - 15)) {
+        subscriber.sendComment(": keep-alive\n\n");
+      }
+    }, safeInterval);
+    heartbeatTimer.unref?.();
+
+    const detach = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeatTimer);
+      job.subscribers.delete(subscriber);
+      res.off("close", detach);
+      if (!job.done && job.subscribers.size === 0 && !job.orphanTimer) {
+        job.orphanTimer = setTimeout(() => {
+          job.orphanTimer = null;
+          if (!job.done && job.subscribers.size === 0 && !job.controller?.signal?.aborted) {
+            try {
+              job.controller.abort("CLIENT_DISCONNECTED_TIMEOUT");
+            } catch {}
+          }
+        }, 45_000);
+        job.orphanTimer.unref?.();
+      }
+    };
+
+    if (job.orphanTimer) {
+      clearTimeout(job.orphanTimer);
+      job.orphanTimer = null;
+    }
+    res.once("close", detach);
+
+    const floor = Math.max(0, Math.floor(Number(afterSeq) || 0));
+    for (const ev of job.events) {
+      if (ev.seq > floor) {
+        if (!subscriber.send(ev)) return subscriber;
+      }
+    }
+
+    if (job.done) {
+      subscriber.close();
+      return subscriber;
+    }
+
+    job.subscribers.add(subscriber);
+    return subscriber;
+  };
+  const convApi = {
+    listConversations: conversationsMod?.listConversations || listConversations,
+    getConversation: conversationsMod?.getConversation || getConversation,
+    pinConversation: conversationsMod?.pinConversation || pinConversation,
+    renameConversation: conversationsMod?.renameConversation || renameConversation,
+    deleteConversation: conversationsMod?.deleteConversation || deleteConversation,
+    disposeTempChat: conversationsMod?.disposeTempChat || disposeTempChat,
+    refreshMediaTokens: conversationsMod?.refreshMediaTokens || refreshMediaTokens,
+  };
+  const chatApi = {
+    streamChatMessage: chatActionsMod?.streamChatMessage || streamChatMessage,
+    stopGeneration: chatActionsMod?.stopGeneration || stopGeneration,
+    editUserTurn: chatActionsMod?.editUserTurn || editUserTurn,
+    regenerateTurn: chatActionsMod?.regenerateTurn || regenerateTurn,
+    switchDraft: chatActionsMod?.switchDraft || switchDraft,
+    modifyResponse: chatActionsMod?.modifyResponse || modifyResponse,
+    submitFeedback: chatActionsMod?.submitFeedback || submitFeedback,
+    createShareLink: chatActionsMod?.createShareLink || createShareLink,
+    openCanvas: chatActionsMod?.openCanvas || openCanvas,
+    syncCanvasEdit: chatActionsMod?.syncCanvasEdit || syncCanvasEdit,
+    exportCanvas: chatActionsMod?.exportCanvas || exportCanvas,
+    approveDeepResearch: chatActionsMod?.approveDeepResearch || approveDeepResearch,
+    confirmTurnAction: chatActionsMod?.confirmTurnAction || confirmTurnAction,
+    downloadGeneratedFile: chatActionsMod?.downloadGeneratedFile || downloadGeneratedFile,
+  };
+  const featureApi = {
+    getLibrary: workspaceFeaturesMod?.getLibrary || getLibrary,
+    getImagesStudio: workspaceFeaturesMod?.getImagesStudio || getImagesStudio,
+    generateStudioImage: workspaceFeaturesMod?.generateStudioImage || generateStudioImage,
+    listScheduledTasks: workspaceFeaturesMod?.listScheduledTasks || listScheduledTasks,
+    createScheduledTask: workspaceFeaturesMod?.createScheduledTask || createScheduledTask,
+    updateScheduledTask: workspaceFeaturesMod?.updateScheduledTask || updateScheduledTask,
+    deleteScheduledTask: workspaceFeaturesMod?.deleteScheduledTask || deleteScheduledTask,
+    getDailyBrief: workspaceFeaturesMod?.getDailyBrief || getDailyBrief,
+    refreshDailyBrief: workspaceFeaturesMod?.refreshDailyBrief || refreshDailyBrief,
+    listGems: workspaceFeaturesMod?.listGems || listGems,
+    createGem: workspaceFeaturesMod?.createGem || createGem,
+    updateGem: workspaceFeaturesMod?.updateGem || updateGem,
+    deleteGem: workspaceFeaturesMod?.deleteGem || deleteGem,
+    listSavedInfo: workspaceFeaturesMod?.listSavedInfo || listSavedInfo,
+    createSavedInfo: workspaceFeaturesMod?.createSavedInfo || createSavedInfo,
+    updateSavedInfo: workspaceFeaturesMod?.updateSavedInfo || updateSavedInfo,
+    deleteSavedInfo: workspaceFeaturesMod?.deleteSavedInfo || deleteSavedInfo,
+    listExtensions: workspaceFeaturesMod?.listExtensions || listExtensions,
+    toggleExtension: workspaceFeaturesMod?.toggleExtension || toggleExtension,
+    listNotebooks: workspaceFeaturesMod?.listNotebooks || listNotebooks,
+    createNotebook: workspaceFeaturesMod?.createNotebook || createNotebook,
+    attachNotebookSource: workspaceFeaturesMod?.attachNotebookSource || attachNotebookSource,
+  };
+  const bindApi = (mod, methodName, fallbackFn) =>
+    mod && typeof mod[methodName] === "function" ? mod[methodName].bind(mod) : fallbackFn;
+
+  const taskApi = {
+    attachTaskStream: bindApi(taskBrowserMod, "attachTaskStream", attachTaskStream),
+    takeoverTask: bindApi(taskBrowserMod, "takeoverTask", takeoverTask),
+    releaseTask: bindApi(taskBrowserMod, "releaseTask", releaseTask),
+    forwardTaskInput: bindApi(taskBrowserMod, "forwardTaskInput", forwardTaskInput),
+  };
+
+  const getSlotContextFn = (sid) =>
+    typeof slotPool.getSlotContext === "function"
+      ? slotPool.getSlotContext(sid)
+      : slotPool.getSlotRuntime(sid, { allowDuringLogin: true });
+
+  // Auto-instantiate lock-free M01 media & upload relays when not explicitly supplied (unless disabled with false)
+  const resolvedMediaRelay =
+    mediaStreamRelay === false
+      ? null
+      : mediaStreamRelay ||
+        createMediaStreamRelay({
+          getSlotContext: getSlotContextFn,
+          store: slotPool.configStore,
+        });
+
+  const resolvedUploadRelay =
+    uploadStreamRelay === false
+      ? null
+      : uploadStreamRelay ||
+        createUploadStreamRelay({
+          getSlotContext: getSlotContextFn,
+          store: slotPool.configStore,
+        });
+
+  /**
+   * Authoritative user-to-slot binding & cross-slot / cross-user isolation check.
+   */
+  function resolveIsolatedSlotContext(req, { cid = "", allowDuringLogin = false, allowUnownedTemp = false } = {}) {
+    const userId = String(req.user?.id ?? "").trim();
+    if (!userId) {
+      throw createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录");
+    }
+
+    let boundSlotId = String(req.user?.slotId ?? "").trim();
+    if (dbHandle) {
+      try {
+        const userRow = dbHandle.prepare("SELECT id, role, enabled, slot_id FROM users WHERE id = ?").get(userId);
+        if (userRow) {
+          if (!userRow.enabled) {
+            throw createSlotError(403, "FORBIDDEN", "当前账号已被管理员停用");
+          }
+          const dbSlotId = String(userRow.slot_id ?? "").trim();
+          if (boundSlotId && dbSlotId && boundSlotId !== dbSlotId) {
+            throw createSlotError(403, "FORBIDDEN", "当前账号槽位绑定不匹配，拒绝跨槽位访问");
+          }
+          boundSlotId = dbSlotId || boundSlotId;
+          req.user.slotId = boundSlotId;
+        }
+      } catch (err) {
+        if (err?.code === "FORBIDDEN") throw err;
+      }
+    }
+
+    // Explicitly block any cross-slot override attempt in query, header, or body
+    const requestedSlotId = String(
+      req.headers?.["x-slot-id"] || req.query?.slotId || req.body?.slotId || ""
+    ).trim();
+    if (requestedSlotId && requestedSlotId !== boundSlotId) {
+      throw createSlotError(403, "FORBIDDEN", "当前账号无权跨槽位访问其他槽位资源");
+    }
+
+    if (!boundSlotId) {
+      throw createSlotError(403, "FORBIDDEN", "当前账号未绑定可用槽位，请联系管理员配置");
+    }
+
+    const cleanCid = normalizeCid(cid);
+    if (cleanCid && typeof slotPool.assertConversationAccess === "function") {
+      slotPool.assertConversationAccess({ userId, slotId: boundSlotId, cid: cleanCid, allowUnownedTemp });
+    }
+
+    const runtime = slotPool.getSlotRuntime(boundSlotId, {
+      allowDuringLogin,
+      createIfMissing: true,
+    });
+
+    return {
+      userId,
+      slotId: boundSlotId,
+      cid: cleanCid,
+      runtime,
+    };
+  }
+
+  function syncUserSlotBindingMiddleware(req, res, next) {
+    try {
+      const userId = String(req.user?.id ?? "").trim();
+      if (!userId) {
+        sendWorkspaceError(req, res, createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录"));
+        return;
+      }
+      if (dbHandle) {
+        const userRow = dbHandle.prepare("SELECT enabled, slot_id FROM users WHERE id = ?").get(userId);
+        if (userRow) {
+          if (!userRow.enabled) {
+            sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "当前账号已被管理员停用"));
+            return;
+          }
+          if (userRow.slot_id !== undefined && userRow.slot_id !== null) {
+            const dbSlotId = String(userRow.slot_id).trim();
+            if (req.user.slotId && dbSlotId && String(req.user.slotId).trim() !== dbSlotId) {
+              sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "当前账号槽位绑定不匹配"));
+              return;
+            }
+            req.user.slotId = dbSlotId;
+          }
+        }
+      }
+      const boundSlotId = String(req.user?.slotId ?? "").trim();
+      const requestedSlotId = String(req.headers?.["x-slot-id"] || req.query?.slotId || "").trim();
+      if (requestedSlotId && requestedSlotId !== boundSlotId) {
+        sendWorkspaceError(
+          req,
+          res,
+          createSlotError(403, "FORBIDDEN", "当前账号无权跨槽位访问其他槽位资源")
+        );
+        return;
+      }
+      next();
+    } catch (err) {
+      sendWorkspaceError(req, res, err, { fallbackStatus: 403, fallbackCode: "FORBIDDEN" });
+    }
+  }
+
+  // ================= /api/gemini SUB-ROUTER =================
+
+  const geminiSubRouter = express.Router();
+  geminiSubRouter.use(setWorkspaceSecurityHeaders);
+  geminiSubRouter.use((req, res, next) => requireAuth(req, res, next));
+  geminiSubRouter.use(syncUserSlotBindingMiddleware);
+
+  // 1. Lock-free concurrent streaming routes mounted BEFORE express.json({ limit: "2mb" })
+  //    (strictly bypasses slot.enqueue() and never buffers binary payloads)
+  if (resolvedUploadRelay && typeof resolvedUploadRelay.handleUploadStream === "function") {
+    geminiSubRouter.post("/upload/stream", (req, res) => {
+      return resolvedUploadRelay.handleUploadStream(req, res);
+    });
+  }
+  if (resolvedUploadRelay && typeof resolvedUploadRelay.handleAbortUpload === "function") {
+    geminiSubRouter.delete("/upload/:uploadId", (req, res) => {
+      return resolvedUploadRelay.handleAbortUpload(req, res);
+    });
+  }
+
+  if (resolvedMediaRelay && typeof resolvedMediaRelay.handleMediaRequest === "function") {
+    geminiSubRouter.get("/media/:token", (req, res) => resolvedMediaRelay.handleMediaRequest(req, res));
+    geminiSubRouter.head("/media/:token", (req, res) => resolvedMediaRelay.handleMediaRequest(req, res));
+  }
+  if (resolvedMediaRelay && typeof resolvedMediaRelay.handleLegacyImageRequest === "function") {
+    geminiSubRouter.get("/images/:imgId/png", (req, res) => resolvedMediaRelay.handleLegacyImageRequest(req, res));
+    geminiSubRouter.head("/images/:imgId/png", (req, res) => resolvedMediaRelay.handleLegacyImageRequest(req, res));
+  }
+
+  // 2. Route-scoped JSON parser (2mb limit; skips if outer app already parsed body)
+  const jsonParser = express.json({ limit: "2mb" });
+  geminiSubRouter.use((req, res, next) => {
+    if (req._body) return next();
+    return jsonParser(req, res, next);
+  });
+  geminiSubRouter.use((err, req, res, next) => {
+    if (!err) return next();
+    if (err.type === "entity.parse.failed" || err instanceof SyntaxError) {
+      sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "JSON 请求体格式无效"));
+      return;
+    }
+    if (err.type === "entity.too.large") {
+      sendWorkspaceError(req, res, createSlotError(413, "UNSUPPORTED_FILE", "请求体超出 2MB 限制，请使用流式上传接口"));
+      return;
+    }
+    next(err);
+  });
+
+  // ================= STATUS & MODELS =================
+
+  geminiSubRouter.get("/status", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const { userId, slotId, runtime } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
+      const force = req.query?.force === "1" || req.query?.force === "true";
+      const status = await slotPool.getSlotStatus(slotId, { force, signal: tracker.signal });
+      const { googleAvatarUpstreamUrl, ...safeStatus } = status || {};
+      let googleAvatarStreamUrl = "";
+      if (googleAvatarUpstreamUrl && typeof runtime?.signMediaToken === "function") {
+        try {
+          const signed = runtime.signMediaToken(userId, {
+            slotId,
+            url: googleAvatarUpstreamUrl,
+            kind: "image",
+            filename: "avatar.jpg",
+            mimeType: "image/jpeg",
+          });
+          googleAvatarStreamUrl =
+            typeof signed === "string" ? signed : String(signed?.streamUrl || "");
+        } catch {}
+      }
+      res.json({
+        ok: true,
+        slotId,
+        ...safeStatus,
+        ...(googleAvatarStreamUrl ? { googleAvatarStreamUrl } : {}),
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.get("/models", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const { slotId } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
+      const force = req.query?.force === "1" || req.query?.force === "true";
+      const data = await slotPool.getSlotModels(slotId, { force, signal: tracker.signal });
+      res.json({
+        ok: true,
+        slotId,
+        ...data,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // ================= M03 CONVERSATIONS, TEMP CHAT & MEDIA REFRESH =================
+
+  geminiSubRouter.get("/conversations", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const { userId, slotId, runtime } = resolveIsolatedSlotContext(req);
+      const cursor = String(req.query?.cursor ?? "").trim();
+      const limit = req.query?.limit !== undefined ? Number(req.query.limit) : undefined;
+      const q = String(req.query?.q ?? req.query?.query ?? "").trim();
+      const force = req.query?.force === "1" || req.query?.force === "true";
+
+      const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
+      const canUseSwr = useProdListSwr && !cursor && !q && !force;
+      let result = null;
+      if (canUseSwr) {
+        const cached = slotListSwrCache.get(slotId);
+        const now = Date.now();
+        if (cached && cached.data) {
+          result = cached.data;
+          if (now - cached.ts >= LIST_SWR_TTL_MS && !cached.inFlight) {
+            const bg = convApi
+              .listConversations(runtime, { cursor: "", limit: limit || 40, q: "", query: "", force: false })
+              .then((fresh) => {
+                if (fresh && Array.isArray(fresh.items)) {
+                  slotListSwrCache.set(slotId, { ts: Date.now(), data: fresh, inFlight: null });
+                  localCache?.saveConversationList(slotId, fresh);
+                }
+              })
+              .catch(() => {
+                const cur = slotListSwrCache.get(slotId);
+                if (cur && cur.inFlight === bg) cur.inFlight = null;
+              });
+            cached.inFlight = bg;
+          }
+        } else if (localCache) {
+          // Instant <5ms cold-RAM serve from Ubuntu local SQLite list cache, with silent background refresh!
+          const diskList = localCache.getConversationList(slotId);
+          if (diskList && (diskList.items.length > 0 || diskList.pinnedItems.length > 0)) {
+            result = diskList;
+            const entry = { ts: diskList.syncedAt || 0, data: diskList, inFlight: null };
+            slotListSwrCache.set(slotId, entry);
+            if (now - entry.ts >= LIST_SWR_TTL_MS) {
+              const bg = convApi
+                .listConversations(runtime, { cursor: "", limit: limit || 40, q: "", query: "", force: false })
+                .then((fresh) => {
+                  if (fresh && Array.isArray(fresh.items)) {
+                    slotListSwrCache.set(slotId, { ts: Date.now(), data: fresh, inFlight: null });
+                    localCache.saveConversationList(slotId, fresh);
+                  }
+                })
+                .catch(() => {
+                  const cur = slotListSwrCache.get(slotId);
+                  if (cur && cur.inFlight === bg) cur.inFlight = null;
+                });
+              entry.inFlight = bg;
+            }
+          }
+        }
+      }
+
+      if (!result) {
+        result = await convApi.listConversations(runtime, {
+          cursor,
+          limit,
+          q,
+          query: q,
+          force,
+          signal: tracker.signal,
+        });
+        if (!cursor && !q && result && Array.isArray(result.items)) {
+          if (useProdListSwr) {
+            slotListSwrCache.set(slotId, { ts: Date.now(), data: result, inFlight: null });
+          }
+          localCache?.saveConversationList(slotId, result);
+        }
+      }
+
+      const enforceCidFilter =
+        typeof slotPool.listUserConversationIds === "function" && slotPool.strictCidIsolation !== false;
+      const ownedCids = enforceCidFilter ? slotPool.listUserConversationIds(userId, slotId) : [];
+      const ownedSet = enforceCidFilter ? new Set(ownedCids.map((c) => normalizeCid(c)).filter(Boolean)) : null;
+
+      const rawItems = Array.isArray(result?.items) ? result.items : [];
+      const rawPinned = Array.isArray(result?.pinnedItems) ? result.pinnedItems : [];
+      const filteredItems = ownedSet
+        ? rawItems.filter((it) => ownedSet.has(normalizeCid(it?.cid)))
+        : rawItems;
+      const filteredPinned = ownedSet
+        ? rawPinned.filter((it) => ownedSet.has(normalizeCid(it?.cid)))
+        : rawPinned;
+
+      res.json({
+        ok: true,
+        ...result,
+        items: filteredItems,
+        ...(result?.pinnedItems !== undefined ? { pinnedItems: filteredPinned } : {}),
+        ...(enforceCidFilter ? { ownedCids } : {}),
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.get("/conversations/:cid", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const { userId, slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const force = req.query?.force === "1" || req.query?.force === "true";
+      const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
+
+      if (!force && localCache) {
+        const cachedConv = localCache.getConversationForUser(slotId, cid, { userId, runtime });
+        if (cachedConv) {
+          // Stale-while-revalidate in background ONLY when slot is idle (>5 min old or untitled)
+          const ageMs = Date.now() - Number(cachedConv.syncedAt || 0);
+          if (
+            (ageMs >= 5 * 60_000 || /^untitled chat$/i.test(String(cachedConv.title || "").trim())) &&
+            !runtime.busy &&
+            runtime.queueDepth === 0 &&
+            !runtime.isLoginLocked?.() &&
+            !runtime.getTaskLease?.()
+          ) {
+            void convApi
+              .getConversation(runtime, { userId, cid, force: true })
+              .then((fresh) => {
+                if (fresh && !fresh.isTemporary && Array.isArray(fresh.turns) && fresh.turns.length > 0) {
+                  const mediaUrls = getConversationMediaUrls(runtime, cid);
+                  localCache.saveConversationText(slotId, cid, {
+                    userId,
+                    title: fresh.title || "",
+                    turns: fresh.turns,
+                    taskMeta: fresh.taskMeta || null,
+                    mediaUrlMap: mediaUrls,
+                  });
+                }
+              })
+              .catch(() => {});
+          }
+          res.json({
+            ok: true,
+            ...cachedConv,
+          });
+          return;
+        }
+      }
+
+      const result = await convApi.getConversation(runtime, {
+        userId,
+        cid,
+        force,
+        signal: tracker.signal,
+      });
+      if (localCache && result && !result.isTemporary && Array.isArray(result.turns) && result.turns.length > 0) {
+        const mediaUrls = getConversationMediaUrls(runtime, cid);
+        localCache.saveConversationText(slotId, cid, {
+          userId,
+          title: result.title || "",
+          turns: result.turns,
+          taskMeta: result.taskMeta || null,
+          mediaUrlMap: mediaUrls,
+        });
+      }
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.patch("/conversations/:cid", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const { slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const title = String(req.body?.title ?? "");
+      const result = await convApi.renameConversation(runtime, {
+        cid,
+        title,
+        signal: tracker.signal,
+      });
+      invalidateSlotListSwr(slotId);
+      slotPool?.localTextCache?.updateTitle?.(slotId, cid, result?.title || title);
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/pin", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const { slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const pinned = Boolean(req.body?.pinned);
+      const result = await convApi.pinConversation(runtime, {
+        cid,
+        pinned,
+        signal: tracker.signal,
+      });
+      invalidateSlotListSwr(slotId);
+      slotPool?.localTextCache?.updatePinned?.(slotId, cid, pinned);
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.delete("/conversations/:cid", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const { slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const result = await convApi.deleteConversation(runtime, {
+        cid,
+        signal: tracker.signal,
+      });
+      invalidateSlotListSwr(slotId);
+      slotPool?.localTextCache?.deleteConversation?.(slotId, cid);
+      if (typeof slotPool.clearConversationOwner === "function") {
+        slotPool.clearConversationOwner(cid, slotId);
+      }
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.delete("/temp/:tempId", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const rawTempId = String(req.params.tempId ?? "").trim();
+      const { slotId, cid, runtime } = resolveIsolatedSlotContext(req, {
+        cid: rawTempId,
+        allowDuringLogin: true,
+        allowUnownedTemp: true,
+      });
+      const result = await convApi.disposeTempChat(runtime, {
+        tempId: cid || rawTempId,
+        signal: tracker.signal,
+      });
+      if (typeof slotPool.clearConversationOwner === "function") {
+        slotPool.clearConversationOwner(cid || rawTempId, slotId);
+      }
+      res.json({
+        ok: true,
+        disposed: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/media/refresh", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const rawCid = String(req.body?.cid ?? "").trim();
+      const { userId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: rawCid });
+      const mediaIds = Array.isArray(req.body?.mediaIds) ? req.body.mediaIds : [];
+      const result = await convApi.refreshMediaTokens(runtime, {
+        userId,
+        cid,
+        mediaIds,
+        actorUserId: userId,
+        signal: tracker.signal,
+      });
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // ================= M04 CHAT STREAM, STOP, TURN ACTIONS, CANVAS & DEEP RESEARCH =================
+
+  geminiSubRouter.post("/chat/stream", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+
+    // Explicit pre-flight rejection of abolished inlineFiles base64 transport (HTTP 400 UNSUPPORTED_FILE)
+    if (hasInlineFilesPayload(body.inlineFiles)) {
+      sendWorkspaceError(
+        req,
+        res,
+        createSlotError(400, "UNSUPPORTED_FILE", "已废除 inlineFiles 内联传输，请改用流式上传通道")
+      );
+      return;
+    }
+
+    let ctx;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("chat");
+    const isTemporary = Boolean(body.temporary);
+    if (isTemporary && ctx.cid && typeof slotPool.registerConversationOwner === "function") {
+      slotPool.registerConversationOwner(ctx.cid, {
+        slotId: ctx.slotId,
+        userId: ctx.userId,
+        isTemp: true,
+      });
+    }
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, {
+        slotId: ctx.slotId,
+        userId: ctx.userId,
+        cid: ctx.cid,
+      });
+    }
+
+    pruneStreamJobs();
+    const jobController = new AbortController();
+    const job = {
+      requestId,
+      userId: ctx.userId,
+      slotId: ctx.slotId,
+      cid: normalizeCid(ctx.cid),
+      seq: 0,
+      events: [],
+      done: false,
+      doneAt: 0,
+      terminalEmitted: false,
+      subscribers: new Set(),
+      controller: jobController,
+    };
+    streamJobs.set(requestId, job);
+    ctx.runtime?.registerAbort?.(requestId, jobController);
+
+    let lastNotifiedCid = job.cid;
+    const broadcastEvent = (eventName, data = {}) => {
+      const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
+      if (safeEvent === "heartbeat") {
+        for (const sub of Array.from(job.subscribers)) {
+          sub.sendComment(": keep-alive\n\n");
+        }
+        return true;
+      }
+      const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
+      const nextCid = normalizeCid(payloadObj.cid || job.cid);
+      if (nextCid) {
+        job.cid = nextCid;
+        if (nextCid !== lastNotifiedCid) {
+          lastNotifiedCid = nextCid;
+          if (typeof slotPool.registerConversationOwner === "function") {
+            slotPool.registerConversationOwner(nextCid, {
+              slotId: ctx.slotId,
+              userId: ctx.userId,
+              isTemp: isTemporary,
+            });
+          }
+        }
+      }
+      job.seq += 1;
+      const enriched = {
+        ...payloadObj,
+        seq: job.seq,
+        userId: ctx.userId,
+        cid: nextCid,
+        requestId,
+      };
+      const frame = { seq: job.seq, event: safeEvent, data: enriched };
+      job.events.push(frame);
+      if (job.events.length > MAX_JOB_EVENTS) {
+        job.events.splice(0, job.events.length - MAX_JOB_EVENTS);
+      }
+      if (safeEvent === "done" || safeEvent === "error") {
+        job.terminalEmitted = true;
+      }
+      for (const sub of Array.from(job.subscribers)) {
+        sub.send(frame);
+      }
+      return true;
+    };
+    broadcastEvent.emit = broadcastEvent;
+    broadcastEvent.writeComment = (comment = ": keep-alive\n\n") => {
+      for (const sub of Array.from(job.subscribers)) {
+        sub.sendComment(comment);
+      }
+    };
+    broadcastEvent.heartbeat = broadcastEvent.writeComment;
+    broadcastEvent.write = broadcastEvent.writeComment;
+
+    // Attach initial HTTP POST response as subscriber #1 (CDN socket drops detach without killing generation!)
+    attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
+
+    try {
+      const stagedFiles = [];
+      if (
+        Array.isArray(body.uploads) &&
+        body.uploads.length > 0 &&
+        typeof resolvedUploadRelay?.consumeStagedFile === "function"
+      ) {
+        for (const u of body.uploads) {
+          const uid = String(u?.uploadId || "").trim();
+          if (!uid) continue;
+          const staged = resolvedUploadRelay.consumeStagedFile(ctx.userId, uid);
+          if (staged) stagedFiles.push(staged);
+        }
+      }
+
+      const result = await chatApi.streamChatMessage(
+        ctx.runtime,
+        {
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          prompt: body.prompt,
+          mode: body.mode,
+          model: body.model,
+          thinkingLevel: body.thinkingLevel,
+          tools: body.tools,
+          uploads: body.uploads,
+          stagedFiles,
+          gemId: body.gemId,
+          temporary: isTemporary,
+          imageAspectRatio: body.imageAspectRatio,
+          imageFormat: body.imageFormat,
+          signal: jobController.signal,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        },
+        broadcastEvent
+      );
+
+      const finalCid = normalizeCid(result?.cid || job.cid);
+      if (finalCid && typeof slotPool.registerConversationOwner === "function") {
+        slotPool.registerConversationOwner(finalCid, {
+          slotId: ctx.slotId,
+          userId: ctx.userId,
+          isTemp: isTemporary,
+        });
+      }
+      invalidateSlotListSwr(ctx.slotId);
+      const hasTurnContent = Boolean(
+        result?.turn &&
+          (String(result.turn.markdown || "").trim() ||
+            (Array.isArray(result.turn.media) && result.turn.media.length > 0) ||
+            (Array.isArray(result.turn.generatedFiles) && result.turn.generatedFiles.length > 0) ||
+            (Array.isArray(result.turn.canvases) && result.turn.canvases.length > 0))
+      );
+      if (!isTemporary && finalCid && slotPool?.localTextCache?.enabled && result?.turn && (!result?.stopped || hasTurnContent)) {
+        slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
+          userId: ctx.userId,
+          prompt: body.prompt,
+          modelTurn: result.turn,
+        });
+        // Refresh ONLY the lightweight sidebar list 5s later (maxConvs: 0) so we NEVER navigate the
+        // active browser tab away from the user's conversation before they send Turn 2!
+        setTimeout(() => {
+          void slotPool.syncSlotLocalTextCache?.(ctx.slotId, { maxConvs: 0, includeList: true })?.catch?.(() => {});
+        }, 5000).unref?.();
+      }
+    } catch (err) {
+      if (!job.terminalEmitted) {
+        const mapped = classifySlotError(err);
+        broadcastEvent("error", {
+          code: mapped.code,
+          status: mapped.status,
+          message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+          error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+        });
+      }
+    } finally {
+      job.done = true;
+      job.doneAt = Date.now();
+      if (job.orphanTimer) {
+        clearTimeout(job.orphanTimer);
+        job.orphanTimer = null;
+      }
+      for (const sub of Array.from(job.subscribers)) {
+        sub.close();
+      }
+      if (typeof slotPool.clearRequestOwner === "function") {
+        slotPool.clearRequestOwner(requestId);
+      }
+      ctx.runtime?.clearAbort?.(requestId);
+    }
+  });
+
+  // Read-only SSE resume endpoint for long Chat/Task streams across CDN/EdgeOne socket timeouts (zero mutation replay!)
+  geminiSubRouter.get("/chat/stream/:requestId", (req, res) => {
+    try {
+      const reqId = String(req.params.requestId || "").trim();
+      const ctx = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
+      const job = streamJobs.get(reqId);
+      if (!job) {
+        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "流式会话已结束或不存在"));
+        return;
+      }
+      if (job.userId && job.userId !== ctx.userId) {
+        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "无权访问其他用户的流式任务"));
+        return;
+      }
+      const afterSeq = Number(req.query?.afterSeq ?? req.headers["last-event-id"] ?? 0) || 0;
+      attachResToStreamJob(job, req, res, { afterSeq, heartbeatMs: sseHeartbeatIntervalMs });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.post("/chat/stop", async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const requestId = String(body.requestId ?? "").trim();
+      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid, allowDuringLogin: true });
+
+      if (requestId && typeof slotPool.getRequestOwner === "function") {
+        const owner = slotPool.getRequestOwner(requestId);
+        if (owner && owner.userId && owner.userId !== ctx.userId && !isAdminUser(req.user)) {
+          throw createSlotError(403, "FORBIDDEN", "无权停止其他用户的生成请求");
+        }
+      }
+
+      if (requestId) {
+        const job = streamJobs.get(requestId);
+        if (job && !job.done && !job.controller.signal.aborted) {
+          job.controller.abort("USER_STOP");
+        }
+      }
+
+      const result = await chatApi.stopGeneration(ctx.runtime, {
+        requestId,
+        cid: ctx.cid,
+      });
+      res.json({
+        ok: true,
+        stopped: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/turns/:turnIndex/edit", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    let ctx;
+    let turnIndex;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      turnIndex = parseTurnIndexParam(req.params.turnIndex);
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("edit");
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
+    }
+
+    const sse = createSseSession(req, res, {
+      userId: ctx.userId,
+      cid: ctx.cid,
+      requestId,
+      heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      onCidResolved: (resolvedCid) => {
+        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(resolvedCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+          });
+        }
+      },
+    });
+
+    try {
+      await chatApi.editUserTurn(
+        ctx.runtime,
+        {
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          turnIndex,
+          prompt: body.prompt,
+          signal: sse.signal,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        },
+        sse.emit
+      );
+    } catch (err) {
+      sse.emitErrorOnce(err);
+    } finally {
+      slotPool.clearRequestOwner?.(requestId);
+      sse.close();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/turns/:turnIndex/regenerate", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    let ctx;
+    let turnIndex;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      turnIndex = parseTurnIndexParam(req.params.turnIndex);
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("regen");
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
+    }
+
+    const sse = createSseSession(req, res, {
+      userId: ctx.userId,
+      cid: ctx.cid,
+      requestId,
+      heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      onCidResolved: (resolvedCid) => {
+        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(resolvedCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+          });
+        }
+      },
+    });
+
+    try {
+      await chatApi.regenerateTurn(
+        ctx.runtime,
+        {
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          turnIndex,
+          signal: sse.signal,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        },
+        sse.emit
+      );
+    } catch (err) {
+      sse.emitErrorOnce(err);
+    } finally {
+      slotPool.clearRequestOwner?.(requestId);
+      sse.close();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/turns/:turnIndex/draft", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const turnIndex = parseTurnIndexParam(req.params.turnIndex);
+      const draftIndex = Number(req.body?.draftIndex ?? 0);
+      const result = await chatApi.switchDraft(ctx.runtime, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        turnIndex,
+        draftIndex,
+        signal: tracker.signal,
+      });
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/turns/:turnIndex/modify", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    let ctx;
+    let turnIndex;
+    let validStyle;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      turnIndex = parseTurnIndexParam(req.params.turnIndex);
+      validStyle = validateModifyStyle(body.style);
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("mod");
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
+    }
+
+    const sse = createSseSession(req, res, {
+      userId: ctx.userId,
+      cid: ctx.cid,
+      requestId,
+      heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      onCidResolved: (resolvedCid) => {
+        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(resolvedCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+          });
+        }
+      },
+    });
+
+    try {
+      await chatApi.modifyResponse(
+        ctx.runtime,
+        {
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          turnIndex,
+          style: validStyle,
+          signal: sse.signal,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        },
+        sse.emit
+      );
+    } catch (err) {
+      sse.emitErrorOnce(err);
+    } finally {
+      slotPool.clearRequestOwner?.(requestId);
+      sse.close();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/turns/:turnIndex/feedback", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const turnIndex = parseTurnIndexParam(req.params.turnIndex);
+      const rating = validateFeedbackRating(req.body?.rating);
+      const result = await chatApi.submitFeedback(ctx.runtime, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        turnIndex,
+        rating,
+        signal: tracker.signal,
+      });
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.get("/conversations/:cid/generated-file", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const rawTurnIdx = req.query?.turnIndex;
+      const turnIndex = rawTurnIdx !== undefined && rawTurnIdx !== "" ? Number.parseInt(String(rawTurnIdx), 10) : -1;
+      const rawFileIdx = req.query?.fileIndex;
+      const fileIndex = rawFileIdx !== undefined && rawFileIdx !== "" ? Number.parseInt(String(rawFileIdx), 10) : 0;
+      const filename = String(req.query?.filename || "").trim();
+
+      if (typeof chatApi.downloadGeneratedFile !== "function") {
+        throw createRelayError(501, "UPSTREAM_BUSY", "生成文件下载接口未启用");
+      }
+
+      await chatApi.downloadGeneratedFile(ctx.runtime, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        turnIndex: Number.isInteger(turnIndex) ? turnIndex : -1,
+        fileIndex: Number.isInteger(fileIndex) && fileIndex >= 0 ? fileIndex : 0,
+        filename,
+        signal: tracker.signal,
+        onStreamReady: async ({ stream, filename: resolvedName, mimeType, contentLength = "", pipeline }) => {
+          if (res.headersSent || res.writableEnded) {
+            stream.destroy?.();
+            return;
+          }
+          const asciiFallback = String(resolvedName || "download.bin").replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
+          const encodedUtf8 = encodeURIComponent(String(resolvedName || "download.bin"));
+          res.status(200);
+          res.setHeader("Content-Type", mimeType || "application/octet-stream");
+          if (contentLength && /^\d+$/.test(String(contentLength))) {
+            res.setHeader("Content-Length", String(contentLength));
+          }
+          res.setHeader("Content-Disposition", `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`);
+          res.setHeader("Cache-Control", "private, no-store");
+          res.setHeader("X-Content-Type-Options", "nosniff");
+          await pipeline(stream, res);
+        },
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        sendWorkspaceError(req, res, err);
+      } else if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch {}
+      }
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/share", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const mode = validateShareMode(req.body?.mode || "internal_link");
+      const baseUrl = String(req.body?.baseUrl || "").trim() || buildRequestBaseUrl(req);
+      const result = await chatApi.createShareLink(ctx.runtime, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        mode,
+        baseUrl,
+        signal: tracker.signal,
+      });
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/research/approve", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    let ctx;
+    let action;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      action = validateResearchAction(body.action);
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("research");
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
+    }
+
+    const sse = createSseSession(req, res, {
+      userId: ctx.userId,
+      cid: ctx.cid,
+      requestId,
+      heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      onCidResolved: (resolvedCid) => {
+        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(resolvedCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+          });
+        }
+      },
+    });
+
+    try {
+      await chatApi.approveDeepResearch(
+        ctx.runtime,
+        {
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          action,
+          editedPlan: body.editedPlan,
+          signal: sse.signal,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        },
+        sse.emit
+      );
+    } catch (err) {
+      sse.emitErrorOnce(err);
+    } finally {
+      slotPool.clearRequestOwner?.(requestId);
+      sse.close();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/turns/:turnIndex/confirm-action", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    let ctx;
+    let turnIndex;
+    let decision;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      turnIndex = parseTurnIndexParam(req.params.turnIndex);
+      decision = validateActionDecision(body.decision || body.action);
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("confirm");
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
+    }
+
+    const sse = createSseSession(req, res, {
+      userId: ctx.userId,
+      cid: ctx.cid,
+      requestId,
+      heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      onCidResolved: (resolvedCid) => {
+        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(resolvedCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+          });
+        }
+      },
+    });
+
+    try {
+      await chatApi.confirmTurnAction(
+        ctx.runtime,
+        {
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          turnIndex,
+          decision,
+          signal: sse.signal,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        },
+        sse.emit
+      );
+    } catch (err) {
+      sse.emitErrorOnce(err);
+    } finally {
+      slotPool.clearRequestOwner?.(requestId);
+      sse.close();
+    }
+  });
+
+  // ================= CANVAS ROUTES =================
+
+  geminiSubRouter.post("/conversations/:cid/canvas/open", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const result = await chatApi.openCanvas(ctx.runtime, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        canvasId: body.canvasId,
+        turnIndex: body.turnIndex,
+        blockIndex: body.blockIndex,
+        title: body.title,
+        kind: body.kind,
+        language: body.language,
+        signal: tracker.signal,
+      });
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/canvas/sync", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    let ctx;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("canvas");
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
+    }
+
+    const sse = createSseSession(req, res, {
+      userId: ctx.userId,
+      cid: ctx.cid,
+      requestId,
+      heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      onCidResolved: (resolvedCid) => {
+        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(resolvedCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+          });
+        }
+      },
+    });
+
+    try {
+      await chatApi.syncCanvasEdit(
+        ctx.runtime,
+        {
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          canvasId: body.canvasId,
+          title: body.title,
+          kind: body.kind,
+          language: body.language,
+          content: body.content,
+          previousContent: body.previousContent,
+          instruction: body.instruction,
+          turnIndex: body.turnIndex,
+          signal: sse.signal,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        },
+        sse.emit
+      );
+    } catch (err) {
+      sse.emitErrorOnce(err);
+    } finally {
+      slotPool.clearRequestOwner?.(requestId);
+      sse.close();
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/canvas/export", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const result = await chatApi.exportCanvas(ctx.runtime, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        canvasId: body.canvasId,
+        title: body.title,
+        language: body.language,
+        kind: body.kind,
+        format: body.format,
+        content: body.content,
+        signal: tracker.signal,
+      });
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // ================= M05 EIGHT SECONDARY WORKSPACE FEATURES =================
+
+  // 1. Library ("我的内容")
+  geminiSubRouter.get("/nav/library", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const filter = String(req.query?.filter ?? "all").trim() || "all";
+      const force = req.query?.force === "1" || req.query?.force === "true";
+      const result = await featureApi.getLibrary(ctx.runtime, {
+        userId: ctx.userId,
+        filter,
+        force,
+        signal: tracker.signal,
+        store: slotPool.configStore,
+      });
+      const enforceCidFilter =
+        typeof slotPool.listUserConversationIds === "function" && slotPool.strictCidIsolation !== false;
+      const ownedSet = enforceCidFilter
+        ? new Set(slotPool.listUserConversationIds(ctx.userId, ctx.slotId).map((c) => normalizeCid(c)).filter(Boolean))
+        : null;
+      const isSharedSlot =
+        typeof slotPool.isSharedSlot === "function" && Boolean(slotPool.isSharedSlot(ctx.slotId));
+      const filterItemByOwner = (item) => {
+        if (!ownedSet) return true;
+        if (ownedSet.size === 0) return false;
+        const itemCid = normalizeCid(item?.cid || item?.conversationId || item?.sourceCid || "");
+        if (!itemCid) return !isSharedSlot;
+        return ownedSet.has(itemCid);
+      };
+      const filteredResult =
+        result && typeof result === "object"
+          ? {
+              ...result,
+              ...(Array.isArray(result.items) ? { items: result.items.filter(filterItemByOwner) } : {}),
+              ...(Array.isArray(result.canvases) ? { canvases: result.canvases.filter(filterItemByOwner) } : {}),
+              ...(Array.isArray(result.media) ? { media: result.media.filter(filterItemByOwner) } : {}),
+            }
+          : result;
+      res.json({
+        ok: true,
+        ...filteredResult,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // 2. Images Studio ("图像创作")
+  geminiSubRouter.get("/nav/images", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const force = req.query?.force === "1" || req.query?.force === "true";
+      const result = await featureApi.getImagesStudio(ctx.runtime, {
+        userId: ctx.userId,
+        force,
+        signal: tracker.signal,
+        store: slotPool.configStore,
+      });
+      const enforceCidFilter =
+        typeof slotPool.listUserConversationIds === "function" && slotPool.strictCidIsolation !== false;
+      const ownedSet = enforceCidFilter
+        ? new Set(slotPool.listUserConversationIds(ctx.userId, ctx.slotId).map((c) => normalizeCid(c)).filter(Boolean))
+        : null;
+      const isSharedSlot =
+        typeof slotPool.isSharedSlot === "function" && Boolean(slotPool.isSharedSlot(ctx.slotId));
+      const filterItemByOwner = (item) => {
+        if (!ownedSet) return true;
+        if (ownedSet.size === 0) return false;
+        const itemCid = normalizeCid(item?.cid || item?.conversationId || item?.sourceCid || "");
+        if (!itemCid) return !isSharedSlot;
+        return ownedSet.has(itemCid);
+      };
+      const filteredResult =
+        result && typeof result === "object"
+          ? {
+              ...result,
+              ...(Array.isArray(result.items) ? { items: result.items.filter(filterItemByOwner) } : {}),
+            }
+          : result;
+      res.json({
+        ok: true,
+        ...filteredResult,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/images/generate", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    if (hasInlineFilesPayload(body.inlineFiles)) {
+      sendWorkspaceError(
+        req,
+        res,
+        createSlotError(400, "UNSUPPORTED_FILE", "已废除 inlineFiles 内联传输，请改用流式上传通道")
+      );
+      return;
+    }
+
+    let ctx;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("img");
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
+    }
+
+    const sse = createSseSession(req, res, {
+      userId: ctx.userId,
+      cid: ctx.cid,
+      requestId,
+      heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      onCidResolved: (resolvedCid) => {
+        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(resolvedCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: false,
+          });
+        }
+      },
+    });
+
+    try {
+      const stagedFiles = [];
+      const rawRefUploads = [
+        ...(Array.isArray(body.uploads) ? body.uploads : []),
+        ...(Array.isArray(body.referenceImages) ? body.referenceImages : []),
+      ];
+      if (rawRefUploads.length > 0 && typeof resolvedUploadRelay?.consumeStagedFile === "function") {
+        const seenUploadIds = new Set();
+        for (const u of rawRefUploads) {
+          const uploadId = String(u?.uploadId || "").trim();
+          if (!uploadId || seenUploadIds.has(uploadId)) continue;
+          seenUploadIds.add(uploadId);
+          const staged = resolvedUploadRelay.consumeStagedFile(ctx.userId, uploadId);
+          if (staged) stagedFiles.push(staged);
+        }
+      }
+
+      const result = await featureApi.generateStudioImage(
+        ctx.runtime,
+        {
+          ...body,
+          stagedFiles,
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          signal: sse.signal,
+        },
+        sse.emit,
+        {
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+          store: slotPool.configStore,
+        }
+      );
+
+      const finalCid = normalizeCid(result?.cid || sse.getCid());
+      if (finalCid && typeof slotPool.registerConversationOwner === "function") {
+        slotPool.registerConversationOwner(finalCid, {
+          slotId: ctx.slotId,
+          userId: ctx.userId,
+          isTemp: false,
+        });
+      }
+    } catch (err) {
+      sse.emitErrorOnce(err);
+    } finally {
+      slotPool.clearRequestOwner?.(requestId);
+      sse.close();
+    }
+  });
+
+  // 3. Scheduled Tasks CRUD ("定时任务")
+  geminiSubRouter.get("/scheduled", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const status = String(req.query?.status ?? "all").trim() || "all";
+      const result = await featureApi.listScheduledTasks(ctx.runtime, {
+        userId: ctx.userId,
+        status,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/scheduled", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const result = await featureApi.createScheduledTask(ctx.runtime, {
+        ...body,
+        userId: ctx.userId,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.patch("/scheduled/:id", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.updateScheduledTask(ctx.runtime, {
+        userId: ctx.userId,
+        id: req.params.id,
+        patch: req.body && typeof req.body === "object" ? req.body : {},
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.delete("/scheduled/:id", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.deleteScheduledTask(ctx.runtime, {
+        userId: ctx.userId,
+        id: req.params.id,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // 4. Daily Brief ("每日简报")
+  geminiSubRouter.get("/daily-brief", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.getDailyBrief(ctx.runtime, {
+        userId: ctx.userId,
+        signal: tracker.signal,
+        store: slotPool.configStore,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/daily-brief/refresh", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.refreshDailyBrief(ctx.runtime, {
+        userId: ctx.userId,
+        signal: tracker.signal,
+        store: slotPool.configStore,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // 5. Gems CRUD ("Gems 助手")
+  geminiSubRouter.get("/gems", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.listGems(ctx.runtime, {
+        userId: ctx.userId,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/gems", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const result = await featureApi.createGem(ctx.runtime, {
+        ...body,
+        userId: ctx.userId,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.patch("/gems/:id", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.updateGem(ctx.runtime, {
+        userId: ctx.userId,
+        id: req.params.id,
+        patch: req.body && typeof req.body === "object" ? req.body : {},
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.delete("/gems/:id", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.deleteGem(ctx.runtime, {
+        userId: ctx.userId,
+        id: req.params.id,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // 6. Saved Info CRUD ("已保存的信息")
+  geminiSubRouter.get("/saved-info", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.listSavedInfo(ctx.runtime, {
+        userId: ctx.userId,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/saved-info", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const result = await featureApi.createSavedInfo(ctx.runtime, {
+        ...body,
+        userId: ctx.userId,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.patch("/saved-info/:id", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.updateSavedInfo(ctx.runtime, {
+        userId: ctx.userId,
+        id: req.params.id,
+        patch: req.body && typeof req.body === "object" ? req.body : {},
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.delete("/saved-info/:id", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.deleteSavedInfo(ctx.runtime, {
+        userId: ctx.userId,
+        id: req.params.id,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // 7. Extensions ("扩展应用")
+  geminiSubRouter.get("/extensions", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.listExtensions(ctx.runtime, {
+        userId: ctx.userId,
+        signal: tracker.signal,
+        store: slotPool.configStore,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.patch("/extensions/:id", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.toggleExtension(ctx.runtime, {
+        userId: ctx.userId,
+        id: req.params.id,
+        enabled: Boolean(req.body?.enabled),
+        signal: tracker.signal,
+        store: slotPool.configStore,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // 8. Notebooks & Source Attachment ("笔记本")
+  geminiSubRouter.get("/notebooks", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const result = await featureApi.listNotebooks(ctx.runtime, {
+        userId: ctx.userId,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/notebooks", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const result = await featureApi.createNotebook(ctx.runtime, {
+        ...body,
+        userId: ctx.userId,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/notebooks/:id/attach", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
+      const result = await featureApi.attachNotebookSource(ctx.runtime, {
+        userId: ctx.userId,
+        id: req.params.id,
+        notebookId: req.params.id,
+        cid: ctx.cid || String(body.cid ?? "").trim(),
+        sourceIds: body.sourceIds,
+        signal: tracker.signal,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  // ================= M05 TASK REMOTE BROWSER CONTROL =================
+
+  geminiSubRouter.get("/task/stream", async (req, res) => {
+    try {
+      const rawCid = String(req.query?.cid ?? "").trim();
+      const ctx = resolveIsolatedSlotContext(req, { cid: rawCid });
+      await taskApi.attachTaskStream(ctx.runtime, req, res, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.post("/task/takeover", async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
+      const result = await taskApi.takeoverTask(ctx.runtime, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        ttlMs: body.ttlMs,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.post("/task/release", async (req, res) => {
+    try {
+      const parsedBody = await readPlainTextJsonBody(req);
+      const body = parsedBody && typeof parsedBody === "object" ? parsedBody : {};
+      if (!req._body && Object.keys(body).length > 0) {
+        req.body = body;
+      }
+      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid, allowDuringLogin: true });
+      const result = await taskApi.releaseTask(ctx.runtime, {
+        userId: ctx.userId,
+        cid: ctx.cid,
+        force: isAdminUser(req.user) && Boolean(body.force),
+        reason: String(body.reason || "user").trim().slice(0, 80) || "user",
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.post("/task/input", async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
+      const result = await taskApi.forwardTaskInput(ctx.runtime, {
+        ...body,
+        userId: ctx.userId,
+        cid: ctx.cid,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  // Catch-all for unknown /api/gemini/* paths
+  geminiSubRouter.use((req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: "NOT_FOUND",
+      error: "未找到请求的工作区接口",
+    });
+  });
+
+  // ================= DEPRECATED LEGACY RELAY ROUTES (EXPLICIT 404 NOT_FOUND) =================
+
+  const legacyRelayRouter = express.Router();
+  legacyRelayRouter.use(setWorkspaceSecurityHeaders);
+  legacyRelayRouter.post("/upload/init", (req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: "NOT_FOUND",
+      error: "旧版中转上传初始化接口已废弃，请改用 /api/gemini/upload/stream",
+    });
+  });
+  legacyRelayRouter.post("/download/sign", (req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: "NOT_FOUND",
+      error: "旧版中转下载签发接口已废弃，请改用 /api/gemini/media/:token",
+    });
+  });
+  legacyRelayRouter.use((req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: "NOT_FOUND",
+      error: "旧版中转接口已废弃",
+    });
+  });
+
+  // ================= DUAL-MOUNT ROOT ROUTER =================
+  // Supports app.use(router), app.use("/api", router), and app.use("/api/gemini", router)
+
+  const rootRouter = express.Router();
+  rootRouter.use("/api/gemini", geminiSubRouter);
+  rootRouter.use("/api/relay", legacyRelayRouter);
+  rootRouter.use("/gemini", (req, res, next) => {
+    const base = String(req.baseUrl || "").replace(/\/+$/, "");
+    if (base === "/api" || base.endsWith("/api")) {
+      return geminiSubRouter(req, res, next);
+    }
+    return next();
+  });
+  rootRouter.use("/relay", (req, res, next) => {
+    const base = String(req.baseUrl || "").replace(/\/+$/, "");
+    if (base === "/api" || base.endsWith("/api")) {
+      return legacyRelayRouter(req, res, next);
+    }
+    return next();
+  });
+  rootRouter.use((req, res, next) => {
+    const base = String(req.baseUrl || "").replace(/\/+$/, "");
+    if (base === "/api/gemini" || base.endsWith("/api/gemini")) {
+      return geminiSubRouter(req, res, next);
+    }
+    if (base === "/api/relay" || base.endsWith("/api/relay")) {
+      return legacyRelayRouter(req, res, next);
+    }
+    return next();
+  });
+
+  return rootRouter;
+}

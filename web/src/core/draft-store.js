@@ -1,0 +1,493 @@
+/**
+ * 免拦自动草稿暂存器（M07 Frontend-Core）。
+ * - 严格基于 sessionStorage 按 cid 存取未发送正文、待发附件胶囊元数据与画布未同步编辑。
+ * - 严格排除临时对话：绝不写入持久化键，离开立即清除。
+ * - 附件字段白名单消毒：严禁将任何文件正文、Blob、Base64 或 dataUrl 写入浏览器存储。
+ * - 严禁注册任何页面离开拦截监听。
+ */
+
+export const DRAFT_STORAGE_PREFIX = "gem_draft_v1:";
+export const NEW_CHAT_DRAFT_SUFFIX = "new";
+export const DRAFT_SCHEMA_VERSION = 1;
+
+const TEMP_CID_RE = /^temp[:_-]/i;
+
+const ATTACHMENT_ALLOWED_FIELDS = Object.freeze([
+  "uploadId",
+  "uploadPath",
+  "name",
+  "mimeType",
+  "size",
+  "status",
+  "mediaId",
+  "streamUrl",
+  "kind",
+  "error",
+]);
+
+export function createEmptyDraft(cid = "") {
+  return {
+    version: DRAFT_SCHEMA_VERSION,
+    cid: String(cid ?? "").trim(),
+    text: "",
+    attachments: [],
+    canvasEdits: {},
+    updatedAt: 0,
+  };
+}
+
+export function isTemporaryChatId(cid, isTemporary = false) {
+  if (isTemporary === true) return true;
+  const normalized = String(cid ?? "").trim();
+  if (!normalized) return false;
+  return TEMP_CID_RE.test(normalized);
+}
+
+function sanitizeAttachment(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const clean = {};
+  for (const field of ATTACHMENT_ALLOWED_FIELDS) {
+    if (raw[field] === undefined || raw[field] === null) continue;
+    if (field === "size") {
+      const n = Number(raw.size);
+      clean.size = Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+    } else if (typeof raw[field] === "string" || typeof raw[field] === "number" || typeof raw[field] === "boolean") {
+      clean[field] = String(raw[field]);
+    }
+  }
+  if (!clean.uploadId && !clean.mediaId && !clean.name) return null;
+  return clean;
+}
+
+function sanitizeAttachmentsList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    const clean = sanitizeAttachment(item);
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+function sanitizeCanvasEditEntry(canvasId, raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.canvasId ?? canvasId ?? "").trim();
+  if (!id) return null;
+  const content = String(raw.content ?? "");
+  const upstreamContent = String(raw.upstreamContent ?? "");
+  if (content === upstreamContent) return null;
+  return {
+    canvasId: id,
+    title: String(raw.title ?? ""),
+    language: String(raw.language ?? ""),
+    kind: String(raw.kind ?? "document"),
+    content,
+    upstreamContent,
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now(),
+  };
+}
+
+function sanitizeCanvasEditsMap(map) {
+  const out = {};
+  if (!map || typeof map !== "object" || Array.isArray(map)) return out;
+  for (const key of Object.keys(map)) {
+    const clean = sanitizeCanvasEditEntry(key, map[key]);
+    if (clean) {
+      out[clean.canvasId] = clean;
+    }
+  }
+  return out;
+}
+
+function isDraftEmpty(draft) {
+  if (!draft) return true;
+  const hasText = typeof draft.text === "string" && draft.text.length > 0;
+  const hasAttachments = Array.isArray(draft.attachments) && draft.attachments.length > 0;
+  const hasCanvas =
+    draft.canvasEdits &&
+    typeof draft.canvasEdits === "object" &&
+    Object.keys(draft.canvasEdits).length > 0;
+  return !hasText && !hasAttachments && !hasCanvas;
+}
+
+function createMemoryStorageAdapter() {
+  const map = new Map();
+  return {
+    get length() {
+      return map.size;
+    },
+    key(index) {
+      const keys = Array.from(map.keys());
+      return index >= 0 && index < keys.length ? keys[index] : null;
+    },
+    getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    setItem(key, value) {
+      map.set(String(key), String(value));
+    },
+    removeItem(key) {
+      map.delete(String(key));
+    },
+  };
+}
+
+function resolveSessionStorage(injectedStorage) {
+  if (
+    injectedStorage &&
+    typeof injectedStorage.getItem === "function" &&
+    typeof injectedStorage.setItem === "function" &&
+    typeof injectedStorage.removeItem === "function"
+  ) {
+    return injectedStorage;
+  }
+  try {
+    const ss = globalThis.sessionStorage;
+    if (ss && typeof ss.getItem === "function" && typeof ss.setItem === "function") {
+      return ss;
+    }
+  } catch {
+    // 隐私模式或无浏览器环境回退内存存储
+  }
+  return createMemoryStorageAdapter();
+}
+
+export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PREFIX } = {}) {
+  const primaryStorage = resolveSessionStorage(storage);
+  const fallbackStorage = createMemoryStorageAdapter();
+  let useFallback = false;
+  const temporaryIds = new Set();
+
+  function activeStorage() {
+    return useFallback ? fallbackStorage : primaryStorage;
+  }
+
+  function safeGetItem(key) {
+    try {
+      return activeStorage().getItem(key);
+    } catch {
+      useFallback = true;
+      return fallbackStorage.getItem(key);
+    }
+  }
+
+  function safeSetItem(key, value) {
+    try {
+      activeStorage().setItem(key, value);
+    } catch {
+      useFallback = true;
+      fallbackStorage.setItem(key, value);
+    }
+  }
+
+  function safeRemoveItem(key) {
+    try {
+      activeStorage().removeItem(key);
+    } catch {
+      useFallback = true;
+    }
+    fallbackStorage.removeItem(key);
+  }
+
+  function listMatchingKeys() {
+    const keys = [];
+    const store = activeStorage();
+    try {
+      if (typeof store.length === "number" && typeof store.key === "function") {
+        for (let i = 0; i < store.length; i += 1) {
+          const k = store.key(i);
+          if (typeof k === "string" && k.startsWith(keyPrefix)) {
+            keys.push(k);
+          }
+        }
+        return keys;
+      }
+      if (typeof Object.keys === "function") {
+        for (const k of Object.keys(store)) {
+          if (k.startsWith(keyPrefix)) keys.push(k);
+        }
+      }
+    } catch {
+      useFallback = true;
+      for (let i = 0; i < fallbackStorage.length; i += 1) {
+        const k = fallbackStorage.key(i);
+        if (typeof k === "string" && k.startsWith(keyPrefix)) keys.push(k);
+      }
+    }
+    return keys;
+  }
+
+  function normalizeCid(cid) {
+    return String(cid ?? "").trim();
+  }
+
+  function getStorageKey(cid = "") {
+    const normalized = normalizeCid(cid);
+    if (!normalized) {
+      return `${keyPrefix}${NEW_CHAT_DRAFT_SUFFIX}`;
+    }
+    return `${keyPrefix}cid:${encodeURIComponent(normalized)}`;
+  }
+
+  function checkTemporary(cid, opts = {}) {
+    const normalized = normalizeCid(cid);
+    if (isTemporaryChatId(normalized, Boolean(opts?.isTemporary))) return true;
+    if (normalized && temporaryIds.has(normalized)) return true;
+    return false;
+  }
+
+  function markTemporary(tempId) {
+    const normalized = normalizeCid(tempId);
+    if (!normalized) return;
+    temporaryIds.add(normalized);
+    safeRemoveItem(getStorageKey(normalized));
+  }
+
+  function loadDraft(cid = "", opts = {}) {
+    const normalized = normalizeCid(cid);
+    if (checkTemporary(normalized, opts)) {
+      return createEmptyDraft(normalized);
+    }
+    const key = getStorageKey(normalized);
+    const raw = safeGetItem(key);
+    if (!raw) {
+      return createEmptyDraft(normalized);
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") {
+        safeRemoveItem(key);
+        return createEmptyDraft(normalized);
+      }
+      return {
+        version: DRAFT_SCHEMA_VERSION,
+        cid: normalized,
+        text: typeof parsed.text === "string" ? parsed.text : "",
+        attachments: sanitizeAttachmentsList(parsed.attachments),
+        canvasEdits: sanitizeCanvasEditsMap(parsed.canvasEdits),
+        updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : 0,
+      };
+    } catch {
+      safeRemoveItem(key);
+      return createEmptyDraft(normalized);
+    }
+  }
+
+  function saveDraft(cid = "", patch = {}, opts = {}) {
+    const normalized = normalizeCid(cid);
+    const key = getStorageKey(normalized);
+
+    if (checkTemporary(normalized, opts)) {
+      safeRemoveItem(key);
+      return {
+        saved: false,
+        skippedTemporary: true,
+        removedEmpty: false,
+        draft: createEmptyDraft(normalized),
+      };
+    }
+
+    const current = loadDraft(normalized, opts);
+    const safePatch = patch && typeof patch === "object" ? patch : {};
+    const nextDraft = {
+      version: DRAFT_SCHEMA_VERSION,
+      cid: normalized,
+      text: safePatch.text !== undefined ? String(safePatch.text ?? "") : current.text,
+      attachments:
+        safePatch.attachments !== undefined
+          ? sanitizeAttachmentsList(safePatch.attachments)
+          : current.attachments,
+      canvasEdits:
+        safePatch.canvasEdits !== undefined
+          ? sanitizeCanvasEditsMap(safePatch.canvasEdits)
+          : current.canvasEdits,
+      updatedAt: Date.now(),
+    };
+
+    if (isDraftEmpty(nextDraft)) {
+      safeRemoveItem(key);
+      return {
+        saved: false,
+        skippedTemporary: false,
+        removedEmpty: true,
+        draft: createEmptyDraft(normalized),
+      };
+    }
+
+    safeSetItem(key, JSON.stringify(nextDraft));
+    return {
+      saved: true,
+      skippedTemporary: false,
+      removedEmpty: false,
+      draft: nextDraft,
+    };
+  }
+
+  function saveInputText(cid, text, opts = {}) {
+    return saveDraft(cid, { text: String(text ?? "") }, opts);
+  }
+
+  function saveAttachments(cid, attachments, opts = {}) {
+    return saveDraft(cid, { attachments: Array.isArray(attachments) ? attachments : [] }, opts);
+  }
+
+  function saveCanvasDraft(cid, canvasEdit, opts = {}) {
+    const normalized = normalizeCid(cid);
+    if (checkTemporary(normalized, opts)) {
+      safeRemoveItem(getStorageKey(normalized));
+      return {
+        saved: false,
+        skippedTemporary: true,
+        removedEmpty: false,
+        draft: createEmptyDraft(normalized),
+      };
+    }
+    if (!canvasEdit || typeof canvasEdit !== "object") {
+      return {
+        saved: false,
+        skippedTemporary: false,
+        removedEmpty: false,
+        draft: loadDraft(normalized, opts),
+      };
+    }
+    const canvasId = String(canvasEdit.canvasId ?? "").trim();
+    if (!canvasId) {
+      return {
+        saved: false,
+        skippedTemporary: false,
+        removedEmpty: false,
+        draft: loadDraft(normalized, opts),
+      };
+    }
+    const current = loadDraft(normalized, opts);
+    const nextCanvasEdits = { ...current.canvasEdits };
+    const sanitized = sanitizeCanvasEditEntry(canvasId, canvasEdit);
+    if (sanitized) {
+      nextCanvasEdits[canvasId] = sanitized;
+    } else {
+      delete nextCanvasEdits[canvasId];
+    }
+    return saveDraft(normalized, { canvasEdits: nextCanvasEdits }, opts);
+  }
+
+  function getCanvasDraft(cid, canvasId, opts = {}) {
+    const id = String(canvasId ?? "").trim();
+    if (!id) return null;
+    const draft = loadDraft(cid, opts);
+    return draft.canvasEdits[id] ? { ...draft.canvasEdits[id] } : null;
+  }
+
+  function hasUnsyncedCanvasEdit(cid, canvasId = null, opts = {}) {
+    const draft = loadDraft(cid, opts);
+    if (canvasId !== null && canvasId !== undefined && String(canvasId).trim() !== "") {
+      return Boolean(draft.canvasEdits[String(canvasId).trim()]);
+    }
+    return Object.keys(draft.canvasEdits).length > 0;
+  }
+
+  function discardCanvasDraft(cid, canvasId = null, opts = {}) {
+    const normalized = normalizeCid(cid);
+    if (checkTemporary(normalized, opts)) {
+      safeRemoveItem(getStorageKey(normalized));
+      return { discarded: false, draft: createEmptyDraft(normalized) };
+    }
+    const current = loadDraft(normalized, opts);
+    const nextCanvasEdits = { ...current.canvasEdits };
+    let discarded = false;
+    if (canvasId !== null && canvasId !== undefined && String(canvasId).trim() !== "") {
+      const targetId = String(canvasId).trim();
+      if (Object.prototype.hasOwnProperty.call(nextCanvasEdits, targetId)) {
+        delete nextCanvasEdits[targetId];
+        discarded = true;
+      }
+    } else if (Object.keys(nextCanvasEdits).length > 0) {
+      for (const k of Object.keys(nextCanvasEdits)) delete nextCanvasEdits[k];
+      discarded = true;
+    }
+    const res = saveDraft(normalized, { canvasEdits: nextCanvasEdits }, opts);
+    return { discarded, draft: res.draft };
+  }
+
+  function discardDraft(cid, opts = {}) {
+    const normalized = normalizeCid(cid);
+    const key = getStorageKey(normalized);
+    const existed = safeGetItem(key) !== null;
+    safeRemoveItem(key);
+    return existed || checkTemporary(normalized, opts);
+  }
+
+  function clearTemporaryDraft(tempId) {
+    const normalized = normalizeCid(tempId);
+    if (!normalized) return;
+    temporaryIds.delete(normalized);
+    safeRemoveItem(getStorageKey(normalized));
+  }
+
+  function migrateNewDraftToCid(newCid, { isTemporary = false } = {}) {
+    const targetCid = normalizeCid(newCid);
+    const newKey = getStorageKey("");
+    const existingNew = loadDraft("", { isTemporary: false });
+    safeRemoveItem(newKey);
+
+    if (!targetCid || checkTemporary(targetCid, { isTemporary })) {
+      if (targetCid) safeRemoveItem(getStorageKey(targetCid));
+      return createEmptyDraft(targetCid);
+    }
+    if (isDraftEmpty(existingNew)) {
+      return loadDraft(targetCid);
+    }
+    const res = saveDraft(targetCid, {
+      text: existingNew.text,
+      attachments: existingNew.attachments,
+      canvasEdits: existingNew.canvasEdits,
+    });
+    return res.draft;
+  }
+
+  function listDraftCids() {
+    const keys = listMatchingKeys();
+    const out = [];
+    for (const k of keys) {
+      const suffix = k.slice(keyPrefix.length);
+      if (suffix === NEW_CHAT_DRAFT_SUFFIX) {
+        out.push("");
+      } else if (suffix.startsWith("cid:")) {
+        try {
+          out.push(decodeURIComponent(suffix.slice(4)));
+        } catch {
+          out.push(suffix.slice(4));
+        }
+      }
+    }
+    return out;
+  }
+
+  function clearAllDrafts() {
+    const keys = listMatchingKeys();
+    for (const k of keys) {
+      safeRemoveItem(k);
+    }
+    temporaryIds.clear();
+    return keys.length;
+  }
+
+  return {
+    markTemporary,
+    getStorageKey,
+    loadDraft,
+    saveDraft,
+    saveInputText,
+    saveAttachments,
+    saveCanvasDraft,
+    getCanvasDraft,
+    hasUnsyncedCanvasEdit,
+    discardCanvasDraft,
+    discardDraft,
+    clearTemporaryDraft,
+    migrateNewDraftToCid,
+    listDraftCids,
+    clearAllDrafts,
+  };
+}
+
+export const draftStore = createDraftStore();

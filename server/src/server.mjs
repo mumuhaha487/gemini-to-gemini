@@ -1,0 +1,690 @@
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+import express from "express";
+import { db, getConfig, setConfig, verifyPassword } from "./db.mjs";
+import { waitForProxyReady, testProxyUpstream, normalizeProxyUrl, maskProxyUrl } from "./proxy-net.mjs";
+import {
+  DEFAULT_LOCAL_PROXY_URL,
+  RELAY_MODE_LOCAL_10808,
+  RELAY_PROVIDER_LOCAL_10808,
+} from "./relay-provider.mjs";
+import { createMediaStreamRelay } from "./media-stream-relay.mjs";
+import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
+import { slotPool } from "./slot-pool.mjs";
+import { SlotLoginManager } from "./slot-login-wizard.mjs";
+import { createWorkspaceRouter } from "./workspace-routes.mjs";
+import { createAdminRouter } from "./admin-routes.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DEFAULT_PORT = 18848;
+const DEFAULT_HOST = "::";
+const SHUTDOWN_WATCHDOG_MS = 15_000;
+const HEALTH_PROBE_TTL_MS = 30_000;
+const SESSION_CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
+const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 12;
+
+function normalizeIp(raw) {
+  const ip = String(raw || "").trim();
+  if (ip.startsWith("::ffff:")) return ip.slice(7);
+  return ip || "unknown";
+}
+
+function isLoopbackRemote(req) {
+  const ra = normalizeIp(req.socket?.remoteAddress || "");
+  return ra === "127.0.0.1" || ra === "::1";
+}
+
+function getClientIp(req) {
+  if (isLoopbackRemote(req)) {
+    const fwd = req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"];
+    if (fwd) return normalizeIp(String(fwd).split(",")[0]);
+  }
+  return normalizeIp(req.socket?.remoteAddress || "");
+}
+
+function isHttpsRequest(req) {
+  if (req.secure) return true;
+  if (isLoopbackRemote(req) && String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https") {
+    return true;
+  }
+  return false;
+}
+
+function getTokenFromReq(req) {
+  const auth = String(req.headers.authorization || "");
+  if (auth.startsWith("Bearer ")) return auth.slice(7).trim();
+  const cookie = String(req.headers.cookie || "");
+  const m = cookie.match(/(?:^|;\s*)g_session=([^;]+)/);
+  if (m) {
+    try {
+      return decodeURIComponent(m[1]);
+    } catch {
+      return m[1];
+    }
+  }
+  return "";
+}
+
+/**
+ * Lossless startup migration: ensures legacy relay_provider values (e.g. cloudflare-worker)
+ * are migrated to local-10808 via locked db.setConfig without altering control.db schema.
+ */
+export function migrateRelayConfigToLocal10808() {
+  const currentProvider = String(getConfig("relay_provider", "") || "").trim();
+  if (currentProvider !== RELAY_PROVIDER_LOCAL_10808) {
+    setConfig("relay_provider", RELAY_PROVIDER_LOCAL_10808);
+    console.log(
+      `[Migration] Migrated system_config.relay_provider from "${currentProvider || "(empty)"}" -> "${RELAY_PROVIDER_LOCAL_10808}"`
+    );
+  }
+  const currentProxy = String(getConfig("default_proxy", "") || "").trim();
+  if (!currentProxy) {
+    const bootDefaultProxy = String(
+      process.env.DEFAULT_PROXY_URL || process.env.DEFAULT_PROXY || process.env.PROXY_URL || DEFAULT_LOCAL_PROXY_URL
+    ).trim();
+    setConfig("default_proxy", normalizeProxyUrl(bootDefaultProxy));
+  }
+}
+
+export function createServerRuntime({
+  webDistDir = process.env.WEB_DIST_DIR || path.resolve(__dirname, "../../web/dist"),
+} = {}) {
+  migrateRelayConfigToLocal10808();
+
+  const loginFailures = new Map(); // key -> { count, resetAt }
+
+  let proxyReachable = false;
+  let lastProxyCheckAt = 0;
+  let proxyProbeInFlight = null;
+
+  function resolveDefaultProxy() {
+    return normalizeProxyUrl(getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL));
+  }
+
+  async function refreshProxyHealth({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && lastProxyCheckAt > 0 && now - lastProxyCheckAt < HEALTH_PROBE_TTL_MS) {
+      return proxyReachable;
+    }
+    if (proxyProbeInFlight) {
+      return proxyProbeInFlight;
+    }
+    const proxyUrl = resolveDefaultProxy();
+    proxyProbeInFlight = testProxyUpstream(proxyUrl, "https://www.google.com/generate_204")
+      .then((res) => {
+        proxyReachable = Boolean(res?.ok);
+        lastProxyCheckAt = Date.now();
+        return proxyReachable;
+      })
+      .catch(() => {
+        proxyReachable = false;
+        lastProxyCheckAt = Date.now();
+        return false;
+      })
+      .finally(() => {
+        proxyProbeInFlight = null;
+      });
+    return proxyProbeInFlight;
+  }
+
+  function setBootProxyResult(result) {
+    proxyReachable = Boolean(result?.ok);
+    lastProxyCheckAt = Date.now();
+  }
+
+  // Periodic cleanup of expired web sessions & stale rate-limit records
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    try {
+      db.prepare("DELETE FROM web_sessions WHERE expires_at < ?").run(now);
+    } catch {}
+    for (const [k, rec] of loginFailures.entries()) {
+      if (!rec || rec.resetAt <= now) loginFailures.delete(k);
+    }
+  }, SESSION_CLEANUP_INTERVAL_MS);
+  cleanupTimer.unref?.();
+
+  // --- Auth Middlewares ---
+  function requireAuth(req, res, next) {
+    const token = getTokenFromReq(req);
+    if (!token) {
+      return res.status(401).json({
+        ok: false,
+        code: "SLOT_AUTH_EXPIRED",
+        error: "未登录",
+      });
+    }
+    let row = null;
+    try {
+      row = db
+        .prepare(
+          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, s.expires_at
+           FROM web_sessions s JOIN users u ON u.id = s.user_id
+           WHERE s.token = ?`
+        )
+        .get(token);
+    } catch {
+      return res.status(503).json({
+        ok: false,
+        code: "UPSTREAM_BUSY",
+        error: "服务通道暂时不可用，请稍后重试",
+      });
+    }
+    if (!row || row.expires_at < Date.now()) {
+      return res.status(401).json({
+        ok: false,
+        code: "SLOT_AUTH_EXPIRED",
+        error: "登录状态已失效，请重新登录",
+      });
+    }
+    if (!row.enabled) {
+      return res.status(403).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "该账号已被管理员停用",
+      });
+    }
+    req.user = {
+      id: row.id,
+      username: row.username,
+      role: row.role,
+      slotId: row.slot_id,
+      token,
+    };
+    next();
+  }
+
+  function requireAdmin(req, res, next) {
+    if (!req.user || req.user.role !== "admin") {
+      return res.status(403).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "当前账号无权执行该操作",
+      });
+    }
+    next();
+  }
+
+  // --- Module Assembly (Strictly Dependency-Injected) ---
+  const mediaStreamRelay = createMediaStreamRelay({
+    getSlotContext: (sid) => slotPool.getSlotContext(sid),
+    getDefaultProxyUrl: resolveDefaultProxy,
+  });
+
+  const uploadStreamRelay = createUploadStreamRelay({
+    getSlotContext: (sid) => slotPool.getSlotContext(sid),
+    getDefaultProxyUrl: resolveDefaultProxy,
+  });
+
+  const slotLoginManager = new SlotLoginManager({
+    db,
+    slotPool,
+    getProxyUrl: (_slotId, slotRow) =>
+      normalizeProxyUrl(slotRow?.proxy_override || getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL)),
+  });
+
+  const workspaceRouter = createWorkspaceRouter({
+    db,
+    slotPool,
+    requireAuth,
+    mediaStreamRelay,
+    uploadStreamRelay,
+    sseHeartbeatIntervalMs: 4_000,
+  });
+
+  const adminRouter = createAdminRouter({
+    db,
+    slotPool,
+    loginManager: slotLoginManager,
+    requireAuth,
+    requireAdmin,
+    uploadStreamRelay,
+    getActiveUploadCount: () => uploadStreamRelay.getActiveUploadCount(),
+  });
+
+  // --- Express App & Exact Middleware Order ---
+  const app = express();
+  app.disable("x-powered-by");
+
+  // Strict no-store cache headers on API/HTML only (keep hashed /assets/* cacheable for CDN & browser!),
+  // ZERO access logging of prompts/files/tokens, plus zero-dependency brotli/gzip compression for JSON & static assets.
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const isImmutableAsset = req.path.startsWith("/assets/");
+    if (!isImmutableAsset) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+      res.setHeader("Pragma", "no-cache");
+    }
+
+    // Lightweight compression for JSON/JS/CSS/HTML/SVG responses (skipping SSE & binary media/upload streams)
+    const ae = String(req.headers["accept-encoding"] || "").toLowerCase();
+    const wantBr = ae.includes("br");
+    const wantGzip = !wantBr && ae.includes("gzip");
+    if (
+      (wantBr || wantGzip) &&
+      (req.method === "GET" || req.method === "POST") &&
+      !req.path.startsWith("/api/gemini/media/") &&
+      !req.path.startsWith("/api/gemini/upload/") &&
+      !req.path.includes("/stream") &&
+      !req.path.includes("/generated-file")
+    ) {
+      const origJson = res.json.bind(res);
+      res.json = (payload) => {
+        const raw = Buffer.from(JSON.stringify(payload ?? null), "utf8");
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Vary", "Accept-Encoding");
+        if (raw.length < 1024) {
+          res.setHeader("Content-Length", String(raw.length));
+          return res.end(raw);
+        }
+        try {
+          const compressed = wantBr
+            ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+            : zlib.gzipSync(raw, { level: 5 });
+          res.setHeader("Content-Encoding", wantBr ? "br" : "gzip");
+          res.setHeader("Content-Length", String(compressed.length));
+          return res.end(compressed);
+        } catch {
+          return origJson(payload);
+        }
+      };
+    }
+    next();
+  });
+
+  // 1. Public Health Endpoint
+  app.get("/api/health", async (req, res) => {
+    const force = req.query?.refresh === "1" || req.query?.refresh === "true";
+    if (force || lastProxyCheckAt === 0) {
+      await refreshProxyHealth({ force });
+    } else if (Date.now() - lastProxyCheckAt >= HEALTH_PROBE_TTL_MS) {
+      void refreshProxyHealth({ force: false });
+    }
+    res.json({
+      ok: true,
+      service: "gemini-native-relay-platform",
+      storagePolicy: "zero-business-data-on-disk",
+      proxy: maskProxyUrl(resolveDefaultProxy()),
+      relayMode: RELAY_MODE_LOCAL_10808,
+      proxyReachable: Boolean(proxyReachable),
+    });
+  });
+
+  // 2. Mount Workspace & Admin routers BEFORE global express.json({ limit: "2mb" }):
+  //    - workspaceRouter mounts M01 binary POST /api/gemini/upload/stream & lock-free media BEFORE its 2mb JSON parser
+  //      and retires legacy /api/relay/* endpoints with 404 NOT_FOUND.
+  //    - adminRouter mounts sendBeacon-compatible POST /api/admin/slots/:id/login/stop BEFORE its 2mb JSON parser
+  //      and retires legacy admin relay & plaintext config endpoints with 404 NOT_FOUND.
+  app.use(workspaceRouter);
+  app.use(adminRouter);
+
+  // 3. Global JSON parser tightened to 2mb (for /api/auth/* and remaining JSON endpoints)
+  app.use(express.json({ limit: "2mb" }));
+
+  // 4. Auth Routes (preserving Cookie + Bearer auth, scrypt verification, and rate-limiting)
+  app.post("/api/auth/login", (req, res) => {
+    const { username, password } = req.body || {};
+    if (!username || !password) {
+      return res.status(400).json({ ok: false, code: "FORBIDDEN", error: "请输入账号和密码" });
+    }
+    const uname = String(username).trim();
+    const clientIp = getClientIp(req);
+    const rlKey = `${clientIp}|${uname.toLowerCase()}`;
+    const now = Date.now();
+    const rec = loginFailures.get(rlKey);
+    if (rec && rec.resetAt > now && rec.count >= LOGIN_MAX_FAILURES) {
+      return res.status(429).json({
+        ok: false,
+        code: "UPSTREAM_BUSY",
+        error: "登录尝试过于频繁，请 15 分钟后再试",
+      });
+    }
+
+    const user = db.prepare("SELECT * FROM users WHERE username = ?").get(uname);
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      const nextCount = rec && rec.resetAt > now ? rec.count + 1 : 1;
+      loginFailures.set(rlKey, { count: nextCount, resetAt: now + LOGIN_RATE_WINDOW_MS });
+      return res.status(401).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "用户名或密码错误，请重新输入",
+      });
+    }
+    loginFailures.delete(rlKey);
+    if (!user.enabled) {
+      return res.status(403).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "该账号已被管理员停用",
+      });
+    }
+    const token = crypto.randomBytes(32).toString("hex");
+    const expiresAt = now + 7 * 24 * 3600 * 1000;
+    db.prepare("INSERT INTO web_sessions(token, user_id, expires_at) VALUES (?, ?, ?)").run(
+      token,
+      user.id,
+      expiresAt
+    );
+    const isHttps = isHttpsRequest(req);
+    res.setHeader(
+      "Set-Cookie",
+      `g_session=${token}; Path=/; HttpOnly; SameSite=Lax;${isHttps ? " Secure;" : ""} Max-Age=${7 * 24 * 3600}`
+    );
+    res.json({
+      ok: true,
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        role: user.role,
+        slotId: user.slot_id,
+      },
+    });
+  });
+
+  app.post("/api/auth/logout", requireAuth, (req, res) => {
+    try {
+      db.prepare("DELETE FROM web_sessions WHERE token = ?").run(req.user.token);
+    } catch {}
+    const isHttps = isHttpsRequest(req);
+    res.setHeader(
+      "Set-Cookie",
+      `g_session=; Path=/; HttpOnly; SameSite=Lax;${isHttps ? " Secure;" : ""} Max-Age=0`
+    );
+    res.json({ ok: true });
+  });
+
+  app.get("/api/auth/me", requireAuth, (req, res) => {
+    const slot = req.user.slotId
+      ? db.prepare("SELECT id, name, description, enabled FROM gemini_slots WHERE id = ?").get(req.user.slotId)
+      : null;
+    res.json({
+      ok: true,
+      user: {
+        id: req.user.id,
+        username: req.user.username,
+        role: req.user.role,
+        slotId: req.user.slotId,
+        slotName: slot ? slot.name : null,
+        slotEnabled: slot ? Boolean(slot.enabled) : false,
+      },
+      relay: {
+        provider: RELAY_PROVIDER_LOCAL_10808,
+        mode: RELAY_MODE_LOCAL_10808,
+        storagePolicy: "zero-business-data-on-disk",
+        proxyReachable: Boolean(proxyReachable),
+      },
+    });
+  });
+
+  // 5. Unknown /api/* routes return structured 404 JSON
+  app.use("/api", (req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: "NOT_FOUND",
+      error: "未找到请求的接口",
+    });
+  });
+
+  // 6. Serve Built Luminous Gemini SPA Frontend (with zero-dependency in-memory brotli/gzip compression for static JS/CSS)
+  const resolvedWebDistDir = path.resolve(webDistDir);
+  if (fs.existsSync(resolvedWebDistDir)) {
+    const compressedAssetCache = new Map();
+    app.use((req, res, next) => {
+      if (req.method !== "GET" && req.method !== "HEAD") return next();
+      if (!req.path.startsWith("/assets/")) return next();
+      const ae = String(req.headers["accept-encoding"] || "").toLowerCase();
+      const enc = ae.includes("br") ? "br" : ae.includes("gzip") ? "gzip" : "";
+      if (!enc) return next();
+      const rel = req.path.replace(/^\/+/, "");
+      if (rel.includes("..") || !/\.(?:js|css|svg|json|map)$/i.test(rel)) return next();
+      const fullPath = path.resolve(resolvedWebDistDir, rel);
+      if (!fullPath.startsWith(resolvedWebDistDir + path.sep) || !fs.existsSync(fullPath)) return next();
+      const cacheKey = `${fullPath}:${enc}`;
+      let entry = compressedAssetCache.get(cacheKey);
+      if (!entry) {
+        try {
+          const raw = fs.readFileSync(fullPath);
+          const buf =
+            enc === "br"
+              ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+              : zlib.gzipSync(raw, { level: 6 });
+          const ext = path.extname(fullPath).toLowerCase();
+          const ct =
+            ext === ".js"
+              ? "application/javascript; charset=utf-8"
+              : ext === ".css"
+                ? "text/css; charset=utf-8"
+                : ext === ".svg"
+                  ? "image/svg+xml"
+                  : "application/json; charset=utf-8";
+          entry = { buf, ct };
+          if (compressedAssetCache.size > 64) compressedAssetCache.clear();
+          compressedAssetCache.set(cacheKey, entry);
+        } catch {
+          return next();
+        }
+      }
+      res.setHeader("Content-Type", entry.ct);
+      res.setHeader("Content-Encoding", enc);
+      res.setHeader("Vary", "Accept-Encoding");
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.removeHeader("Pragma");
+      res.setHeader("Content-Length", String(entry.buf.length));
+      if (req.method === "HEAD") return res.end();
+      return res.end(entry.buf);
+    });
+    app.use(
+      express.static(resolvedWebDistDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(".html")) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            res.removeHeader("Pragma");
+          } else {
+            res.setHeader("Cache-Control", "public, max-age=3600");
+          }
+        },
+      })
+    );
+    app.get("*", (req, res) => {
+      if (req.path.startsWith("/api/")) {
+        return res.status(404).json({ ok: false, code: "NOT_FOUND", error: "未找到请求的接口" });
+      }
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.sendFile(path.join(resolvedWebDistDir, "index.html"));
+    });
+  }
+
+  // 7. Global JSON Error Handler (zero stack trace or credential leakage)
+  app.use((err, req, res, next) => {
+    if (!err) return next();
+    if (res.headersSent) return next(err);
+    if (err.type === "entity.too.large") {
+      return res.status(413).json({
+        ok: false,
+        code: "UNSUPPORTED_FILE",
+        error: "请求体超出 2MB 限制，大文件请使用流式上传接口 /api/gemini/upload/stream",
+      });
+    }
+    if (err.type === "entity.parse.failed" || (err instanceof SyntaxError && err.status === 400)) {
+      return res.status(400).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "JSON 请求体格式无效",
+      });
+    }
+    const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+    const code = typeof err.code === "string" && err.code ? err.code : "UPSTREAM_BUSY";
+    res.status(status).json({
+      ok: false,
+      code,
+      error: status >= 500 ? "服务通道暂时不可用，请稍后重试" : String(err.message || "请求处理失败"),
+    });
+  });
+
+  function stopBackgroundTimers() {
+    clearInterval(cleanupTimer);
+  }
+
+  return {
+    app,
+    slotPool,
+    slotLoginManager,
+    mediaStreamRelay,
+    uploadStreamRelay,
+    resolveDefaultProxy,
+    refreshProxyHealth,
+    setBootProxyResult,
+    stopBackgroundTimers,
+  };
+}
+
+export async function boot({
+  port = Number(process.env.PORT || DEFAULT_PORT),
+  host = process.env.HOST || DEFAULT_HOST,
+  webDistDir = process.env.WEB_DIST_DIR || path.resolve(__dirname, "../../web/dist"),
+  proxyWaitMaxMs = Number(process.env.PROXY_WAIT_MAX_MS || 90_000),
+  proxyWaitIntervalMs = Number(process.env.PROXY_WAIT_INTERVAL_MS || 2_000),
+  skipSlotWarmup = process.env.SKIP_SLOT_WARMUP === "1",
+  registerSignalHandlers = true,
+} = {}) {
+  const runtime = createServerRuntime({ webDistDir });
+  const defaultProxy = runtime.resolveDefaultProxy();
+
+  // Boot Order Guard (Wait-for-Proxy) BEFORE binding port & warming up Playwright slots
+  const bootProxyResult = await waitForProxyReady(defaultProxy, {
+    maxWaitMs: Math.max(0, Number.isFinite(proxyWaitMaxMs) ? proxyWaitMaxMs : 90_000),
+    intervalMs: Math.max(100, Number.isFinite(proxyWaitIntervalMs) ? proxyWaitIntervalMs : 2_000),
+  });
+  runtime.setBootProxyResult(bootProxyResult);
+
+  const listenOpts = host.includes(":") ? { port, host, ipv6Only: false } : { port, host };
+  const server = await new Promise((resolve, reject) => {
+    const srv = runtime.app.listen(listenOpts, () => resolve(srv));
+    srv.once("error", reject);
+  });
+
+  // Unlimited request duration so SSE chat/task/remote-login streams are never dropped at Node's 5-min default
+  server.requestTimeout = 0;
+  // Keep-alive longer than reverse proxy / tunnel idle pools to prevent premature socket close 502s
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  const displayHost = host.includes(":") ? `[${host}]` : host;
+  console.log(
+    `[Server] Gemini Native Relay Platform listening on http://${displayHost}:${actualPort} (dual-stack IPv4+IPv6=${host === "::"}, relayMode=${RELAY_MODE_LOCAL_10808}, proxyReachable=${Boolean(bootProxyResult?.ok)})`
+  );
+
+  // Warm up enabled Gemini browser slots in background right after proxy guard completes
+  if (!skipSlotWarmup) {
+    runtime.slotPool.warmUpEnabledSlots().catch((e) => {
+      console.error("[SlotPool] Warm-up error:", e?.message || e);
+    });
+  }
+
+  let shuttingDown = false;
+  let shutdownPromise = null;
+
+  async function shutdown(signalName = "SIGTERM", { exitProcess = true } = {}) {
+    if (shuttingDown) return shutdownPromise;
+    shuttingDown = true;
+
+    shutdownPromise = (async () => {
+      console.log(`[Server] Received ${signalName}, starting graceful shutdown sequence...`);
+      const watchdog = setTimeout(() => {
+        console.error(`[Server] Graceful shutdown exceeded ${SHUTDOWN_WATCHDOG_MS}ms watchdog; forcing exit.`);
+        if (exitProcess) process.exit(1);
+      }, SHUTDOWN_WATCHDOG_MS);
+      watchdog.unref?.();
+
+      try {
+        // 1. Stop accepting new HTTP connections & clear periodic cleanup timer
+        runtime.stopBackgroundTimers();
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          };
+          const closeTimer = setTimeout(finish, 3000);
+          closeTimer.unref?.();
+          try {
+            server.close(() => {
+              clearTimeout(closeTimer);
+              finish();
+            });
+            server.closeIdleConnections?.();
+          } catch {
+            clearTimeout(closeTimer);
+            finish();
+          }
+        });
+
+        // 2. Abort all active streaming uploads immediately
+        try {
+          const abortedCount = runtime.uploadStreamRelay.abortAll("SERVER_SHUTDOWN");
+          if (abortedCount > 0) {
+            console.log(`[Server] Aborted ${abortedCount} active upload stream(s).`);
+          }
+        } catch (err) {
+          console.warn("[Server] uploadStreamRelay.abortAll warning:", err?.message || err);
+        }
+
+        // 3. Close resident Chromium slot browsers (cleaning /dev/shm caches) & stop remote login Xvfb/Chromium
+        await Promise.allSettled([
+          runtime.slotPool.shutdownAll(),
+          runtime.slotLoginManager.stopAll(),
+        ]);
+
+        // 4. Close SQLite control database cleanly
+        try {
+          db.close();
+        } catch (err) {
+          console.warn("[Server] db.close warning:", err?.message || err);
+        }
+      } finally {
+        clearTimeout(watchdog);
+      }
+
+      console.log("[Server] Graceful shutdown complete.");
+      if (exitProcess) {
+        process.exit(0);
+      }
+    })();
+
+    return shutdownPromise;
+  }
+
+  if (registerSignalHandlers) {
+    process.on("SIGTERM", () => {
+      void shutdown("SIGTERM", { exitProcess: true });
+    });
+    process.on("SIGINT", () => {
+      void shutdown("SIGINT", { exitProcess: true });
+    });
+  }
+
+  return { server, runtime, shutdown };
+}
+
+const isDirectExecution =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectExecution) {
+  boot().catch((err) => {
+    console.error("[Server] Fatal startup error:", err?.message || err);
+    process.exit(1);
+  });
+}

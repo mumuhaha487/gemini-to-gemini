@@ -1,0 +1,1536 @@
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import https from "node:https";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { chromium } from "playwright";
+
+// Isolate control.db in an ephemeral temp directory BEFORE importing db-backed modules.
+const tempRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-m02-extractor-test-"));
+const tempDataDir = path.join(tempRootDir, "data");
+const tempCertDir = path.join(tempRootDir, "certs");
+fs.mkdirSync(tempDataDir, { recursive: true });
+fs.mkdirSync(tempCertDir, { recursive: true });
+
+process.env.DATA_DIR = tempDataDir;
+process.env.ADMIN_INIT_PASSWORD = "m02-ephemeral-test-password";
+
+const relayProvider = await import("../src/relay-provider.mjs");
+const turnExtractorMod = await import("../src/turn-extractor.mjs");
+const streamRpcMod = await import("../src/stream-rpc-parser.mjs");
+
+const { verifyMediaToken, signMediaToken } = relayProvider;
+const {
+  BROWSER_TURN_EXTRACTOR_SCRIPT,
+  getBrowserTurnExtractorScript,
+  MAX_CANVAS_CONTENT_BYTES,
+  createStableId,
+  computeAspectRatio,
+  parseHumanByteSize,
+  parseDurationSeconds,
+  classifyCanvasArtifact,
+  extractSafeHttpUrl,
+  resolveInteractiveGenUiFrames,
+  normalizeExtractedTurn,
+  normalizeConversationTurns,
+} = turnExtractorMod;
+
+const {
+  STREAM_GENERATE_ENDPOINT,
+  normalizeThinkingLevel,
+  normalizeRpcTools,
+  buildStreamGenerateRequest,
+  StreamGenerateFrameDecoder,
+  parseStreamGenerateEnvelope,
+  parseStreamGenerateStream,
+  executeStreamGenerateRpc,
+  TurnDeltaTracker,
+} = streamRpcMod;
+
+const TEST_SECRET_HEX = crypto.randomBytes(32).toString("hex");
+const TEST_USER_ID = "user-m02-alice";
+const TEST_SLOT_ID = "slot-7caec1f7";
+
+function extractTokenFromStreamUrl(streamUrl) {
+  assert.ok(typeof streamUrl === "string" && streamUrl.startsWith("/api/gemini/media/"), `Unexpected streamUrl: ${streamUrl}`);
+  return decodeURIComponent(streamUrl.slice("/api/gemini/media/".length).split("?")[0]);
+}
+
+function generateGeminiTestCert(certDir) {
+  const caKey = path.join(certDir, "ca.key");
+  const caCrt = path.join(certDir, "ca.crt");
+  const srvKey = path.join(certDir, "server.key");
+  const srvCsr = path.join(certDir, "server.csr");
+  const srvCrt = path.join(certDir, "server.crt");
+  const extFile = path.join(certDir, "san.ext");
+
+  fs.writeFileSync(
+    extFile,
+    [
+      "basicConstraints=CA:FALSE",
+      "keyUsage=digitalSignature,keyEncipherment",
+      "extendedKeyUsage=serverAuth",
+      "subjectAltName=DNS:gemini.google.com,IP:127.0.0.1",
+    ].join("\n"),
+    "utf8"
+  );
+
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", caKey, "-out", caCrt, "-days", "1", "-subj", "/CN=GeminiM02TestCA"], {
+    stdio: "pipe",
+  });
+  execFileSync("openssl", ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", srvKey, "-out", srvCsr, "-subj", "/CN=gemini.google.com"], {
+    stdio: "pipe",
+  });
+  execFileSync("openssl", ["x509", "-req", "-in", srvCsr, "-CA", caCrt, "-CAkey", caKey, "-CAcreateserial", "-out", srvCrt, "-days", "1", "-extfile", extFile], {
+    stdio: "pipe",
+  });
+
+  return {
+    caPem: fs.readFileSync(caCrt, "utf8"),
+    keyPem: fs.readFileSync(srvKey, "utf8"),
+    certPem: fs.readFileSync(srvCrt, "utf8"),
+  };
+}
+
+function startMockSocks5hProxy(targetPort) {
+  const seenTargets = [];
+  const server = net.createServer((clientSock) => {
+    let stage = "greeting";
+    let buf = Buffer.alloc(0);
+    let upstream = null;
+
+    clientSock.on("data", (chunk) => {
+      if (stage === "pipe") {
+        upstream?.write(chunk);
+        return;
+      }
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === "greeting") {
+        if (buf.length < 2) return;
+        const nMethods = buf[1];
+        if (buf.length < 2 + nMethods) return;
+        buf = buf.subarray(2 + nMethods);
+        stage = "request";
+        clientSock.write(Buffer.from([0x05, 0x00]));
+      }
+      if (stage === "request") {
+        if (buf.length < 5) return;
+        const atyp = buf[3];
+        let host = "";
+        let offset = 4;
+        if (atyp === 0x03) {
+          const len = buf[4];
+          if (buf.length < 5 + len + 2) return;
+          host = buf.subarray(5, 5 + len).toString("utf8");
+          offset = 5 + len;
+        } else if (atyp === 0x01) {
+          if (buf.length < 10) return;
+          host = Array.from(buf.subarray(4, 8)).join(".");
+          offset = 8;
+        } else {
+          clientSock.end();
+          return;
+        }
+        const port = buf.readUInt16BE(offset);
+        const extra = buf.subarray(offset + 2);
+        seenTargets.push({ atyp, host, port });
+
+        upstream = net.connect({ host: "127.0.0.1", port: targetPort }, () => {
+          clientSock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          stage = "pipe";
+          if (extra.length > 0) upstream.write(extra);
+        });
+        upstream.on("data", (d) => clientSock.write(d));
+        upstream.on("error", () => clientSock.destroy());
+        upstream.on("close", () => clientSock.end());
+      }
+    });
+    clientSock.on("error", () => upstream?.destroy());
+    clientSock.on("close", () => upstream?.destroy());
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        server,
+        proxyUrl: `socks5h://127.0.0.1:${addr.port}`,
+        seenTargets,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function buildLengthFramedPacket(envelope) {
+  const json = JSON.stringify(envelope);
+  return `${json.length}\n${json}\n`;
+}
+
+function makeWrbFrame(innerObj, errorArr = null) {
+  return [["wrb.fr", null, innerObj ? JSON.stringify(innerObj) : null, null, null, errorArr, "generic"]];
+}
+
+after(() => {
+  try {
+    fs.rmSync(tempRootDir, { recursive: true, force: true });
+  } catch {}
+});
+
+describe("M02 Turn Extractor utilities & classification", () => {
+  it("parses byte sizes, durations, aspect ratios, and safe HTTP URLs deterministically", () => {
+    assert.equal(parseHumanByteSize("2.5 MB"), Math.round(2.5 * 1024 * 1024));
+    assert.equal(parseHumanByteSize("512 KB"), 512 * 1024);
+    assert.equal(parseHumanByteSize("840 B"), 840);
+    assert.equal(parseHumanByteSize(4096), 4096);
+    assert.equal(parseHumanByteSize("1.5 GiB"), Math.round(1.5 * 1024 ** 3));
+    assert.equal(parseHumanByteSize(""), null);
+    assert.equal(parseHumanByteSize(null), null);
+    assert.equal(parseHumanByteSize("unknown"), null);
+
+    assert.equal(parseDurationSeconds("Thought for 8.5 seconds"), 8.5);
+    assert.equal(parseDurationSeconds("已思考 12 秒"), 12);
+    assert.equal(parseDurationSeconds("已思考 1 分 5 秒"), 65);
+    assert.equal(parseDurationSeconds("01:35"), 95);
+    assert.equal(parseDurationSeconds("01:02:03"), 3723);
+    assert.equal(parseDurationSeconds("12s"), 12);
+    assert.equal(parseDurationSeconds("500 ms"), 0.5);
+    assert.equal(parseDurationSeconds("bad"), null);
+
+    assert.equal(computeAspectRatio(1920, 1080), "16:9");
+    assert.equal(computeAspectRatio(1024, 1024), "1:1");
+    assert.equal(computeAspectRatio(768, 1024), "3:4");
+    assert.equal(computeAspectRatio(0, 100), "");
+
+    assert.equal(extractSafeHttpUrl("https://example.com/path?a=1"), "https://example.com/path?a=1");
+    assert.equal(extractSafeHttpUrl("javascript:alert(1)"), "");
+    assert.equal(extractSafeHttpUrl("data:text/html,<h1>x</h1>"), "");
+    assert.equal(extractSafeHttpUrl("https://user:pass@example.com/"), "");
+    assert.equal(createStableId("med", "same-seed"), createStableId("med", "same-seed"));
+    assert.notEqual(createStableId("med", "seed-a"), createStableId("med", "seed-b"));
+  });
+
+  it("classifies GenUI HTML/JS, React, Chart, static vs interactive SVG, code, document, and chip", () => {
+    const reactCls = classifyCanvasArtifact({
+      title: "Counter.jsx",
+      content: `<!DOCTYPE html><html><body><div id="root"></div><script type="text/babel">function App(){const [n,setN]=React.useState(0);return <button onClick={()=>setN(n+1)}>{n}</button>;} ReactDOM.createRoot(document.getElementById('root')).render(<App/>);</script></body></html>`,
+    });
+    assert.equal(reactCls.kind, "react");
+    assert.equal(reactCls.isInteractive, true);
+    assert.equal(reactCls.openable, true);
+
+    const chartCls = classifyCanvasArtifact({
+      title: "Sales Chart",
+      content: `<!DOCTYPE html><html><body><canvas id="c"></canvas><script>new Chart(document.getElementById('c'), {type:'bar', data:{}})</script></body></html>`,
+    });
+    assert.equal(chartCls.kind, "chart");
+    assert.equal(chartCls.isInteractive, true);
+
+    const htmlCls = classifyCanvasArtifact({
+      title: "Interactive Calculator",
+      content: `<!DOCTYPE html><html><head><style>body{font-family:sans-serif}</style></head><body><button id="b">Go</button><script>document.getElementById('b').addEventListener('click',()=>alert(1))</script></body></html>`,
+    });
+    assert.equal(htmlCls.kind, "html");
+    assert.equal(htmlCls.isInteractive, true);
+
+    const staticSvgCls = classifyCanvasArtifact({
+      title: "Architecture Diagram",
+      content: `<svg viewBox="0 0 100 100"><rect width="80" height="80" fill="blue"/></svg>`,
+    });
+    assert.equal(staticSvgCls.kind, "svg");
+    assert.equal(staticSvgCls.isInteractive, false);
+
+    const animSvgCls = classifyCanvasArtifact({
+      title: "Animated SVG",
+      content: `<svg viewBox="0 0 100 100"><circle r="10"><animate attributeName="r" from="10" to="30" dur="2s"/></circle></svg>`,
+    });
+    assert.equal(animSvgCls.kind, "svg");
+    assert.equal(animSvgCls.isInteractive, true);
+
+    const chipCls = classifyCanvasArtifact({ title: "Design Spec", kindHint: "chip", content: "", openable: true });
+    assert.equal(chipCls.kind, "chip");
+    assert.equal(chipCls.isInteractive, false);
+    assert.equal(chipCls.openable, true);
+  });
+});
+
+describe("M02 Browser DOM Extraction & Turn DTO Normalization (Real Headless Chromium)", () => {
+  let browser;
+  let page;
+
+  before(async () => {
+    browser = await chromium.launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+    });
+    const context = await browser.newContext();
+    page = await context.newPage();
+  });
+
+  after(async () => {
+    await browser?.close().catch(() => {});
+  });
+
+  it("extracts aligned tables, del/s/sup/sub/details, nested lists/quotes, KaTeX/MathJax without breaking code blocks, user image attachments, media, rich cards, GenUI & dynamic iframes", async () => {
+    const genUiHtml = [
+      "<!DOCTYPE html><html><head><title>Solar Simulator</title>",
+      '<style id="genui-host-injected-css">body{margin:99px}</style>',
+      "<style>body{background:#111;color:#fff}</style></head>",
+      '<body><button id="run">Start</button><canvas id="sim"></canvas>',
+      '<script data-genui-host-bridge="1">window.__host=1;</script>',
+      "<script>document.getElementById('run').addEventListener('click',()=>{window.__clicked=true;});</script>",
+      "</body></html>",
+    ].join("");
+
+    const staticSvgSrcdoc = [
+      "<!DOCTYPE html><html><head>",
+      '<style id="genui-host-injected-css">.ignored{color:red}</style>',
+      "<style>.box{fill:#4285f4}</style></head>",
+      '<body><svg viewBox="0 0 120 60"><rect class="box" width="120" height="60"/></svg></body></html>',
+    ].join("");
+
+    const escapeAttr = (s) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+    const fixtureHtml = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    .col-css-center { text-align: center; }
+    .col-css-right { text-align: right; }
+  </style>
+</head>
+<body>
+  <div class="conversation-container">
+    <user-query>
+      <img class="user-avatar" src="https://lh3.googleusercontent.com/a/avatar-photo.jpg=s32" alt="Avatar">
+      <div class="file-preview" data-test-id="uploaded-file-1" data-file-name="diagram.png" data-file-size="2.4 MB" data-mime-type="image/png">
+        <img data-original-src="https://lh3.googleusercontent.com/rd-gg/user-upload-thumb-1" src="blob:https://gemini.google.com/temp-blob" alt="diagram.png">
+        <span class="file-name">diagram.png</span>
+        <span class="file-size">2.4 MB</span>
+      </div>
+      <div class="attachment-card" data-file-name="no-size-photo.webp" data-mime-type="image/webp">
+        <img src="https://lh3.googleusercontent.com/rd-gg/user-upload-thumb-2" alt="no-size-photo.webp">
+      </div>
+      <div class="query-text">
+        <div class="query-text-line">请分析这张图并给出推导公式与交互演示</div>
+      </div>
+      <button aria-label="Edit prompt">Edit</button>
+    </user-query>
+
+    <model-response>
+      <model-thoughts data-thinking-duration="已思考 1 分 5 秒">
+        <div class="thoughts-header">已思考 1 分 5 秒</div>
+        <div class="thoughts-body">先核对能量守恒公式，再构建表格与交互沙箱。</div>
+      </model-thoughts>
+
+      <model-response-content>
+        <p>结果包含删除线 <del>旧版本</del> 与 <s>过时值</s>，化学式 H<sub>2</sub>O 与平方 x<sup>2</sup><sup class="citation" data-citation-index="1" data-source-url="https://docs.python.org/3/library/math.html" data-source-title="Python Math Docs">1</sup>。</p>
+
+        <p>行内公式：<span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">\\alpha + \\beta = \\gamma</annotation></semantics></math></span><span class="katex-html">ALPHA_GARBAGE</span></span> 以及 <span class="math-inline" data-math="E = mc^2">RENDERED_EMC2</span> 和 MathJax v2 <span class="MathJax">MJX_GARBAGE</span><script type="math/tex">\\sqrt{2}</script>。</p>
+
+        <div class="katex-display">
+          <span class="katex">
+            <span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}</annotation></semantics></math></span>
+            <span class="katex-html">INT_GARBAGE</span>
+          </span>
+        </div>
+
+        <mjx-container class="MathJax" display="true">
+          <mjx-math>MJX3_VISUAL_GARBAGE</mjx-math>
+          <mjx-assistive-mml><math><semantics><annotation encoding="application/x-tex">a^2 + b^2 = c^2</annotation></semantics></math></mjx-assistive-mml>
+        </mjx-container>
+
+        <p>行内代码保护：<code>echo $HOME && price=$10 ~~keep~~ \`tick\`</code> 绝不被公式或删除线破坏。</p>
+
+        <code-block>
+          <div class="code-block-decoration"><span>bash</span></div>
+          <pre><code class="language-bash">export PATH="$HOME/bin:$PATH"
+echo "Cost is $10 and \\(raw\\) ~~untouched~~ &lt;sup&gt;ok&lt;/sup&gt;"
+cat &lt;&lt;'EOF'
+\`\`\`nested\`\`\`
+EOF</code></pre>
+        </code-block>
+
+        <table>
+          <thead>
+            <tr>
+              <th style="text-align: left">指标</th>
+              <th style="text-align: center">公式</th>
+              <th align="right">金额</th>
+              <th>CSS居中</th>
+              <th>默认列</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>a | b</code></td>
+              <td><span class="math-inline" data-math="x^2">x2</span></td>
+              <td style="text-align: right">$10</td>
+              <td class="col-css-center">中</td>
+              <td><del>旧</del> H<sub>2</sub>O</td>
+            </tr>
+            <tr>
+              <td colspan="2">合并两列</td>
+              <td class="col-css-right">$20</td>
+              <td class="col-css-center">齐</td>
+              <td>正常</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <details>
+          <summary>展开推导细节</summary>
+          <p>这里是折叠内容，含 <code>$VAR</code>。</p>
+        </details>
+
+        <ul>
+          <li><input type="checkbox" checked> 已完成任务
+            <ol>
+              <li>嵌套子项一</li>
+              <li>嵌套子项二</li>
+            </ol>
+          </li>
+          <li><input type="checkbox"> 待办任务</li>
+        </ul>
+
+        <blockquote>
+          <p>外层引用</p>
+          <blockquote>
+            <p>内层嵌套引用</p>
+          </blockquote>
+        </blockquote>
+
+        <youtube-card data-channel="3Blue1Brown" data-duration="14:20">
+          <a href="https://www.youtube.com/watch?v=aircAruvnKk">
+            <img src="https://i.ytimg.com/vi/aircAruvnKk/hqdefault.jpg" alt="NN">
+            <div class="card-title">Neural Networks Explained</div>
+            <div class="card-subtitle">3Blue1Brown</div>
+          </a>
+        </youtube-card>
+
+        <maps-card data-rating="4.8" data-address="1600 Amphitheatre Pkwy">
+          <a href="https://www.google.com/maps/place/Googleplex">
+            <img src="https://lh3.googleusercontent.com/p/googleplex-photo" alt="Maps">
+            <div class="card-title">Googleplex</div>
+            <div class="card-subtitle">Mountain View, CA</div>
+          </a>
+        </maps-card>
+
+        <workspace-card data-app="Google Docs">
+          <a href="https://docs.google.com/document/d/abc123">
+            <div class="card-title">Q4 Architecture Plan</div>
+            <div class="card-subtitle">Google Docs</div>
+          </a>
+        </workspace-card>
+
+        <web-card>
+          <a href="https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream">
+            <img src="https://evil.example.com/should-not-sign.png" alt="Blocked">
+            <div class="card-title">MDN ReadableStream</div>
+            <div class="card-subtitle">Web Streams API</div>
+          </a>
+        </web-card>
+
+        <generated-image data-prompt="A neon cybernetic cat" data-width="1920" data-height="1080">
+          <img data-original-src="https://lh3.googleusercontent.com/gg-dl/generated-cat-1" src="blob:https://gemini.google.com/local" alt="Cyber Cat">
+        </generated-image>
+
+        <generated-image data-prompt="Blocked SSRF">
+          <img src="http://127.0.0.1:8080/internal-secret.png" alt="Blocked">
+        </generated-image>
+
+        <generated-video data-prompt="Ocean waves at sunset" data-width="1280" data-height="720" data-duration="12.5s">
+          <video poster="https://lh3.googleusercontent.com/gg-dl/video-poster-1">
+            <source src="https://lh3.googleusercontent.com/gg-dl/generated-video-1.mp4" type="video/mp4">
+          </video>
+        </generated-video>
+
+        <generated-audio data-title="Ambient Synth" data-duration="01:35" data-prompt="Calm synth pad">
+          <audio>
+            <source src="https://lh3.googleusercontent.com/gg-dl/generated-audio-1.mp3" type="audio/mpeg">
+          </audio>
+        </generated-audio>
+
+        <genui-sandbox data-canvas-id="genui-solar-1">
+          <iframe srcdoc="${escapeAttr(genUiHtml)}"></iframe>
+        </genui-sandbox>
+
+        <div class="svg-preview" data-canvas-id="svg-box-1" data-title="Static Box">
+          <genui-sandbox><iframe srcdoc="${escapeAttr(staticSvgSrcdoc)}"></iframe></genui-sandbox>
+        </div>
+
+        <genui-sandbox data-canvas-id="genui-dynamic-1" data-title="Dynamic Chart">
+          <iframe id="dyn-frame"></iframe>
+        </genui-sandbox>
+
+        <immersive-entry-chip data-canvas-id="chip-spec-1" data-language="markdown">
+          <gem-processing-card class="completed">
+            <div class="card-title">System Design Doc</div>
+          </gem-processing-card>
+        </immersive-entry-chip>
+      </model-response-content>
+
+      <sources-carousel>
+        <source-card data-citation-index="1">
+          <a href="https://docs.python.org/3/library/math.html">
+            <span class="source-title">Python Math Docs</span>
+            <p class="source-snippet">Mathematical functions in Python stdlib.</p>
+          </a>
+        </source-card>
+        <source-card data-citation-index="2">
+          <a href="javascript:alert(1)">
+            <span class="source-title">Malicious Link</span>
+          </a>
+        </source-card>
+        <source-card data-citation-index="3">
+          <a href="https://katex.org/docs/supported.html">
+            <span class="source-title">KaTeX Docs</span>
+            <p class="source-snippet">Supported TeX functions.</p>
+          </a>
+        </source-card>
+      </sources-carousel>
+
+      <div class="draft-switcher" data-active-draft="1" data-draft-count="3">Draft 2 of 3</div>
+
+      <deep-research-plan data-status="pending_approval" data-sources-count="42">
+        <h3 class="plan-title">量子纠错编码调研计划</h3>
+        <ol>
+          <li class="plan-step">检索近三年表面码阈值论文</li>
+          <li class="plan-step">对比超导与离子阱纠错开销</li>
+        </ol>
+        <button data-action="start">开始研究</button>
+      </deep-research-plan>
+
+      <message-actions>
+        <button data-test-id="thumb-up" aria-pressed="true">有帮助</button>
+        <button data-test-id="thumb-down" aria-pressed="false">没帮助</button>
+        <button data-test-id="regenerate">重新生成</button>
+        <button data-test-id="modify">调整回复</button>
+        <button data-test-id="share">分享</button>
+        <button data-test-id="listen">朗读</button>
+      </message-actions>
+    </model-response>
+  </div>
+</body>
+</html>`;
+
+    await page.setContent(fixtureHtml, { waitUntil: "domcontentloaded" });
+
+    // Dynamically populate #dyn-frame via JS (no srcdoc) to test resolveInteractiveGenUiFrames!
+    await page.evaluate(() => {
+      const ifr = document.getElementById("dyn-frame");
+      const doc = ifr.contentDocument;
+      doc.open();
+      doc.write(
+        '<!DOCTYPE html><html><head><title>Dynamic ECharts</title></head><body><div id="chart"></div><script>const c = echarts.init(document.getElementById("chart"));</script></body></html>'
+      );
+      doc.close();
+    });
+
+    // Inject BROWSER_TURN_EXTRACTOR_SCRIPT and extract raw turns
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+
+    assert.equal(rawTurns.length, 2);
+    assert.equal(rawTurns[0].role, "user");
+    assert.equal(rawTurns[1].role, "model");
+
+    // Resolve dynamic iframe via Playwright Frame API
+    rawTurns[1].canvases = await resolveInteractiveGenUiFrames(page, rawTurns[1].canvases, { timeoutMs: 2000 });
+
+    const registeredMedia = [];
+    const normalized = normalizeConversationTurns(rawTurns, {
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      cid: "conv-m02-1",
+      secretHex: TEST_SECRET_HEX,
+      onMediaRegistered: (entry) => registeredMedia.push(entry),
+    });
+
+    const [userTurn, modelTurn] = normalized;
+
+    // 1. User Turn & Historical Uploaded Image Thumbnails (fixing size:0 & lost thumbnail!)
+    assert.equal(userTurn.turnIndex, 0);
+    assert.equal(userTurn.role, "user");
+    assert.equal(userTurn.markdown, "请分析这张图并给出推导公式与交互演示");
+    assert.equal(userTurn.userAttachments.length, 2, "Avatar must be ignored; both uploaded images extracted");
+    assert.equal(userTurn.userAttachments[0].kind, "image");
+    assert.equal(userTurn.userAttachments[0].name, "diagram.png");
+    assert.equal(userTurn.userAttachments[0].mimeType, "image/png");
+    assert.equal(userTurn.userAttachments[0].size, Math.round(2.4 * 1024 * 1024));
+    assert.ok(userTurn.userAttachments[0].streamUrl.startsWith("/api/gemini/media/"));
+    const att0Token = extractTokenFromStreamUrl(userTurn.userAttachments[0].streamUrl);
+    const att0Decoded = verifyMediaToken(att0Token, { secretHex: TEST_SECRET_HEX });
+    assert.equal(att0Decoded.u, TEST_USER_ID);
+    assert.equal(att0Decoded.s, TEST_SLOT_ID);
+    assert.equal(att0Decoded.k, "image");
+    assert.equal(att0Decoded.url, "https://lh3.googleusercontent.com/rd-gg/user-upload-thumb-1");
+
+    // Second attachment has unknown size -> MUST be null (never fake 0!) and still have signed streamUrl
+    assert.equal(userTurn.userAttachments[1].name, "no-size-photo.webp");
+    assert.equal(userTurn.userAttachments[1].size, null);
+    assert.ok(userTurn.userAttachments[1].streamUrl.startsWith("/api/gemini/media/"));
+
+    // 2. Model Markdown: del/s, sup/sub, details, nested lists/quotes, KaTeX/MathJax, code-block protection, aligned tables
+    const md = modelTurn.markdown;
+    assert.ok(md.includes("~~旧版本~~"), "del must convert to ~~...~~");
+    assert.ok(md.includes("~~过时值~~"), "s must convert to ~~...~~");
+    assert.ok(md.includes("H<sub>2</sub>O"), "sub must be preserved");
+    assert.ok(md.includes("x<sup>2</sup>[1]"), "semantic sup preserved & citation sup converted to [1]");
+    assert.ok(md.includes("$\\alpha + \\beta = \\gamma$"), "KaTeX annotation inline TeX restored");
+    assert.ok(md.includes("$E = mc^2$"), "data-math inline TeX restored");
+    assert.ok(md.includes("$\\sqrt{2}$"), "MathJax v2 script inline TeX restored");
+    assert.ok(md.includes("$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$"), "KaTeX display TeX restored");
+    assert.ok(md.includes("$$\na^2 + b^2 = c^2\n$$"), "MathJax v3 display TeX restored");
+    assert.ok(!md.includes("ALPHA_GARBAGE") && !md.includes("INT_GARBAGE") && !md.includes("MJX3_VISUAL_GARBAGE") && !md.includes("MJX_GARBAGE"), "Rendered math duplicate text must never leak");
+
+    // Code protection: $HOME, $10, \(raw\), ~~untouched~~, <sup>ok</sup>, nested ``` intact
+    assert.ok(md.includes("`` echo $HOME && price=$10 ~~keep~~ `tick` ``"), `Inline code must use double backticks & preserve chars: ${md}`);
+    assert.ok(md.includes("````bash\n"), "Fenced code containing ``` must automatically upgrade to 4 backticks");
+    assert.ok(md.includes('export PATH="$HOME/bin:$PATH"'));
+    assert.ok(md.includes('echo "Cost is $10 and \\(raw\\) ~~untouched~~ <sup>ok</sup>"'));
+
+    // Table column alignments & colspan & pipe escape
+    assert.ok(md.includes("| 指标 | 公式 | 金额 | CSS居中 | 默认列 |"), `Table header missing in:\n${md}`);
+    assert.ok(md.includes("| :--- | :---: | ---: | :---: | --- |"), `Table alignment row incorrect in:\n${md}`);
+    assert.ok(md.includes("| `a \\| b` | $x^2$ | $10 | 中 | ~~旧~~ H<sub>2</sub>O |"));
+    assert.ok(md.includes("| 合并两列 |  | $20 | 齐 | 正常 |"));
+
+    // Details / summary, nested list & checkboxes, nested blockquote
+    assert.ok(md.includes("<details>\n<summary>展开推导细节</summary>\n\n这里是折叠内容，含 `$VAR`。\n\n</details>"));
+    assert.ok(md.includes("- [x] 已完成任务\n  1. 嵌套子项一\n  2. 嵌套子项二"));
+    assert.ok(md.includes("- [ ] 待办任务"));
+    assert.ok(md.includes("> 外层引用\n>\n> > 内层嵌套引用"));
+
+    // Rich card / citation drawer text must NOT pollute prose markdown
+    assert.ok(!md.includes("Neural Networks Explained"));
+    assert.ok(!md.includes("量子纠错编码调研计划"));
+
+    // 3. Thinking
+    assert.equal(modelTurn.thinking.text, "先核对能量守恒公式，再构建表格与交互沙箱。");
+    assert.equal(modelTurn.thinking.durationSec, 65);
+    assert.equal(modelTurn.thinking.isThinking, false);
+
+    // 4. Citations (deduplicated & malicious javascript: link stripped)
+    assert.equal(modelTurn.citations.length, 2);
+    assert.equal(modelTurn.citations[0].url, "https://docs.python.org/3/library/math.html");
+    assert.equal(modelTurn.citations[0].domain, "docs.python.org");
+    assert.equal(modelTurn.citations[0].snippet, "Mathematical functions in Python stdlib.");
+    assert.equal(modelTurn.citations[1].url, "https://katex.org/docs/supported.html");
+
+    // 5. Rich Cards (YouTube / Maps / Workspace / Web)
+    assert.deepEqual(
+      modelTurn.richCards.map((c) => c.type),
+      ["youtube", "maps", "workspace", "web"]
+    );
+    assert.ok(modelTurn.richCards[0].thumbnailUrl.startsWith("/api/gemini/media/"), "YouTube i.ytimg.com thumbnail signed via M01");
+    assert.equal(modelTurn.richCards[0].meta.duration, "14:20");
+    assert.ok(modelTurn.richCards[1].thumbnailUrl.startsWith("/api/gemini/media/"), "Maps googleusercontent thumbnail signed via M01");
+    assert.equal(modelTurn.richCards[1].meta.rating, "4.8");
+    assert.equal(modelTurn.richCards[2].meta.app, "Google Docs");
+    assert.equal(modelTurn.richCards[3].thumbnailUrl, "", "Non-Google thumbnail must NEVER be signed or leaked");
+
+    // 6. Unified Media (Image / Video / Audio) — SSRF 127.0.0.1 image strictly dropped!
+    assert.equal(modelTurn.media.length, 3);
+    const [imgMed, vidMed, audMed] = modelTurn.media;
+    assert.equal(imgMed.kind, "image");
+    assert.equal(imgMed.aspectRatio, "16:9");
+    assert.equal(imgMed.prompt, "A neon cybernetic cat");
+    assert.equal(verifyMediaToken(extractTokenFromStreamUrl(imgMed.streamUrl), { secretHex: TEST_SECRET_HEX }).url, "https://lh3.googleusercontent.com/gg-dl/generated-cat-1");
+
+    assert.equal(vidMed.kind, "video");
+    assert.equal(vidMed.aspectRatio, "16:9");
+    assert.equal(vidMed.durationSec, 12.5);
+    assert.equal(vidMed.mimeType, "video/mp4");
+    assert.ok(vidMed.posterUrl.startsWith("/api/gemini/media/"));
+    assert.equal(verifyMediaToken(extractTokenFromStreamUrl(vidMed.streamUrl), { secretHex: TEST_SECRET_HEX }).k, "video");
+    assert.equal(verifyMediaToken(extractTokenFromStreamUrl(vidMed.posterUrl), { secretHex: TEST_SECRET_HEX }).url, "https://lh3.googleusercontent.com/gg-dl/video-poster-1");
+
+    assert.equal(audMed.kind, "audio");
+    assert.equal(audMed.durationSec, 95);
+    assert.equal(audMed.mimeType, "audio/mpeg");
+    assert.equal(verifyMediaToken(extractTokenFromStreamUrl(audMed.streamUrl), { secretHex: TEST_SECRET_HEX }).k, "audio");
+
+    // 7. Interactive GenUI, Static SVG, Dynamic ECharts Frame, and Collapsed Canvas Chip
+    assert.equal(modelTurn.canvases.length, 4);
+    const [genUiCanvas, svgCanvas, dynChartCanvas, chipCanvas] = modelTurn.canvases;
+
+    assert.equal(genUiCanvas.canvasId, "genui-solar-1");
+    assert.equal(genUiCanvas.kind, "html");
+    assert.equal(genUiCanvas.isInteractive, true);
+    assert.ok(genUiCanvas.content.includes("<script>document.getElementById('run')"), "Interactive <script> MUST be preserved");
+    assert.ok(!genUiCanvas.content.includes("genui-host-injected-css"), "Host-injected CSS must be stripped");
+    assert.ok(!genUiCanvas.content.includes("data-genui-host-bridge"), "Host bridge script must be stripped");
+
+    assert.equal(svgCanvas.canvasId, "svg-box-1");
+    assert.equal(svgCanvas.kind, "svg");
+    assert.equal(svgCanvas.isInteractive, false);
+    assert.ok(svgCanvas.content.startsWith("<svg") && svgCanvas.content.includes(".box{fill:#4285f4}"));
+
+    assert.equal(dynChartCanvas.canvasId, "genui-dynamic-1");
+    assert.equal(dynChartCanvas.kind, "chart");
+    assert.equal(dynChartCanvas.isInteractive, true);
+    assert.ok(dynChartCanvas.content.includes("echarts.init"));
+
+    assert.equal(chipCanvas.canvasId, "chip-spec-1");
+    assert.equal(chipCanvas.kind, "chip");
+    assert.equal(chipCanvas.openable, true);
+
+    // 8. Drafts, Feedback, Deep Research Plan, Turn Actions, and Media Registry Callback
+    assert.deepEqual(modelTurn.drafts, { activeIndex: 1, totalCount: 3, canSwitch: true });
+    assert.equal(modelTurn.feedbackState, "up");
+    assert.deepEqual(modelTurn.deepResearchPlan, {
+      status: "pending_approval",
+      title: "量子纠错编码调研计划",
+      steps: ["检索近三年表面码阈值论文", "对比超导与离子阱纠错开销"],
+      sourcesCount: 42,
+    });
+    assert.deepEqual(modelTurn.turnActions, {
+      canEdit: false,
+      canRedo: true,
+      canModify: true,
+      canShare: true,
+      canListen: true,
+    });
+    assert.ok(registeredMedia.length >= 5, "onMediaRegistered must report upstream URLs for M03 token refresh");
+  });
+
+  it("supports SlotRuntimeContext 2-arg signMediaToken(userId, meta) contract seamlessly", () => {
+    const calls = [];
+    const mockRuntime = {
+      slotId: TEST_SLOT_ID,
+      signMediaToken(userId, meta) {
+        calls.push({ userId, meta });
+        return signMediaToken({
+          userId,
+          slotId: meta.slotId || TEST_SLOT_ID,
+          url: meta.url,
+          kind: meta.kind,
+          filename: meta.filename,
+          mimeType: meta.mimeType,
+          secretHex: TEST_SECRET_HEX,
+        });
+      },
+    };
+
+    const dto = normalizeExtractedTurn(
+      {
+        role: "model",
+        markdown: "Hello",
+        media: [
+          {
+            kind: "image",
+            upstreamUrl: "https://lh3.googleusercontent.com/gg-dl/runtime-signed-1",
+            width: 512,
+            height: 512,
+          },
+        ],
+      },
+      { userId: TEST_USER_ID, runtime: mockRuntime }
+    );
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].userId, TEST_USER_ID);
+    assert.equal(dto.media[0].aspectRatio, "1:1");
+    assert.ok(dto.media[0].streamUrl.startsWith("/api/gemini/media/"));
+  });
+
+  it("prevents <model-thoughts> .markdown hijacking, deduplicates nested user attachments & background-image thumbnails, extracts bare data-math & code-block without <code>, and isolates multi-turn dynamic GenUI iframes without key collision", async () => {
+    const multiTurnHtml = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+  <div class="conversation-container">
+    <user-query>
+      <div class="file-preview" data-file-name="nested-shot.png" data-file-size="1.5 MB" data-mime-type="image/png">
+        <div class="uploaded-image" data-file-name="nested-shot.png">
+          <img data-original-src="https://lh3.googleusercontent.com/rd-gg/nested-thumb-1" src="blob:https://gemini.google.com/tmp1" alt="nested-shot.png">
+        </div>
+      </div>
+      <div class="attachment-card" data-file-name="bg-card.jpg" data-mime-type="image/jpeg">
+        <div class="thumb" style="background-image: url('https://lh3.googleusercontent.com/rd-gg/bg-thumb-2');"></div>
+      </div>
+      <div class="query-text"><div class="query-text-line">第一轮提问</div></div>
+    </user-query>
+
+    <model-response>
+      <model-thoughts data-thinking-duration="5s">
+        <div class="thoughts-header">已思考 5 秒</div>
+        <div class="markdown">THINKING_INNER_MARKDOWN_MUST_NOT_HIJACK_BODY</div>
+      </model-thoughts>
+      <message-content>
+        <p>第一轮真实正文，含裸公式 <span data-math="e^{i\\pi} + 1 = 0">RENDERED_EULER</span>。</p>
+        <div data-math="\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}">RENDERED_SUM</div>
+        <code-block data-language="python">
+          <div class="code-block-decoration"><span>python</span></div>
+          <pre>msg = "$HOME &amp;&amp; $10"</pre>
+        </code-block>
+        <genui-sandbox data-canvas-id="dyn-turn-1" data-title="Turn 1 Widget">
+          <iframe id="dyn-t1"></iframe>
+        </genui-sandbox>
+      </message-content>
+    </model-response>
+  </div>
+
+  <div class="conversation-container">
+    <user-query>
+      <div class="query-text"><div class="query-text-line">第二轮提问</div></div>
+    </user-query>
+
+    <model-response>
+      <message-content>
+        <p>第二轮真实正文</p>
+        <generated-image data-prompt="Aspect ratio fallback" data-aspect-ratio="4:3">
+          <img data-original-src="https://lh3.googleusercontent.com/gg-dl/ratio-img-2" src="blob:https://gemini.google.com/broken-blob" alt="Long broken alt text that would inflate Chromium broken image box width">
+        </generated-image>
+        <genui-sandbox data-canvas-id="dyn-turn-2" data-title="Turn 2 Widget">
+          <iframe id="dyn-t2"></iframe>
+        </genui-sandbox>
+      </message-content>
+    </model-response>
+  </div>
+</body>
+</html>`;
+
+    await page.setContent(multiTurnHtml, { waitUntil: "domcontentloaded" });
+    await page.evaluate(() => {
+      const f1 = document.getElementById("dyn-t1");
+      f1.contentDocument.open();
+      f1.contentDocument.write(
+        '<!DOCTYPE html><html><head><title>Widget One</title></head><body><button id="w1">One</button><script>window.__TURN_ONE_WIDGET = true;</script></body></html>'
+      );
+      f1.contentDocument.close();
+
+      const f2 = document.getElementById("dyn-t2");
+      f2.contentDocument.open();
+      f2.contentDocument.write(
+        '<!DOCTYPE html><html><head><title>Widget Two</title></head><body><button id="w2">Two</button><script>window.__TURN_TWO_WIDGET = true;</script></body></html>'
+      );
+      f2.contentDocument.close();
+    });
+
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+
+    assert.equal(rawTurns.length, 4);
+
+    // Ensure distinct DOM frame keys were stamped across turns
+    const [k1, k2] = await page.evaluate(() => [
+      document.getElementById("dyn-t1").getAttribute("data-gem-genui-key"),
+      document.getElementById("dyn-t2").getAttribute("data-gem-genui-key"),
+    ]);
+    assert.ok(k1 && k2 && k1 !== k2, `Expected distinct multi-turn iframe keys, got ${k1} vs ${k2}`);
+
+    rawTurns[1].canvases = await resolveInteractiveGenUiFrames(page, rawTurns[1].canvases, { timeoutMs: 2000 });
+    rawTurns[3].canvases = await resolveInteractiveGenUiFrames(page, rawTurns[3].canvases, { timeoutMs: 2000 });
+
+    const turns = normalizeConversationTurns(rawTurns, {
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      cid: "conv-m02-regression",
+      secretHex: TEST_SECRET_HEX,
+    });
+
+    // Nested user attachment deduplicated & background-image thumbnail signed via M01
+    assert.equal(turns[0].userAttachments.length, 2, "Nested attachment container must not duplicate items");
+    assert.equal(turns[0].userAttachments[0].name, "nested-shot.png");
+    assert.equal(turns[0].userAttachments[0].size, Math.round(1.5 * 1024 * 1024));
+    assert.equal(turns[0].userAttachments[1].name, "bg-card.jpg");
+    assert.equal(turns[0].userAttachments[1].size, null, "Unknown attachment size must remain null");
+    assert.ok(turns[0].userAttachments[1].streamUrl.startsWith("/api/gemini/media/"));
+    assert.equal(
+      verifyMediaToken(extractTokenFromStreamUrl(turns[0].userAttachments[1].streamUrl), { secretHex: TEST_SECRET_HEX }).url,
+      "https://lh3.googleusercontent.com/rd-gg/bg-thumb-2"
+    );
+
+    // Turn 1 model markdown must come from <message-content>, NOT <model-thoughts> .markdown
+    const md1 = turns[1].markdown;
+    assert.ok(md1.includes("第一轮真实正文"), `Expected main body text in:\n${md1}`);
+    assert.ok(!md1.includes("THINKING_INNER_MARKDOWN_MUST_NOT_HIJACK_BODY"), "Thinking markdown must not hijack response body");
+    assert.equal(turns[1].thinking.text, "THINKING_INNER_MARKDOWN_MUST_NOT_HIJACK_BODY");
+    assert.equal(turns[1].thinking.durationSec, 5);
+    assert.ok(md1.includes("$e^{i\\pi} + 1 = 0$"), `Bare inline data-math missing in:\n${md1}`);
+    assert.ok(md1.includes("$$\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n$$"), `Bare block data-math missing in:\n${md1}`);
+    assert.ok(!md1.includes("RENDERED_EULER") && !md1.includes("RENDERED_SUM"));
+    assert.ok(md1.includes('```python\nmsg = "$HOME && $10"\n```'), `Code-block without <code> must strip header chrome:\n${md1}`);
+
+    // Multi-turn dynamic GenUI iframes must resolve independently without cross-turn collision
+    assert.equal(turns[1].canvases.length, 1);
+    assert.ok(turns[1].canvases[0].content.includes("__TURN_ONE_WIDGET"));
+    assert.ok(!turns[1].canvases[0].content.includes("__TURN_TWO_WIDGET"));
+
+    assert.equal(turns[3].canvases.length, 1);
+    assert.ok(turns[3].canvases[0].content.includes("__TURN_TWO_WIDGET"));
+    assert.ok(!turns[3].canvases[0].content.includes("__TURN_ONE_WIDGET"));
+
+    // Broken image with explicit data-aspect-ratio must NOT be polluted by Chromium broken box width
+    assert.equal(turns[3].media.length, 1);
+    assert.equal(turns[3].media[0].aspectRatio, "4:3");
+  });
+});
+
+describe("M02 StreamGenerate Request Builder & Zero-Buffering UTF-8 Streaming Parser", () => {
+  it("encodes and forwards model, thinkingLevel, tools, M01 uploads, gemId, and temporary flag", () => {
+    assert.equal(normalizeThinkingLevel("深度思考"), "deep");
+    assert.equal(normalizeThinkingLevel("medium"), "balanced");
+    assert.equal(normalizeThinkingLevel("low"), "fast");
+    assert.deepEqual(normalizeRpcTools(["深度研究", "canvas", "Canvas", "生成视频", "unknown"]), [
+      "deep_research",
+      "canvas",
+      "video_gen",
+    ]);
+
+    const req = buildStreamGenerateRequest({
+      prompt: "分析这段音频和图片",
+      cid: "abc123",
+      rid: "r_1",
+      rcid: "rc_1",
+      model: "neon",
+      thinkingLevel: "high",
+      tools: ["deep_research", "生成图像"],
+      uploads: [
+        { uploadId: "u1", uploadPath: "/contrib_service/ttl_1d/file1", name: "clip.mp4", mimeType: "video/mp4", size: 102400 },
+        { remoteFileId: "/contrib_service/ttl_1d/legacy2", name: "photo.png", mimeType: "image/png", size: 2048 },
+      ],
+      gemId: "gem-coding-pro",
+      temporary: true,
+      at: "SNlM0e_TOKEN",
+      bl: "boq_test_build",
+      sid: "123456",
+      reqId: "654321",
+    });
+
+    assert.ok(req.url.startsWith(`${STREAM_GENERATE_ENDPOINT}?`));
+    assert.equal(req.method, "POST");
+    assert.equal(req.requestMeta.cid, "abc123");
+    assert.equal(req.requestMeta.model, "neon");
+    assert.equal(req.requestMeta.thinkingLevel, "deep");
+    assert.deepEqual(req.requestMeta.tools, ["deep_research", "image_gen"]);
+    assert.equal(req.requestMeta.uploads.length, 2);
+    assert.equal(req.requestMeta.uploads[0].uploadPath, "/contrib_service/ttl_1d/file1");
+    assert.equal(req.requestMeta.uploads[1].uploadPath, "/contrib_service/ttl_1d/legacy2");
+    assert.equal(req.requestMeta.gemId, "gem-coding-pro");
+    assert.equal(req.requestMeta.temporary, true);
+    assert.ok(req.headers["X-Goog-Ext-525001261-Jspb"].includes("neon"));
+
+    const form = new URLSearchParams(req.body);
+    assert.equal(form.get("at"), "SNlM0e_TOKEN");
+    const outer = JSON.parse(form.get("f.req"));
+    const inner = JSON.parse(outer[1]);
+    assert.equal(inner[0][0], "分析这段音频和图片");
+    assert.equal(inner[0][3].length, 2);
+    assert.equal(inner[2][0], "c_abc123");
+    assert.equal(inner[19], "gem-coding-pro");
+    assert.equal(inner[20].temporary, true);
+  });
+
+  it("parses cross-chunk split UTF-8 StreamGenerate ReadableStream incrementally BEFORE later frames arrive", async () => {
+    const innerFrame1 = [
+      null,
+      ["c_stream_99", "r_01"],
+      null,
+      null,
+      [
+        [
+          "rc_01",
+          ["第一段：量子计算公式 ∑∫π 🚀"],
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          [["正在推导哈密顿量…", 2.5]],
+        ],
+      ],
+    ];
+
+    const mediaExt = [];
+    mediaExt[7] = [
+      [
+        [["https://lh3.googleusercontent.com/gg-dl/rpc-img-1", 1024, 1024, "Quantum Art"], ["quantum art prompt"]],
+      ],
+    ];
+    mediaExt[14] = [
+      ["cvs_rpc_1", "Wave Visualizer", "html", "<!DOCTYPE html><body><canvas id='w'></canvas><script>console.log(1)</script></body>", "genui"],
+    ];
+    mediaExt[16] = [
+      {
+        type: "youtube",
+        title: "Quantum Intro",
+        subtitle: "PBS Space Time",
+        url: "https://www.youtube.com/watch?v=test123",
+        thumbnailUrl: "https://i.ytimg.com/vi/test123/default.jpg",
+      },
+    ];
+    mediaExt[20] = [
+      ["video", "https://lh3.googleusercontent.com/gg-dl/rpc-vid-1.mp4", "https://lh3.googleusercontent.com/gg-dl/rpc-vid-poster.jpg", "video/mp4", 1280, 720, 15, "Wave Video", "wave prompt"],
+    ];
+
+    const innerFrame2 = [
+      null,
+      ["c_stream_99", "r_01"],
+      null,
+      null,
+      [
+        [
+          "rc_01",
+          ["第一段：量子计算公式 ∑∫π 🚀\n第二段：完整结论 🧬！"],
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          mediaExt,
+          null,
+          [[[0, 10, ["https://arxiv.org/abs/2401.00001", "Quantum Paper", "Surface code study"]]]],
+        ],
+      ],
+    ];
+
+    const part1Bytes = Buffer.from(`)]}'\n\n${buildLengthFramedPacket(makeWrbFrame(innerFrame1))}`, "utf8");
+    const part2Bytes = Buffer.from(
+      `${buildLengthFramedPacket(makeWrbFrame(innerFrame2))}${buildLengthFramedPacket([["e", 4, null, null, 99]])}`,
+      "utf8"
+    );
+
+    let streamController = null;
+    const readable = new ReadableStream({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+
+    const enqueueTinySlices = (buf, sliceSize) => {
+      for (let i = 0; i < buf.length; i += sliceSize) {
+        streamController.enqueue(buf.subarray(i, Math.min(buf.length, i + sliceSize)));
+      }
+    };
+
+    const requestMeta = {
+      cid: "stream_99",
+      model: "neon",
+      thinkingLevel: "deep",
+      tools: ["canvas"],
+      uploads: [{ uploadId: "u1", uploadPath: "/contrib_service/ttl_1d/x", name: "a.pdf", mimeType: "application/pdf", size: 500 }],
+    };
+
+    const iter = parseStreamGenerateStream(readable, {
+      requestMeta,
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      secretHex: TEST_SECRET_HEX,
+    })[Symbol.asyncIterator]();
+
+    // Push ONLY part 1 in 2-byte chunks (splits ")]}'" AND splits 3-byte Chinese & 4-byte emoji UTF-8!)
+    enqueueTinySlices(part1Bytes, 2);
+
+    // Frame 1 MUST resolve immediately BEFORE part 2 is even pushed (zero whole-response buffering!)
+    const firstResult = await iter.next();
+    assert.equal(firstResult.done, false);
+    const frame1 = firstResult.value;
+    assert.equal(frame1.kind, "data");
+    assert.equal(frame1.cid, "stream_99");
+    assert.equal(frame1.text, "第一段：量子计算公式 ∑∫π 🚀");
+    assert.equal(frame1.thinking.text, "正在推导哈密顿量…");
+    assert.equal(frame1.thinking.durationSec, 2.5);
+    assert.equal(frame1.model, "neon");
+    assert.equal(frame1.thinkingLevel, "deep");
+    assert.deepEqual(frame1.tools, ["canvas"]);
+    assert.equal(frame1.uploads.length, 1);
+
+    // Now push part 2 in 3-byte chunks and close stream
+    enqueueTinySlices(part2Bytes, 3);
+    streamController.close();
+
+    const secondResult = await iter.next();
+    const frame2 = secondResult.value;
+    assert.equal(frame2.text, "第一段：量子计算公式 ∑∫π 🚀\n第二段：完整结论 🧬！");
+    assert.equal(frame2.citations.length, 1);
+    assert.equal(frame2.citations[0].url, "https://arxiv.org/abs/2401.00001");
+    assert.equal(frame2.media.length, 2);
+    assert.ok(frame2.media[0].streamUrl.startsWith("/api/gemini/media/"));
+    assert.equal(frame2.media[1].kind, "video");
+    assert.equal(frame2.media[1].aspectRatio, "16:9");
+    assert.ok(frame2.media[1].posterUrl.startsWith("/api/gemini/media/"));
+    assert.equal(frame2.canvases.length, 1);
+    assert.equal(frame2.canvases[0].kind, "html");
+    assert.equal(frame2.canvases[0].isInteractive, true);
+    assert.equal(frame2.richCards.length, 1);
+    assert.equal(frame2.richCards[0].type, "youtube");
+
+    const thirdResult = await iter.next();
+    assert.equal(thirdResult.value.kind, "end");
+    assert.equal(thirdResult.value.done, true);
+
+    const endResult = await iter.next();
+    assert.equal(endResult.done, true);
+  });
+
+  it("maps RPC errors, enforces maxFrameBytes cap, and immediately cancels ReadableStream on AbortSignal", async () => {
+    const authErrFrame = parseStreamGenerateEnvelope(makeWrbFrame(null, [16]));
+    assert.equal(authErrFrame.kind, "error");
+    assert.equal(authErrFrame.error.code, "SLOT_AUTH_EXPIRED");
+
+    const busyErrFrame = parseStreamGenerateEnvelope(makeWrbFrame(null, [8]));
+    assert.equal(busyErrFrame.error.code, "UPSTREAM_BUSY");
+
+    const timeoutErrFrame = parseStreamGenerateEnvelope(makeWrbFrame(null, [4]));
+    assert.equal(timeoutErrFrame.error.code, "UPSTREAM_TIMEOUT");
+
+    const smallDecoder = new StreamGenerateFrameDecoder({ maxFrameBytes: 128 });
+    assert.throws(
+      () => smallDecoder.push(")]}'\n\n999999\n"),
+      (err) => err.code === "PROXY_10808_ERROR" && err.status === 502
+    );
+
+    let cancelled = false;
+    const hangingStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from(")]}'\n\n", "utf8"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const ac = new AbortController();
+    const consumePromise = (async () => {
+      for await (const _ of parseStreamGenerateStream(hangingStream, { signal: ac.signal })) {
+        // wait
+      }
+    })();
+    setTimeout(() => ac.abort(new Error("user stopped")), 30);
+    await assert.rejects(consumePromise, (err) => err.name === "AbortError" || err.code === "ABORT_ERR");
+    assert.equal(cancelled, true, "ReadableStream.cancel() must be invoked on AbortSignal");
+  });
+
+  it("executes StreamGenerate RPC end-to-end via SOCKS5h remote-DNS proxy with live chunk delivery and abort teardown", async () => {
+    const certs = generateGeminiTestCert(tempCertDir);
+    let serverMode = "stream";
+    let releaseSecondFrame = null;
+    let upstreamClosedCount = 0;
+
+    const tlsServer = https.createServer({ key: certs.keyPem, cert: certs.certPem }, (req, res) => {
+      res.on("close", () => {
+        upstreamClosedCount += 1;
+      });
+      if (serverMode === "401") {
+        res.writeHead(401, { "Content-Type": "text/plain" });
+        res.end("unauthorized");
+        return;
+      }
+      if (serverMode === "429") {
+        res.writeHead(429, { "Content-Type": "text/plain" });
+        res.end("busy");
+        return;
+      }
+      if (serverMode === "hang") {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.write(")]}'\n\n");
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      const f1 = makeWrbFrame([null, ["c_wire1", "r_1"], null, null, [["rc_1", ["实时块一"]]]]);
+      res.write(`)]}'\n\n${buildLengthFramedPacket(f1)}`);
+
+      releaseSecondFrame = () => {
+        const f2 = makeWrbFrame([null, ["c_wire1", "r_1"], null, null, [["rc_1", ["实时块一 + 实时块二"]]]]);
+        res.write(buildLengthFramedPacket(f2));
+        res.end(buildLengthFramedPacket([["e", 4, null, null, 10]]));
+      };
+    });
+
+    await new Promise((resolve) => tlsServer.listen(0, "127.0.0.1", resolve));
+    const tlsPort = tlsServer.address().port;
+    const proxy = await startMockSocks5hProxy(tlsPort);
+
+    try {
+      const request = buildStreamGenerateRequest({ prompt: "hello wire", at: "token_at", model: "neon" });
+      const iter = executeStreamGenerateRpc({
+        request,
+        proxyUrl: proxy.proxyUrl,
+        cookieHeader: "__Secure-1PSID=fake_test_session",
+        tlsOptions: { ca: certs.caPem },
+        userId: TEST_USER_ID,
+        slotId: TEST_SLOT_ID,
+        secretHex: TEST_SECRET_HEX,
+      })[Symbol.asyncIterator]();
+
+      // Frame 1 MUST arrive while server is still holding Frame 2!
+      const step1 = await iter.next();
+      assert.equal(step1.done, false);
+      assert.equal(step1.value.text, "实时块一");
+      assert.equal(proxy.seenTargets[0].atyp, 0x03, "Must use SOCKS5h ATYP 0x03 remote DNS");
+      assert.equal(proxy.seenTargets[0].host, "gemini.google.com");
+
+      releaseSecondFrame();
+      const step2 = await iter.next();
+      assert.equal(step2.value.text, "实时块一 + 实时块二");
+      const step3 = await iter.next();
+      assert.equal(step3.value.kind, "end");
+
+      // Error mapping checks: 401 -> SLOT_AUTH_EXPIRED, 429 -> UPSTREAM_BUSY
+      serverMode = "401";
+      await assert.rejects(
+        async () => {
+          for await (const _ of executeStreamGenerateRpc({
+            request,
+            proxyUrl: proxy.proxyUrl,
+            tlsOptions: { ca: certs.caPem },
+          })) {
+            // noop
+          }
+        },
+        (err) => err.code === "SLOT_AUTH_EXPIRED" && err.status === 401
+      );
+
+      serverMode = "429";
+      await assert.rejects(
+        async () => {
+          for await (const _ of executeStreamGenerateRpc({
+            request,
+            proxyUrl: proxy.proxyUrl,
+            tlsOptions: { ca: certs.caPem },
+          })) {
+            // noop
+          }
+        },
+        (err) => err.code === "UPSTREAM_BUSY" && err.status === 503
+      );
+
+      // AbortSignal teardown on hanging stream
+      serverMode = "hang";
+      const closedBefore = upstreamClosedCount;
+      const ac = new AbortController();
+      const hangTask = (async () => {
+        for await (const _ of executeStreamGenerateRpc({
+          request,
+          proxyUrl: proxy.proxyUrl,
+          signal: ac.signal,
+          tlsOptions: { ca: certs.caPem },
+        })) {
+          // noop
+        }
+      })();
+      setTimeout(() => ac.abort(new Error("stop generation")), 50);
+      await assert.rejects(hangTask, (err) => err.name === "AbortError" || err.code === "ABORT_ERR");
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(upstreamClosedCount > closedBefore, "Upstream socket must close immediately on AbortSignal");
+    } finally {
+      await proxy.close();
+      await new Promise((r) => tlsServer.close(() => r()));
+    }
+  });
+
+  it("detects HTTP 200 text/html login wall as SLOT_AUTH_EXPIRED, enforces mid-stream idleTimeoutMs as UPSTREAM_TIMEOUT, and normalizes socket reset to PROXY_10808_ERROR", async () => {
+    const truncDecoder = new StreamGenerateFrameDecoder();
+    truncDecoder.push(")]}'\n\n256\n");
+    assert.throws(
+      () => truncDecoder.flush(),
+      (err) => err.code === "PROXY_10808_ERROR" && err.status === 502
+    );
+
+    const certs = generateGeminiTestCert(tempCertDir);
+    let serverMode = "html_login";
+    let upstreamClosedCount = 0;
+
+    const tlsServer = https.createServer({ key: certs.keyPem, cert: certs.certPem }, (req, res) => {
+      res.on("close", () => {
+        upstreamClosedCount += 1;
+      });
+      if (serverMode === "html_login") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<!DOCTYPE html><html><body><form>Sign in to Google</form></body></html>");
+        return;
+      }
+      if (serverMode === "mid_stream_hang") {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        const f1 = makeWrbFrame([null, ["c_idle1", "r_1"], null, null, [["rc_1", ["首个实时分片"]]]]);
+        res.write(`)]}'\n\n${buildLengthFramedPacket(f1)}`);
+        return;
+      }
+      if (serverMode === "mid_stream_reset") {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        const f1 = makeWrbFrame([null, ["c_rst1", "r_1"], null, null, [["rc_1", ["断流前分片"]]]]);
+        res.write(`)]}'\n\n${buildLengthFramedPacket(f1)}`);
+        setTimeout(() => {
+          req.socket.destroy();
+        }, 25);
+      }
+    });
+
+    await new Promise((resolve) => tlsServer.listen(0, "127.0.0.1", resolve));
+    const tlsPort = tlsServer.address().port;
+    const proxy = await startMockSocks5hProxy(tlsPort);
+
+    try {
+      const request = buildStreamGenerateRequest({ prompt: "health check", at: "token_at", model: "neon" });
+
+      // 1. HTTP 200 text/html login wall -> 401 SLOT_AUTH_EXPIRED without buffering HTML body
+      serverMode = "html_login";
+      await assert.rejects(
+        async () => {
+          for await (const _ of executeStreamGenerateRpc({
+            request,
+            proxyUrl: proxy.proxyUrl,
+            tlsOptions: { ca: certs.caPem },
+          })) {
+            // noop
+          }
+        },
+        (err) => err.code === "SLOT_AUTH_EXPIRED" && err.status === 401
+      );
+
+      // 2. Mid-stream idle hang -> yields Frame 1 immediately, then rejects with 504 UPSTREAM_TIMEOUT
+      serverMode = "mid_stream_hang";
+      const closedBeforeIdle = upstreamClosedCount;
+      const idleReceived = [];
+      await assert.rejects(
+        async () => {
+          for await (const frame of executeStreamGenerateRpc({
+            request,
+            proxyUrl: proxy.proxyUrl,
+            idleTimeoutMs: 120,
+            tlsOptions: { ca: certs.caPem },
+          })) {
+            idleReceived.push(frame.text);
+          }
+        },
+        (err) => err.code === "UPSTREAM_TIMEOUT" && err.status === 504
+      );
+      assert.deepEqual(idleReceived, ["首个实时分片"]);
+      await new Promise((r) => setTimeout(r, 60));
+      assert.ok(upstreamClosedCount > closedBeforeIdle, "Upstream connection must close on mid-stream idle timeout");
+
+      // 3. Mid-stream abrupt TCP reset -> yields Frame 1, then normalizes to 502 PROXY_10808_ERROR
+      serverMode = "mid_stream_reset";
+      const resetReceived = [];
+      await assert.rejects(
+        async () => {
+          for await (const frame of executeStreamGenerateRpc({
+            request,
+            proxyUrl: proxy.proxyUrl,
+            idleTimeoutMs: 2000,
+            tlsOptions: { ca: certs.caPem },
+          })) {
+            resetReceived.push(frame.text);
+          }
+        },
+        (err) => err.code === "PROXY_10808_ERROR" && err.status === 502
+      );
+      assert.deepEqual(resetReceived, ["断流前分片"]);
+    } finally {
+      await proxy.close();
+      await new Promise((r) => tlsServer.close(() => r()));
+    }
+  });
+});
+
+describe("M02 TurnDeltaTracker incremental diffing, SSE triplet contract & concurrency isolation", () => {
+  it("computes exact deltaText and deltaThinking without resending full text, handles surrogate-safe revisions, and preserves partial output on stop", () => {
+    const tracker = new TurnDeltaTracker();
+    const ctx = { userId: "u-100", cid: "cid-100", requestId: "req-100" };
+
+    // Tick 1: thinking starts
+    const d1 = tracker.push({
+      thinking: { text: "步骤一：", durationSec: 1.2, isThinking: true },
+      markdown: "",
+    });
+    assert.equal(d1.hasChanges, true);
+    assert.equal(d1.deltaThinking, "步骤一：");
+    assert.equal(d1.deltaText, "");
+    const e1 = tracker.toSseEvents(d1, ctx);
+    assert.equal(e1.length, 1);
+    assert.equal(e1[0].event, "thinking");
+    assert.equal(e1[0].data.userId, "u-100");
+    assert.equal(e1[0].data.cid, "cid-100");
+    assert.equal(e1[0].data.requestId, "req-100");
+
+    // Tick 2: thinking appends + answer starts
+    const d2 = tracker.push({
+      thinking: { text: "步骤一：完成推理。", durationSec: 3.4, isThinking: false },
+      markdown: "Hi 🚀a",
+      citations: [{ index: 1, title: "Doc", url: "https://example.com/1", domain: "example.com", snippet: "", faviconUrl: "" }],
+    });
+    assert.equal(d2.deltaThinking, "完成推理。", "Must ONLY send appended thinking delta");
+    assert.equal(d2.deltaText, "Hi 🚀a");
+    assert.equal(d2.textReset, false);
+    assert.equal(d2.citationsChanged, true);
+
+    // Tick 3: identical snapshot -> zero changes, zero events
+    const d3 = tracker.push({
+      thinking: { text: "步骤一：完成推理。", durationSec: 3.4, isThinking: false },
+      markdown: "Hi 🚀a",
+      citations: [{ index: 1, title: "Doc", url: "https://example.com/1", domain: "example.com", snippet: "", faviconUrl: "" }],
+    });
+    assert.equal(d3.hasChanges, false);
+    assert.deepEqual(tracker.toSseEvents(d3, ctx), []);
+
+    // Tick 4: non-prefix revision across UTF-16 surrogate pair boundary ("Hi 🚀a" -> "Hi 🛸a")
+    const d4 = tracker.push({
+      markdown: "Hi 🛸a",
+      canvases: [{ canvasId: "c1", title: "App", language: "html", kind: "html", content: "<h1>v1</h1>", isInteractive: true, openable: true }],
+    });
+    assert.equal(d4.textReset, true);
+    assert.equal(d4.replaceFrom, 3, "Must NOT split UTF-16 high/low surrogate pair at index 4");
+    assert.equal(d4.deltaText, "🛸a");
+    assert.equal(d4.canvasesChanged, true);
+
+    // Tick 5: live canvas update to same canvasId triggers updatedCanvases
+    const d5 = tracker.push({
+      markdown: "Hi 🛸a!",
+      canvases: [{ canvasId: "c1", title: "App", language: "html", kind: "html", content: "<h1>v2</h1>", isInteractive: true, openable: true }],
+    });
+    assert.equal(d5.textReset, false);
+    assert.equal(d5.deltaText, "!");
+    assert.equal(d5.canvasesChanged, true);
+    assert.equal(d5.updatedCanvases[0].content, "<h1>v2</h1>");
+
+    const e5 = tracker.toSseEvents(d5, ctx);
+    assert.deepEqual(
+      e5.map((e) => e.event),
+      ["delta", "canvas"]
+    );
+    for (const ev of e5) {
+      assert.equal(ev.data.userId, "u-100");
+      assert.equal(ev.data.cid, "cid-100");
+      assert.equal(ev.data.requestId, "req-100");
+    }
+
+    // Finalize with stopped: true preserves all partial content
+    const doneEv = tracker.finalize({ ...ctx, stopped: true });
+    assert.equal(doneEv.event, "done");
+    assert.equal(doneEv.data.stopped, true);
+    assert.equal(doneEv.data.userId, "u-100");
+    assert.equal(doneEv.data.cid, "cid-100");
+    assert.equal(doneEv.data.requestId, "req-100");
+    assert.equal(doneEv.data.turn.markdown, "Hi 🛸a!");
+    assert.equal(doneEv.data.turn.thinking.text, "步骤一：完成推理。");
+    assert.equal(doneEv.data.turn.canvases[0].content, "<h1>v2</h1>");
+  });
+
+  it("isolates concurrent TurnDeltaTracker instances across interleaved users with zero leakage", () => {
+    const tA = new TurnDeltaTracker();
+    const tB = new TurnDeltaTracker();
+
+    const a1 = tA.push({ markdown: "Alice-1", cid: "cid-A" });
+    const b1 = tB.push({ markdown: "Bob-1", cid: "cid-B" });
+    const a2 = tA.push({ markdown: "Alice-1-2" });
+    const b2 = tB.push({ markdown: "Bob-1-2" });
+
+    assert.equal(a1.deltaText, "Alice-1");
+    assert.equal(b1.deltaText, "Bob-1");
+    assert.equal(a2.deltaText, "-2");
+    assert.equal(b2.deltaText, "-2");
+    assert.equal(tA.getSnapshot().markdown, "Alice-1-2");
+    assert.equal(tB.getSnapshot().markdown, "Bob-1-2");
+    assert.equal(tA.getSnapshot().meta.cid, "cid-A");
+    assert.equal(tB.getSnapshot().meta.cid, "cid-B");
+  });
+
+  it("emits progressive media metadata updates in-place by mediaId without duplicating items or re-emitting on identical snapshots", () => {
+    const tracker = new TurnDeltaTracker();
+    const ctx = { userId: "u-media", cid: "cid-media", requestId: "req-media" };
+
+    const mInitial = {
+      mediaId: "med_prog_1",
+      kind: "video",
+      streamUrl: "/api/gemini/media/tok-video-1",
+      posterUrl: "",
+      alt: "Demo clip",
+      width: 0,
+      height: 0,
+      aspectRatio: "",
+      durationSec: null,
+      mimeType: "video/mp4",
+      prompt: "Ocean waves",
+    };
+
+    const d1 = tracker.push({ media: [mInitial] });
+    assert.equal(d1.hasChanges, true);
+    assert.equal(d1.mediaChanged, true);
+    assert.equal(d1.newMedia.length, 1);
+    assert.equal(d1.media.length, 1);
+
+    const d2 = tracker.push({ media: [{ ...mInitial }] });
+    assert.equal(d2.hasChanges, false);
+    assert.equal(d2.mediaChanged, false);
+    assert.deepEqual(tracker.toSseEvents(d2, ctx), []);
+
+    const mCompleted = {
+      ...mInitial,
+      posterUrl: "/api/gemini/media/tok-poster-1",
+      width: 1920,
+      height: 1080,
+      aspectRatio: "16:9",
+      durationSec: 12.5,
+    };
+
+    const d3 = tracker.push({ media: [mCompleted] });
+    assert.equal(d3.hasChanges, true);
+    assert.equal(d3.mediaChanged, true);
+    assert.equal(d3.media.length, 1, "Updated mediaId must replace in-place without duplicating entries");
+    assert.equal(d3.newMedia.length, 1);
+    assert.equal(d3.newMedia[0].aspectRatio, "16:9");
+    assert.equal(d3.newMedia[0].posterUrl, "/api/gemini/media/tok-poster-1");
+    assert.equal(d3.newMedia[0].durationSec, 12.5);
+
+    const e3 = tracker.toSseEvents(d3, ctx);
+    assert.equal(e3.length, 1);
+    assert.equal(e3[0].event, "media");
+    assert.equal(e3[0].data.userId, "u-media");
+    assert.equal(e3[0].data.cid, "cid-media");
+    assert.equal(e3[0].data.requestId, "req-media");
+    assert.equal(e3[0].data.media.length, 1);
+    assert.equal(e3[0].data.media[0].aspectRatio, "16:9");
+
+    const d4 = tracker.push({ media: [{ ...mCompleted }] });
+    assert.equal(d4.hasChanges, false);
+    assert.deepEqual(tracker.toSseEvents(d4, ctx), []);
+  });
+});

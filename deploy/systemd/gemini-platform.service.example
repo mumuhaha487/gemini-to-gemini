@@ -1,0 +1,36 @@
+# 示例 systemd 服务：Gemini-to-Gemini 平台主进程（原生 Chrome + X11 模式）
+# 使用前请将 User / Group / WorkingDirectory / ExecStart 路径按实际部署目录修改，并复制到：
+#   /etc/systemd/system/gemini-platform.service
+#
+# 注意：
+# - 默认使用宿主机原始网络环境（不强制代理）；如需走代理，可在此设置 DEFAULT_PROXY
+#   或直接在 Web 管理控制台热配置。
+# - 如需指定首次初始化管理员密码，可添加：Environment="ADMIN_INIT_PASSWORD=你的强密码"
+[Unit]
+Description=Gemini-to-Gemini Self-Hosted Multi-User Platform
+After=network-online.target gemini-xvfb.service
+Wants=network-online.target gemini-xvfb.service
+
+[Service]
+Type=simple
+User=gemini
+Group=gemini
+WorkingDirectory=/opt/gemini-to-gemini
+Environment=NODE_ENV=production
+Environment=PORT=18848
+Environment=HOST=::
+Environment=DATA_DIR=/opt/gemini-to-gemini/data
+Environment=CHROME_NATIVE_X11=1
+Environment=DISPLAY=:77
+Environment=CHROME_EXECUTABLE_PATH=/usr/bin/google-chrome-stable
+Environment=LOCAL_TEXT_CACHE=1
+Environment=SLOT_MAX_CONCURRENT_TABS=6
+# 如需在启动时指定默认代理，取消下一行注释并替换为实际地址（留空则默认直连本机网络）：
+# Environment=DEFAULT_PROXY=http://127.0.0.1:7890
+ExecStart=/usr/bin/node --max-http-header-size=131072 /opt/gemini-to-gemini/server/src/server.mjs
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

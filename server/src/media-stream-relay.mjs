@@ -1,0 +1,501 @@
+import { pipeline } from "node:stream/promises";
+import { getConfig } from "./db.mjs";
+import { normalizeProxyUrl, proxyStreamRequest } from "./proxy-net.mjs";
+import {
+  DEFAULT_LOCAL_PROXY_URL,
+  RELAY_ERROR_CODES,
+  createRelayError,
+  isAllowedGoogleUrl,
+  isSameGoogleSite,
+  sanitizeMediaFilename,
+  sanitizeMimeType,
+  verifyMediaToken,
+} from "./relay-provider.mjs";
+
+/**
+ * Zero-buffering, zero-disk, zero-queue streaming media relay (M01):
+ * - Serves GET/HEAD /api/gemini/media/:token and legacy GET/HEAD /api/gemini/images/:imgId/png.
+ * - Runs completely independently of per-slot serialized FIFO queues (never calls slot.enqueue()).
+ * - Strictly enforces AES-256-GCM token validity, 15m TTL (410 MEDIA_TOKEN_EXPIRED),
+ *   user ownership (req.user.id === payload.u -> 403 FORBIDDEN), and Google HTTPS allowlist.
+ * - Streams upstream responses directly via proxy-net.mjs proxyStreamRequest over local 10808,
+ *   preserving Range, Content-Range, Accept-Ranges, Content-Length, Content-Type, ETag, and HEAD metadata.
+ * - Always sets Cache-Control: private, no-store and X-Content-Type-Options: nosniff,
+ *   supports ?download=1 Content-Disposition: attachment, and aborts upstream immediately on client close.
+ */
+
+const PASSTHROUGH_REQUEST_HEADERS = Object.freeze([
+  "range",
+  "if-range",
+  "if-none-match",
+  "if-modified-since",
+  "accept",
+]);
+
+const PASSTHROUGH_RESPONSE_HEADERS = Object.freeze([
+  "content-type",
+  "content-length",
+  "content-range",
+  "accept-ranges",
+  "etag",
+  "last-modified",
+]);
+
+const STREAMABLE_UPSTREAM_STATUSES = new Set([200, 206, 304, 416]);
+
+const ERROR_DEFAULT_STATUS = Object.freeze({
+  PROXY_10808_ERROR: 502,
+  SLOT_AUTH_EXPIRED: 401,
+  MEDIA_TOKEN_EXPIRED: 410,
+  UPSTREAM_TIMEOUT: 504,
+  UPSTREAM_BUSY: 503,
+  UNSUPPORTED_FILE: 400,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+});
+
+const defaultConfigStore = Object.freeze({
+  getConfig,
+});
+
+function setSecurityHeaders(res) {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+}
+
+function sendJsonError(req, res, status, code, message) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  setSecurityHeaders(res);
+  res.statusCode = status;
+  if (String(req.method || "GET").toUpperCase() === "HEAD") {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end();
+    return;
+  }
+  if (typeof res.json === "function") {
+    res.status(status).json({ ok: false, code, error: message });
+    return;
+  }
+  const body = JSON.stringify({ ok: false, code, error: message });
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(Buffer.byteLength(body, "utf8")));
+  res.end(body);
+}
+
+function isAbortLikeError(err) {
+  return Boolean(
+    err &&
+      (err.name === "AbortError" ||
+        err.code === "ABORT_ERR" ||
+        err.code === "ERR_STREAM_PREMATURE_CLOSE" ||
+        err.code === "ERR_STREAM_DESTROYED")
+  );
+}
+
+export function buildContentDisposition(filename, { attachment = true } = {}) {
+  const safe = sanitizeMediaFilename(filename, "media.bin");
+  const asciiFallback = safe.replace(/[^\x20-\x7E]/g, "_").replace(/["\\;]/g, "_").trim() || "media.bin";
+  const encoded = encodeURIComponent(safe).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const disposition = attachment ? "attachment" : "inline";
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
+export function classifyMediaUpstreamError(err) {
+  if (err && typeof err.code === "string" && RELAY_ERROR_CODES.includes(err.code)) {
+    return {
+      status: Number.isInteger(err.status) ? err.status : ERROR_DEFAULT_STATUS[err.code] || 502,
+      code: err.code,
+      message: err.message || "媒体加载失败",
+    };
+  }
+  if (err?.code === "ERR_REDIRECT_BLOCKED") {
+    return {
+      status: 403,
+      code: "FORBIDDEN",
+      message: "安全策略拦截：上游跳转目标不在允许的 Google HTTPS 白名单内",
+    };
+  }
+  if (err?.code === "ERR_TOO_MANY_REDIRECTS") {
+    return {
+      status: 502,
+      code: "PROXY_10808_ERROR",
+      message: "上游媒体重定向次数过多",
+    };
+  }
+  if (err?.code === "ETIMEDOUT" || /timed?\s*out/i.test(String(err?.message || ""))) {
+    return {
+      status: 504,
+      code: "UPSTREAM_TIMEOUT",
+      message: "本次响应超时，点击即可原地重试",
+    };
+  }
+  if (isAbortLikeError(err)) {
+    return {
+      status: 499,
+      code: "UPSTREAM_TIMEOUT",
+      message: "请求已取消",
+    };
+  }
+  return {
+    status: 502,
+    code: "PROXY_10808_ERROR",
+    message: "本机 10808 中转通道连接异常，请管理员检查代理服务",
+  };
+}
+
+function getHeaderSingle(headers, name) {
+  const val = headers?.[name];
+  if (Array.isArray(val)) return val[0];
+  return val;
+}
+
+function isDownloadRequested(req) {
+  const raw = req?.query?.download;
+  if (raw === "1" || raw === "true" || raw === 1 || raw === true) return true;
+  if (typeof req?.url === "string" && req.url.includes("?")) {
+    try {
+      const qs = new URL(req.url, "http://localhost").searchParams;
+      const v = qs.get("download");
+      return v === "1" || v === "true";
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function createMediaStreamRelay({
+  getSlotContext,
+  getSecretHex = null,
+  getDefaultProxyUrl = null,
+  resolveLegacyImage = null,
+  streamRequest = proxyStreamRequest,
+  upstreamTimeoutMs = 30000,
+  maxRedirects = 5,
+  store = defaultConfigStore,
+} = {}) {
+  if (typeof getSlotContext !== "function") {
+    throw new TypeError("createMediaStreamRelay requires a getSlotContext(slotId, req) function");
+  }
+
+  function resolveVerificationOptions() {
+    if (typeof getSecretHex === "function") {
+      return { secretHex: getSecretHex(), store };
+    }
+    return { store };
+  }
+
+  async function streamMediaToResponse(req, res, payload) {
+    setSecurityHeaders(res);
+
+    const method = String(req.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      sendJsonError(req, res, 405, "FORBIDDEN", "仅支持 GET 与 HEAD 媒体流式请求");
+      return;
+    }
+
+    const reqUserId = String(req.user?.id ?? "").trim();
+    if (!reqUserId || reqUserId !== String(payload?.u ?? "").trim()) {
+      sendJsonError(req, res, 403, "FORBIDDEN", "无权访问其他用户的媒体资源");
+      return;
+    }
+
+    const payloadSlotId = String(payload?.s ?? "").trim();
+    if (!payloadSlotId) {
+      sendJsonError(req, res, 403, "FORBIDDEN", "媒体令牌缺少有效的槽位绑定");
+      return;
+    }
+    if (req.user?.role !== "admin" && req.user?.slotId && String(req.user.slotId).trim() !== payloadSlotId) {
+      sendJsonError(req, res, 403, "FORBIDDEN", "无权跨槽位访问媒体资源");
+      return;
+    }
+
+    const targetUrl = String(payload?.url ?? "").trim();
+    if (!isAllowedGoogleUrl(targetUrl)) {
+      sendJsonError(req, res, 403, "FORBIDDEN", "安全策略拦截：媒体地址不在受信任 Google HTTPS 白名单内");
+      return;
+    }
+
+    if (req.destroyed || res.destroyed || res.writableEnded) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let upstream = null;
+    let clientClosed = false;
+
+    const abortUpstream = () => {
+      if (clientClosed) return;
+      clientClosed = true;
+      if (!controller.signal.aborted) {
+        controller.abort(new Error("CLIENT_DISCONNECTED"));
+      }
+      if (upstream) {
+        try {
+          upstream.abort();
+        } catch {}
+      }
+    };
+
+    const onReqAborted = () => abortUpstream();
+    const onReqClose = () => {
+      if (!req.complete) abortUpstream();
+    };
+    const onResClose = () => {
+      if (!res.writableEnded) abortUpstream();
+    };
+
+    req.once("aborted", onReqAborted);
+    req.once("close", onReqClose);
+    res.once("close", onResClose);
+
+    const cleanupListeners = () => {
+      req.off("aborted", onReqAborted);
+      req.off("close", onReqClose);
+      res.off("close", onResClose);
+    };
+
+    try {
+      // Strictly concurrent read-only slot lookup: NEVER call slotCtx.enqueue().
+      const slotCtx = await getSlotContext(payloadSlotId, req);
+      if (!slotCtx) {
+        sendJsonError(req, res, 404, "NOT_FOUND", "未找到对应的账号槽位");
+        return;
+      }
+      if (clientClosed || res.destroyed || res.writableEnded) return;
+
+      const rawProxy =
+        (typeof slotCtx.getProxyUrl === "function" ? slotCtx.getProxyUrl() : "") ||
+        (typeof getDefaultProxyUrl === "function" ? getDefaultProxyUrl() : "") ||
+        store.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL);
+      const effectiveProxy = normalizeProxyUrl(rawProxy || DEFAULT_LOCAL_PROXY_URL);
+
+      const cookieHeader =
+        typeof slotCtx.getGoogleCookieHeader === "function"
+          ? String((await slotCtx.getGoogleCookieHeader(targetUrl)) || "")
+          : "";
+      if (clientClosed || res.destroyed || res.writableEnded) return;
+
+      const forwardHeaders = {
+        referer: "https://gemini.google.com/",
+      };
+      if (cookieHeader) {
+        forwardHeaders.cookie = cookieHeader;
+      }
+      for (const name of PASSTHROUGH_REQUEST_HEADERS) {
+        const val = getHeaderSingle(req.headers, name);
+        if (typeof val === "string" && val.trim() && !/[\r\n]/.test(val)) {
+          forwardHeaders[name] = val.trim();
+        }
+      }
+
+      upstream = await streamRequest(
+        targetUrl,
+        {
+          method,
+          headers: forwardHeaders,
+          timeoutMs: upstreamTimeoutMs,
+          maxRedirects,
+          isAllowedRedirectHost: (_nextHost, nextUrl) => isAllowedGoogleUrl(nextUrl.toString()),
+          isSameSiteHost: (curHost, nextHost) => isSameGoogleSite(curHost, nextHost),
+          signal: controller.signal,
+        },
+        effectiveProxy
+      );
+
+      if (clientClosed || res.destroyed || res.writableEnded) {
+        upstream.abort();
+        return;
+      }
+
+      const upStatus = Number(upstream.status || 0);
+      const upContentType = String(getHeaderSingle(upstream.headers, "content-type") || "").toLowerCase();
+
+      if (upStatus === 401 || (upStatus === 200 && upContentType.includes("text/html"))) {
+        upstream.abort();
+        sendJsonError(req, res, 401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+        return;
+      }
+      if (upStatus === 403) {
+        upstream.abort();
+        sendJsonError(req, res, 403, "FORBIDDEN", "上游拒绝访问该媒体资源");
+        return;
+      }
+      if (upStatus === 404) {
+        upstream.abort();
+        sendJsonError(req, res, 404, "NOT_FOUND", "媒体资源不存在或已被移除");
+        return;
+      }
+      if (upStatus === 410) {
+        upstream.abort();
+        sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "媒体链接已过期，正在为你重新拉取…");
+        return;
+      }
+      if (upStatus === 429 || upStatus === 503) {
+        upstream.abort();
+        sendJsonError(req, res, 503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试");
+        return;
+      }
+      if (!STREAMABLE_UPSTREAM_STATUSES.has(upStatus)) {
+        upstream.abort();
+        sendJsonError(req, res, 502, "PROXY_10808_ERROR", `上游媒体返回异常状态 (HTTP ${upStatus})`);
+        return;
+      }
+
+      res.statusCode = upStatus;
+      setSecurityHeaders(res);
+
+      for (const name of PASSTHROUGH_RESPONSE_HEADERS) {
+        const val = getHeaderSingle(upstream.headers, name);
+        if (val !== undefined && val !== null && String(val).trim() !== "") {
+          res.setHeader(name, String(val));
+        }
+      }
+      if (!res.getHeader("content-type") && upStatus !== 304) {
+        res.setHeader("Content-Type", sanitizeMimeType(payload.ct, "application/octet-stream"));
+      }
+      if (isDownloadRequested(req)) {
+        res.setHeader("Content-Disposition", buildContentDisposition(payload.fn, { attachment: true }));
+      }
+
+      if (method === "HEAD" || upStatus === 304) {
+        upstream.abort();
+        res.end();
+        return;
+      }
+
+      if (typeof res.flushHeaders === "function") {
+        res.flushHeaders();
+      }
+
+      await pipeline(upstream.stream, res);
+    } catch (err) {
+      if (upstream) {
+        try {
+          upstream.abort();
+        } catch {}
+      }
+      if (clientClosed || isAbortLikeError(err)) {
+        if (res.headersSent && !res.destroyed && !res.writableEnded) {
+          try {
+            res.destroy();
+          } catch {}
+        }
+        return;
+      }
+      const mapped = classifyMediaUpstreamError(err);
+      if (!res.headersSent) {
+        sendJsonError(req, res, mapped.status, mapped.code, mapped.message);
+      } else if (!res.destroyed && !res.writableEnded) {
+        try {
+          res.destroy();
+        } catch {}
+      }
+    } finally {
+      cleanupListeners();
+    }
+  }
+
+  async function handleMediaRequest(req, res) {
+    setSecurityHeaders(res);
+    const token = String(req.params?.token ?? "").trim();
+    if (!token) {
+      sendJsonError(req, res, 403, "FORBIDDEN", "缺少媒体访问令牌");
+      return;
+    }
+
+    let payload;
+    try {
+      payload = verifyMediaToken(token, resolveVerificationOptions());
+    } catch (err) {
+      const mapped = classifyMediaUpstreamError(err);
+      sendJsonError(req, res, mapped.status, mapped.code, mapped.message);
+      return;
+    }
+
+    await streamMediaToResponse(req, res, payload);
+  }
+
+  async function handleLegacyImageRequest(req, res) {
+    setSecurityHeaders(res);
+    const reqUserId = String(req.user?.id ?? "").trim();
+    if (!reqUserId) {
+      sendJsonError(req, res, 403, "FORBIDDEN", "未鉴权的媒体访问请求");
+      return;
+    }
+
+    const imgId = String(req.params?.imgId ?? "").trim();
+    if (!imgId) {
+      sendJsonError(req, res, 404, "NOT_FOUND", "无效的图片标识");
+      return;
+    }
+
+    let payload = null;
+    try {
+      if (typeof resolveLegacyImage === "function") {
+        const resolved = await resolveLegacyImage(imgId, req);
+        if (typeof resolved === "string" && resolved.trim()) {
+          payload = verifyMediaToken(resolved.trim(), resolveVerificationOptions());
+        } else if (resolved && typeof resolved === "object") {
+          if (typeof resolved.token === "string" && resolved.token.trim()) {
+            payload = verifyMediaToken(resolved.token.trim(), resolveVerificationOptions());
+          } else if (typeof resolved.url === "string" && resolved.url.trim()) {
+            const ownerUserId = String(resolved.u ?? resolved.userId ?? reqUserId).trim();
+            const ownerSlotId = String(resolved.s ?? resolved.slotId ?? req.user?.slotId ?? "").trim();
+            if (!ownerSlotId) {
+              throw createRelayError(403, "FORBIDDEN", "图片资源缺少有效的槽位绑定");
+            }
+            if (!isAllowedGoogleUrl(resolved.url)) {
+              throw createRelayError(403, "FORBIDDEN", "安全策略拦截：图片地址不在受信任 Google HTTPS 白名单内");
+            }
+            payload = {
+              u: ownerUserId,
+              s: ownerSlotId,
+              url: resolved.url.trim(),
+              k: "image",
+              fn: sanitizeMediaFilename(resolved.fn ?? resolved.filename, "gemini-image.bin"),
+              ct: sanitizeMimeType(resolved.ct ?? resolved.mimeType, "image/png"),
+              exp: Date.now() + 60_000,
+            };
+          }
+        }
+      }
+
+      if (!payload) {
+        try {
+          payload = verifyMediaToken(imgId, resolveVerificationOptions());
+        } catch (tokenErr) {
+          if (tokenErr?.code === "MEDIA_TOKEN_EXPIRED") {
+            throw tokenErr;
+          }
+          payload = null;
+        }
+      }
+    } catch (err) {
+      const mapped = classifyMediaUpstreamError(err);
+      sendJsonError(req, res, mapped.status, mapped.code, mapped.message);
+      return;
+    }
+
+    if (!payload) {
+      sendJsonError(req, res, 404, "NOT_FOUND", "未找到对应的图片资源，请刷新对话后重试");
+      return;
+    }
+
+    await streamMediaToResponse(req, res, payload);
+  }
+
+  function registerMediaRoutes(app, ...middlewares) {
+    app.get("/api/gemini/media/:token", ...middlewares, handleMediaRequest);
+    app.head("/api/gemini/media/:token", ...middlewares, handleMediaRequest);
+    app.get("/api/gemini/images/:imgId/png", ...middlewares, handleLegacyImageRequest);
+    app.head("/api/gemini/images/:imgId/png", ...middlewares, handleLegacyImageRequest);
+  }
+
+  return {
+    streamMediaToResponse,
+    handleMediaRequest,
+    handleLegacyImageRequest,
+    registerMediaRoutes,
+  };
+}

@@ -1,0 +1,1427 @@
+/* ==========================================================================
+   M11 Frontend-Composer: 流式上传输入栏、氛围光效、工具/模型弹窗、排队提示条与 Task 远程操控面板
+   严格基于 Luminous (lr26) 浅色/深色 CSS 令牌，服从既有 z-index 阶梯
+   ========================================================================== */
+
+/* ---------- 1. @property 氛围光效（Chat <-> Task 原地 60fps 平滑过渡） ---------- */
+@property --lm-glow-base {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgba(157, 210, 255, 0.62);
+}
+@property --lm-glow-mid {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgba(196, 228, 255, 0.36);
+}
+@property --lm-glow-edge {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgba(232, 244, 255, 0.08);
+}
+@property --lm-glow-x {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 54%;
+}
+@property --lm-glow-y {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 48%;
+}
+
+.lm-glow {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  --lm-glow-base: rgba(157, 210, 255, 0.62);
+  --lm-glow-mid: rgba(196, 228, 255, 0.36);
+  --lm-glow-edge: rgba(232, 244, 255, 0.08);
+  --lm-glow-x: 54%;
+  --lm-glow-y: 48%;
+  transition:
+    --lm-glow-base 650ms cubic-bezier(0.2, 0, 0, 1),
+    --lm-glow-mid 650ms cubic-bezier(0.2, 0, 0, 1),
+    --lm-glow-edge 650ms cubic-bezier(0.2, 0, 0, 1),
+    --lm-glow-x 650ms cubic-bezier(0.2, 0, 0, 1),
+    --lm-glow-y 650ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.lm-glow.mode-task {
+  --lm-glow-base: rgba(49, 134, 255, 0.44);
+  --lm-glow-mid: rgba(82, 89, 253, 0.34);
+  --lm-glow-edge: rgba(150, 157, 255, 0.12);
+  --lm-glow-x: 62%;
+  --lm-glow-y: 52%;
+}
+
+html.dark .lm-glow {
+  --lm-glow-base: rgba(66, 133, 244, 0.22);
+  --lm-glow-mid: rgba(120, 175, 255, 0.11);
+  --lm-glow-edge: rgba(66, 133, 244, 0.02);
+}
+
+html.dark .lm-glow.mode-task {
+  --lm-glow-base: rgba(49, 134, 255, 0.24);
+  --lm-glow-mid: rgba(82, 89, 253, 0.22);
+  --lm-glow-edge: rgba(150, 157, 255, 0.05);
+}
+
+.lm-glow::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  transform: translate(-50%, -50%);
+  width: min(1320px, 165%);
+  height: min(880px, 126%);
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse 48% 58% at var(--lm-glow-x) var(--lm-glow-y),
+    var(--lm-glow-base) 0%,
+    var(--lm-glow-mid) 44%,
+    var(--lm-glow-edge) 72%,
+    transparent 100%
+  );
+  filter: blur(48px);
+  transition: opacity 420ms ease, transform 650ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.lm-glow.mode-task::before {
+  transform: translate(-50%, -50%) scale(1.06);
+}
+
+.lm-glow.chat-active,
+.lm-glow.view-flat {
+  opacity: 0 !important;
+  visibility: hidden;
+}
+
+.lm-glow.chat-active::before,
+.lm-glow.chat-active::after,
+.lm-glow.view-flat::before,
+.lm-glow.view-flat::after {
+  opacity: 0 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lm-glow,
+  .lm-glow::before,
+  .gem-mode-seg-slider,
+  .gem-task-loading-ico .gem-spin-svg,
+  .gem-task-reconnect-ico .gem-spin-svg {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* ---------- 2. 排队提示条 ---------- */
+.gem-queue-banner {
+  width: min(660px, 100%);
+  margin: 0 auto 10px;
+  padding: 9px 14px 9px 16px;
+  border-radius: 9999px;
+  background: var(--surface-container, #f0f4f9);
+  border: 1px solid var(--outline-low, #e5e7eb);
+  color: var(--on-surface-variant, #444746);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+}
+
+.gem-queue-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.gem-queue-cancel-btn {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-variant, #d6d9dc);
+  background: var(--surface-bright, #ffffff);
+  color: var(--on-surface, #1f1f1f);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.gem-queue-cancel-btn:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.055));
+}
+
+/* ---------- 3. 输入栏胶囊、双模式滑块与三行图像创作模式 ---------- */
+.gem-composer-dock {
+  position: relative;
+  z-index: 6;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.gem-composer-hidden-input {
+  display: none !important;
+}
+
+.gem-composer-pill {
+  position: relative;
+  width: min(680px, 100%);
+  background: var(--composer-bg, #ffffff);
+  border-radius: 28px;
+  box-shadow: var(--composer-shadow, 0 0 16px rgba(0, 0, 0, 0.08), 0 0 2px rgba(0, 0, 0, 0.06));
+  padding: 8px 12px 8px 14px;
+  transition: box-shadow 200ms ease, border-radius 200ms ease;
+}
+
+.gem-composer-pill.is-multiline {
+  border-radius: 24px;
+}
+
+.gem-composer-pill.is-dragover {
+  box-shadow:
+    0 0 0 2px var(--primary, #0b57d0),
+    var(--composer-shadow, 0 0 16px rgba(0, 0, 0, 0.08));
+}
+
+.gem-composer-pill.is-image-mode {
+  width: min(680px, 100%);
+  border-radius: 26px;
+  padding: 12px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: var(--composer-shadow, 0 2px 14px rgba(0, 0, 0, 0.08), 0 0 2px rgba(0, 0, 0, 0.06));
+}
+
+.gem-composer-dock.has-messages .gem-composer-pill.is-image-mode {
+  width: min(680px, 100%);
+}
+
+.gem-images-tool-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.gem-composer-main-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.gem-composer-row-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gem-images-row-input {
+  display: flex;
+  width: 100%;
+  padding: 2px 4px;
+}
+
+.gem-images-mid-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gem-images-opt-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+  width: 100%;
+}
+
+.gem-images-tool-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px 0 10px;
+  border-radius: 9999px;
+  background: var(--surface-active-pill, rgba(0, 0, 0, 0.07));
+  color: var(--on-surface, #000000);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 140ms ease;
+}
+
+html.dark .gem-images-tool-pill {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.gem-images-tool-pill:hover {
+  background: rgba(0, 0, 0, 0.11);
+}
+
+.gem-images-tool-x {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: var(--surface-bright, #ffffff);
+  color: var(--on-surface, #000000);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.gem-images-tool-x svg {
+  width: 12px;
+  height: 12px;
+}
+
+.gem-images-opt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  width: 100%;
+  padding: 0 12px;
+  border-radius: 9999px;
+  background: var(--surface-bright, #ffffff);
+  border: 1px solid rgba(116, 119, 117, 0.18);
+  color: var(--on-surface, #000000);
+  font-size: 13px;
+  font-weight: 400;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.gem-images-opt-btn:hover,
+.gem-images-opt-btn.is-open {
+  background: var(--surface-hover, #edf2fc);
+}
+
+.gem-opt-ico,
+.gem-opt-caret {
+  display: inline-flex;
+  align-items: center;
+  color: var(--on-surface-variant, #444746);
+}
+
+.gem-tool-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 4px 8px;
+}
+
+.gem-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 9999px;
+  background: var(--primary-container, #d3e3fd);
+  color: var(--on-primary-container, #041e49);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.gem-tool-chip-ico {
+  display: inline-flex;
+  align-items: center;
+}
+
+.gem-tool-chip button {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+}
+
+.gem-tool-chip button:hover {
+  background: rgba(0, 0, 0, 0.08);
+}
+
+.gem-plus-btn {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface, #1f1f1f);
+  flex-shrink: 0;
+  transition: background 150ms ease, transform 180ms ease;
+}
+
+.gem-plus-btn:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.055));
+}
+
+.gem-plus-btn.is-open {
+  background: var(--surface-dim, #f2f0f0);
+}
+
+.gem-plus-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary, #0b57d0);
+}
+
+.gem-composer-ta {
+  flex: 1;
+  min-width: 0;
+  min-height: 36px;
+  max-height: 168px;
+  border: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  resize: none;
+  padding: 6px 4px;
+  font-size: 16px;
+  line-height: 24px;
+  overflow-y: auto;
+  color: var(--on-surface, #1f1f1f);
+  outline: none;
+}
+
+.gem-composer-ta.is-image-ta {
+  padding: 2px 4px;
+  min-height: 26px;
+  font-size: 15px;
+  line-height: 22px;
+}
+
+.gem-composer-ta::placeholder {
+  color: var(--on-surface-muted, #5f6368);
+  opacity: 1;
+}
+
+.gem-model-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--on-surface, #1f1f1f);
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background 150ms ease;
+}
+
+.gem-model-trigger:hover {
+  background: var(--surface-dim, #f2f0f0);
+}
+
+.gem-model-trigger.is-open {
+  background: var(--surface-active-pill, #e0e3e7);
+}
+
+.gem-model-tier {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--on-surface-muted, #5f6368);
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: var(--surface-container, #f0f4f9);
+}
+
+.gem-model-caret {
+  display: inline-flex;
+  align-items: center;
+  color: var(--on-surface-variant, #444746);
+}
+
+.gem-composer-action-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-surface-variant, #444746);
+  transition: background 180ms ease, color 150ms ease, transform 120ms ease;
+}
+
+.gem-composer-action-btn:hover:not(:disabled) {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.055));
+  color: var(--on-surface, #1f1f1f);
+}
+
+.gem-composer-action-btn.send-ready {
+  background: var(--primary, #0b57d0);
+  color: #ffffff;
+}
+
+.gem-composer-pill.is-task-mode .gem-composer-action-btn.send-ready {
+  background: linear-gradient(135deg, #3186ff 0%, #5259fd 100%);
+  color: #ffffff;
+}
+
+html.dark .gem-composer-action-btn.send-ready {
+  color: #062e6f;
+}
+
+html.dark .gem-composer-pill.is-task-mode .gem-composer-action-btn.send-ready {
+  color: #ffffff;
+}
+
+.gem-composer-action-btn.stop-ready {
+  background: var(--on-surface, #1f1f1f);
+  color: var(--surface, #faf9f9);
+}
+
+/* 对话 / 任务双模式滑块（1:1 复刻官网 .gem-segmented-button-row 300ms 滑动胶囊过渡） */
+.gem-mode-seg {
+  --gem-segment-count: 2;
+  --gem-active-index: 0;
+  --gem-segment-gap: 1px;
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gem-segment-gap);
+  align-items: center;
+  height: 40px;
+  padding: 2px;
+  border-radius: 9999px;
+  margin-top: 16px;
+  background: transparent !important;
+  isolation: isolate;
+}
+
+.gem-mode-seg-slider {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 9999px;
+  background: var(--seg-active-bg, #ffffff);
+  box-shadow: 0 0 10px rgba(0, 0, 0, 0.06);
+  transform: translate3d(0%, 0, 0);
+  transition: transform 300ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 300ms ease;
+  will-change: transform;
+  pointer-events: none;
+  z-index: 0;
+}
+
+html.dark .gem-mode-seg-slider {
+  background: #333537;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.gem-mode-seg[data-mode="task"] .gem-mode-seg-slider {
+  transform: translate3d(100%, 0, 0);
+}
+
+.gem-mode-seg-btn {
+  position: relative;
+  z-index: 1;
+  height: 36px;
+  min-width: 72px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--on-surface, #1f1f1f);
+  background: transparent !important;
+  box-shadow: none !important;
+  transition: color 220ms ease;
+}
+
+.gem-mode-seg-btn.active {
+  color: var(--on-surface-strong, #000000);
+  font-weight: 600;
+}
+
+/* ---------- 4. 流式上传进度与失败重试胶囊 ---------- */
+.gem-attach-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 4px 10px;
+}
+
+.gem-attach-capsule {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 196px;
+  max-width: 320px;
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: var(--surface-container, #f0f4f9);
+  border: 1px solid transparent;
+  color: var(--on-surface, #1f1f1f);
+  overflow: hidden;
+}
+
+.gem-attach-capsule.is-failed {
+  background: var(--red-bg, rgba(217, 48, 37, 0.08));
+  border-color: rgba(217, 48, 37, 0.28);
+  max-width: 100%;
+}
+
+html.dark .gem-attach-capsule.is-failed {
+  border-color: rgba(242, 139, 130, 0.36);
+}
+
+.gem-attach-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gem-attach-thumb {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.gem-attach-ico {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--surface-bright, #ffffff);
+  color: var(--on-surface-variant, #444746);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.gem-attach-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gem-attach-name {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gem-attach-sub {
+  font-size: 11.5px;
+  color: var(--on-surface-muted, #5f6368);
+  line-height: 1.3;
+}
+
+.gem-attach-error {
+  font-size: 12px;
+  color: var(--red, #d93025);
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.gem-attach-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.gem-attach-text-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-bright, #ffffff);
+  color: var(--on-surface, #1f1f1f);
+  border: 1px solid var(--outline-low, #e5e7eb);
+  white-space: nowrap;
+  transition: background 140ms ease;
+}
+
+.gem-attach-text-btn:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.055));
+}
+
+.gem-attach-text-btn.is-retry {
+  color: var(--primary, #0b57d0);
+  border-color: var(--primary-container, #d3e3fd);
+}
+
+.gem-attach-text-btn.is-cancel,
+.gem-attach-text-btn.is-remove {
+  color: var(--on-surface-variant, #444746);
+}
+
+.gem-attach-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant, #444746);
+}
+
+.gem-attach-icon-btn:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.055));
+  color: var(--on-surface, #1f1f1f);
+}
+
+.gem-attach-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 9999px;
+  background: rgba(11, 87, 208, 0.14);
+  overflow: hidden;
+}
+
+html.dark .gem-attach-progress-track {
+  background: rgba(168, 199, 250, 0.22);
+}
+
+.gem-attach-progress-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--primary, #0b57d0);
+  transition: width 120ms linear;
+}
+
+/* ---------- 5. + 文件工具弹窗与模型/思考深度弹窗 ---------- */
+.gem-composer-popover-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 78;
+  background: transparent;
+}
+
+.gem-composer-popover {
+  position: fixed;
+  z-index: 80;
+  min-width: 256px;
+  max-width: min(320px, calc(100vw - 24px));
+  max-height: min(72vh, 480px);
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 18px;
+  background: var(--menu-bg, #ffffff);
+  color: var(--on-surface, #1f1f1f);
+  box-shadow: var(--menu-shadow, 0 4px 24px rgba(0, 0, 0, 0.12));
+  border: 1px solid var(--outline-low, #e5e7eb);
+}
+
+.gem-popover-section-title {
+  padding: 6px 10px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--on-surface-muted, #5f6368);
+}
+
+.gem-popover-divider {
+  height: 1px;
+  margin: 6px 4px;
+  background: var(--outline-low, #e5e7eb);
+}
+
+.gem-popover-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  font-size: 13.5px;
+  color: var(--on-surface, #1f1f1f);
+  text-align: left;
+  transition: background 140ms ease;
+}
+
+.gem-popover-item:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.055));
+}
+
+.gem-popover-item.is-active {
+  background: var(--surface-active-pill, #f0f0f0);
+  color: var(--on-surface, #1f1f1f);
+}
+
+/* 1:1 复刻官网模型下拉菜单（无标题、无蓝底高亮、左侧对勾、灰色 New 胶囊、可折叠 Thinking level 子项） */
+.gem-composer-popover.gem-model-popover-official {
+  min-width: 248px;
+  max-width: min(304px, calc(100vw - 24px));
+  padding: 8px 6px;
+  border-radius: 20px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.gem-composer-popover.gem-plus-popover {
+  min-width: 212px;
+  padding: 8px 6px;
+  border-radius: 20px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.gem-popover-item.is-official-model-row {
+  gap: 10px;
+  padding: 10px 14px 10px 10px;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--on-surface, #1f1f1f);
+}
+
+.gem-popover-item.is-official-model-row:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.05));
+}
+
+.gem-popover-left-check {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--on-surface, #1f1f1f);
+}
+
+.gem-model-new-pill {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  background: #eceef0;
+  color: #1f1f1f;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+html.dark .gem-model-new-pill {
+  background: #333538;
+  color: #e3e3e3;
+}
+
+.gem-thinking-trigger {
+  gap: 10px;
+  padding: 10px 14px 10px 10px;
+  border-radius: 12px;
+}
+
+.gem-thinking-trigger.is-expanded {
+  background: #eaeaea;
+}
+
+html.dark .gem-thinking-trigger.is-expanded {
+  background: #333538;
+}
+
+.gem-thinking-caret {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant, #444746);
+  transition: transform 180ms ease;
+}
+
+.gem-thinking-trigger.is-expanded .gem-thinking-caret {
+  transform: rotate(180deg);
+}
+
+.gem-thinking-submenu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+}
+
+.gem-popover-subtools {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 12px;
+  margin-top: 2px;
+}
+
+.gem-plus-btn.is-open {
+  background: #eaeaea !important;
+  color: #1f1f1f;
+}
+
+html.dark .gem-plus-btn.is-open {
+  background: #333538 !important;
+  color: #e3e3e3;
+}
+
+.gem-model-trigger.is-open {
+  background: #eaeaea !important;
+}
+
+.gem-model-trigger.is-open .gem-model-caret {
+  transform: rotate(180deg);
+}
+
+.gem-model-caret {
+  transition: transform 160ms ease;
+}
+
+.gem-popover-ico {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.gem-popover-label {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.gem-popover-model-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gem-popover-sub {
+  font-size: 12px;
+  color: var(--on-surface-muted, #5f6368);
+}
+
+.gem-popover-item.is-active .gem-popover-sub {
+  color: var(--on-primary-container, #041e49);
+  opacity: 0.85;
+}
+
+.gem-popover-check {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--primary, #0b57d0);
+  flex-shrink: 0;
+}
+
+.gem-popover-thinking-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 4px 4px 2px;
+}
+
+.gem-popover-thinking-btn {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  background: var(--surface-container, #f0f4f9);
+  color: var(--on-surface-variant, #444746);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.gem-popover-thinking-btn:hover {
+  background: var(--surface-active-pill, #e0e3e7);
+  color: var(--on-surface, #1f1f1f);
+}
+
+.gem-popover-thinking-btn.is-active {
+  background: var(--primary, #0b57d0);
+  color: #ffffff;
+}
+
+html.dark .gem-popover-thinking-btn.is-active {
+  color: #062e6f;
+}
+
+/* ---------- 6. Task 可交互远程浏览器操控面板 ---------- */
+.gem-task-panel {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 18px 22px 18px 8px;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 40;
+}
+
+.gem-task-panel-backdrop {
+  display: none;
+}
+
+.gem-task-panel-card {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-height: 0;
+  background: var(--surface-bright, #ffffff);
+  border-radius: 26px;
+  border: 1px solid var(--outline-low, #e5e7eb);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.03);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+html.dark .gem-task-panel-card {
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+}
+
+.gem-task-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px 12px 20px;
+  border-bottom: 1px solid var(--outline-low, #e5e7eb);
+  flex-shrink: 0;
+}
+
+.gem-task-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gem-task-title-ico {
+  display: inline-flex;
+  color: var(--primary, #0b57d0);
+  flex-shrink: 0;
+}
+
+.gem-task-title-text {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--on-surface, #1f1f1f);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gem-task-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-container, #f0f4f9);
+  color: var(--on-surface-variant, #444746);
+  white-space: nowrap;
+}
+
+.gem-task-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--on-surface-muted, #5f6368);
+}
+
+.gem-task-status-badge.is-connected .gem-task-status-dot {
+  background: var(--green, #188038);
+}
+
+.gem-task-status-badge.is-takeover {
+  background: var(--primary-container, #d3e3fd);
+  color: var(--on-primary-container, #041e49);
+}
+
+.gem-task-status-badge.is-takeover .gem-task-status-dot {
+  background: var(--primary, #0b57d0);
+}
+
+.gem-task-status-badge.is-reconnecting .gem-task-status-dot,
+.gem-task-status-badge.is-paused .gem-task-status-dot,
+.gem-task-status-badge.is-connecting .gem-task-status-dot {
+  background: var(--amber, #e37400);
+}
+
+.gem-task-status-badge.is-error {
+  background: var(--red-bg, rgba(217, 48, 37, 0.08));
+  color: var(--red, #d93025);
+}
+
+.gem-task-status-badge.is-error .gem-task-status-dot {
+  background: var(--red, #d93025);
+}
+
+.gem-task-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.gem-task-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 9999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 150ms ease, opacity 150ms ease;
+}
+
+.gem-task-btn-ico {
+  display: inline-flex;
+  align-items: center;
+}
+
+.gem-task-btn-primary {
+  background: var(--primary, #0b57d0);
+  color: #ffffff;
+}
+
+html.dark .gem-task-btn-primary {
+  color: #062e6f;
+}
+
+.gem-task-btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.gem-task-btn-secondary {
+  background: var(--surface-container, #f0f4f9);
+  color: var(--on-surface, #1f1f1f);
+  border: 1px solid var(--outline-low, #e5e7eb);
+}
+
+.gem-task-btn-secondary:hover:not(:disabled) {
+  background: var(--surface-active-pill, #e0e3e7);
+}
+
+.gem-task-close-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--on-surface-variant, #444746);
+}
+
+.gem-task-close-btn:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.055));
+  color: var(--on-surface, #1f1f1f);
+}
+
+.gem-task-reconnect-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 7px 16px;
+  background: rgba(227, 116, 0, 0.1);
+  color: var(--amber, #e37400);
+  font-size: 12.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.gem-task-reconnect-ico {
+  display: inline-flex;
+}
+
+.gem-task-body {
+  flex: 1;
+  min-height: 0;
+  padding: 12px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--surface-low, #f8fafd);
+}
+
+.gem-task-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 16px;
+  border: 2px solid transparent;
+  overflow: hidden;
+  outline: none;
+  user-select: none;
+  cursor: default;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.gem-task-viewport.is-takeover {
+  border-color: var(--primary, #0b57d0);
+  box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.14);
+  cursor: crosshair;
+}
+
+html.dark .gem-task-viewport.is-takeover {
+  box-shadow: 0 0 0 3px rgba(168, 199, 250, 0.22);
+}
+
+.gem-task-frame-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+}
+
+.gem-task-ripple {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  margin-left: -12px;
+  margin-top: -12px;
+  border-radius: 50%;
+  border: 2px solid var(--primary, #0b57d0);
+  background: rgba(11, 87, 208, 0.22);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.3);
+}
+
+.gem-task-ripple.is-active {
+  animation: gemTaskRipple 360ms ease-out forwards;
+}
+
+@keyframes gemTaskRipple {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.6);
+  }
+}
+
+.gem-task-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: var(--on-surface-muted, #5f6368);
+  font-size: 13.5px;
+}
+
+.gem-task-empty p {
+  margin: 0;
+}
+
+.gem-task-loading-ico {
+  width: 36px;
+  height: 36px;
+  border-radius: 9999px;
+  background: var(--surface-container, #f0f4f9);
+  color: var(--primary, #0b57d0);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.gem-task-loading-ico .gem-spin-svg,
+.gem-task-reconnect-ico .gem-spin-svg {
+  animation: gemTaskSpin 900ms linear infinite;
+}
+
+@keyframes gemTaskSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.gem-task-empty.is-error p {
+  color: var(--red, #d93025);
+  margin: 0;
+}
+
+.gem-task-caption {
+  padding: 10px 20px 14px;
+  border-top: 1px solid var(--outline-low, #e5e7eb);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--on-surface-muted, #5f6368);
+  flex-shrink: 0;
+}
+
+.gem-task-caption-err {
+  color: var(--red, #d93025);
+}
+
+.gem-task-inline-retry {
+  color: var(--primary, #0b57d0);
+  font-weight: 500;
+  text-decoration: underline;
+}
+
+/* ---------- 7. 移动端（<= 959px）适配 ---------- */
+@media (max-width: 959px) {
+  .gem-composer-pill {
+    width: 100%;
+    border-radius: 26px;
+    box-shadow: var(--composer-mobile-shadow, 0 0 20px rgba(0, 0, 0, 0.05));
+  }
+
+  .gem-queue-banner {
+    width: 100%;
+    border-radius: 16px;
+    padding: 8px 12px;
+  }
+
+  .gem-task-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 52;
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .gem-task-panel-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 48;
+    background: var(--scrim, rgba(19, 19, 20, 0.4));
+  }
+
+  .gem-task-panel-card {
+    z-index: 52;
+    border-radius: 22px;
+  }
+
+  .gem-task-hdr {
+    flex-wrap: wrap;
+    padding: 12px 14px;
+  }
+
+  .gem-task-controls {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
+/* ---------- 8. 手机端（<= 768px）输入胶囊与顶置 Chat|Task 双模式（1:1 复刻官网手机端） ---------- */
+@media (max-width: 768px) {
+  .lm-glow::before {
+    left: 58%;
+    top: 84%;
+    width: 178%;
+    height: 76%;
+    background: radial-gradient(
+      ellipse 72% 58% at var(--lm-glow-x) 64%,
+      var(--lm-glow-base) 0%,
+      var(--lm-glow-mid) 46%,
+      transparent 100%
+    );
+    filter: blur(38px);
+  }
+
+  .lm-glow::after {
+    opacity: 0;
+  }
+
+  .gem-mode-seg {
+    order: -1;
+    margin: 0 auto 14px !important;
+    background: transparent !important;
+  }
+
+  .gem-composer-pill {
+    width: 100%;
+    min-height: 48px;
+    border-radius: 28px !important;
+    padding: 6px 10px !important;
+    border: none !important;
+    box-shadow: 0 2px 10px -2px rgba(0, 0, 0, 0.12), 0 0 1px rgba(0, 0, 0, 0.06) !important;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .gem-composer-pill.is-image-mode {
+    border-radius: 24px !important;
+    padding: 10px 12px !important;
+    gap: 6px !important;
+  }
+
+  .gem-composer-ta {
+    min-height: 28px;
+    padding: 4px 4px;
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .gem-plus-btn,
+  .gem-composer-action-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  html.dark .gem-composer-pill {
+    box-shadow: 0 4px 22px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08) !important;
+  }
+
+  .gem-composer-main-row {
+    align-items: center;
+    gap: 8px;
+  }
+
+  .gem-composer-main-row .gem-model-trigger,
+  .gem-images-mid-row .gem-model-trigger {
+    display: none !important;
+  }
+}

@@ -1,0 +1,17 @@
+# 示例 systemd 服务：为原生桌面 Chrome X11 模式提供独立虚拟显示缓冲 :77
+# 使用前请将 User / Group 替换为实际运行服务的非 root 普通用户，并复制到：
+#   /etc/systemd/system/gemini-xvfb.service
+[Unit]
+Description=Virtual X11 Framebuffer (:77) for Gemini-to-Gemini Native Chrome
+After=network.target
+
+[Service]
+Type=simple
+User=gemini
+Group=gemini
+ExecStart=/usr/bin/Xvfb :77 -screen 0 1280x800x24 -nolisten tcp -ac
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

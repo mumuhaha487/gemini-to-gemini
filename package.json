@@ -1,0 +1,21 @@
+{
+  "name": "gemini-to-gemini",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted 1:1 Google Gemini Web platform with multi-slot browser automation, per-user isolation, and zero-disk streaming media relay.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "install:web": "npm --prefix web install",
+    "install:server": "npm --prefix server install",
+    "install:all": "npm --prefix web install && npm --prefix server install",
+    "build": "npm --prefix web run build",
+    "start": "npm --prefix server run start",
+    "dev:web": "npm --prefix web run dev",
+    "test:web": "npm --prefix web test",
+    "test:server": "npm --prefix server test",
+    "test": "npm --prefix web test && npm --prefix server test"
+  }
+}

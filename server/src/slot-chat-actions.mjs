@@ -1,0 +1,6420 @@
+import crypto from "node:crypto";
+import { pipeline } from "node:stream/promises";
+import { proxyStreamRequest } from "./proxy-net.mjs";
+import {
+  DEFAULT_LOCAL_PROXY_URL,
+  RELAY_ERROR_CODES,
+  createRelayError,
+  isAllowedGoogleHost,
+  isAllowedGoogleUrl,
+  isSameGoogleSite,
+  sanitizeMediaFilename,
+  sanitizeMimeType,
+} from "./relay-provider.mjs";
+import {
+  MAX_CANVAS_CONTENT_BYTES,
+  BROWSER_TURN_EXTRACTOR_SCRIPT,
+  classifyCanvasArtifact,
+  createStableId,
+  normalizeExtractedTurn,
+  resolveInteractiveGenUiFrames,
+} from "./turn-extractor.mjs";
+import {
+  TurnDeltaTracker,
+  buildStreamGenerateRequest,
+  executeStreamGenerateRpc,
+  normalizeRpcTools,
+  normalizeThinkingLevel,
+} from "./stream-rpc-parser.mjs";
+import { x11SubmitPromptOnPage } from "./x11-native-input.mjs";
+
+/**
+ * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
+ * Response Style Modification, Upstream Feedback, Share Links, Canvas Sync/Export,
+ * and Deep Research Plan Approval.
+ *
+ * Strictly decoupled: communicates with slot lifecycle, queues, cookies, media signing,
+ * abort controllers, cache invalidation, and temporary session isolation solely through
+ * the injected SlotRuntimeContext alongside M01 and M02 primitives.
+ */
+
+export const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+export const MUTATION_FALLBACK_POLL_MS = 80;
+export const DEFAULT_CHAT_TIMEOUT_MS = 180_000;
+export const DEFAULT_TASK_TIMEOUT_MS = 600_000;
+
+export const VALID_CHAT_MODES = Object.freeze(["chat", "task"]);
+export const VALID_THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
+export const VALID_CHAT_TOOLS = Object.freeze([
+  "deep_research",
+  "canvas",
+  "image_gen",
+  "video_gen",
+  "music_gen",
+  "guided_learning",
+]);
+export const VALID_MODIFY_STYLES = Object.freeze([
+  "shorter",
+  "longer",
+  "simpler",
+  "casual",
+  "professional",
+]);
+export const VALID_FEEDBACK_RATINGS = Object.freeze(["up", "down", "none"]);
+export const VALID_SHARE_MODES = Object.freeze(["upstream_public", "internal_link"]);
+export const VALID_CANVAS_EXPORT_FORMATS = Object.freeze(["markdown", "html", "source", "document"]);
+export const VALID_RESEARCH_ACTIONS = Object.freeze(["start", "edit", "cancel"]);
+export const SHARE_VISIBILITY_LABELS = Object.freeze({
+  upstream_public: "公开链接任何人可查看",
+  internal_link: "站内登录成员可见",
+});
+export const CHAT_SSE_EVENTS = Object.freeze([
+  "queue",
+  "status",
+  "thinking",
+  "delta",
+  "citations",
+  "rich_cards",
+  "media",
+  "canvas",
+  "research_plan",
+  "done",
+  "error",
+]);
+
+const GEMINI_DEFAULT_ORIGIN = "https://gemini.google.com";
+const MAX_STOPPED_HISTORY = 512;
+const MUTATION_BRIDGE_FN = "__gemM04MutationSignal";
+const KNOWN_RELAY_CODES = new Set(RELAY_ERROR_CODES);
+
+const THINKING_LEVEL_MATCHERS = Object.freeze({
+  fast: ["fast", "low", "快速", "低"],
+  balanced: ["balanced", "medium", "均衡", "中"],
+  deep: ["deep", "high", "深度思考", "深度", "高"],
+});
+
+const TOOL_LABEL_MATCHERS = Object.freeze({
+  deep_research: ["deep_research", "deep research", "深度研究"],
+  canvas: ["canvas", "画布协作", "画布"],
+  image_gen: ["image_gen", "create image", "images", "生成图像"],
+  video_gen: ["video_gen", "create video", "video", "生成视频"],
+  music_gen: ["music_gen", "create music", "music", "生成音乐"],
+  guided_learning: ["guided_learning", "guided learning", "引导式学习"],
+});
+
+const MODIFY_STYLE_MATCHERS = Object.freeze({
+  shorter: ["shorter", "更简短", "简短"],
+  longer: ["longer", "更详细", "详细"],
+  simpler: ["simpler", "更简洁", "简洁"],
+  casual: ["more casual", "casual", "更通俗", "通俗", "轻松"],
+  professional: ["more professional", "professional", "更专业", "专业"],
+});
+
+const SOURCE_FORMAT_TABLE = Object.freeze({
+  javascript: { ext: "js", mime: "text/javascript; charset=utf-8" },
+  js: { ext: "js", mime: "text/javascript; charset=utf-8" },
+  mjs: { ext: "mjs", mime: "text/javascript; charset=utf-8" },
+  typescript: { ext: "ts", mime: "text/typescript; charset=utf-8" },
+  ts: { ext: "ts", mime: "text/typescript; charset=utf-8" },
+  jsx: { ext: "jsx", mime: "text/jsx; charset=utf-8" },
+  react: { ext: "jsx", mime: "text/jsx; charset=utf-8" },
+  tsx: { ext: "tsx", mime: "text/tsx; charset=utf-8" },
+  python: { ext: "py", mime: "text/x-python; charset=utf-8" },
+  py: { ext: "py", mime: "text/x-python; charset=utf-8" },
+  html: { ext: "html", mime: "text/html; charset=utf-8" },
+  genui: { ext: "html", mime: "text/html; charset=utf-8" },
+  chart: { ext: "html", mime: "text/html; charset=utf-8" },
+  svg: { ext: "svg", mime: "image/svg+xml; charset=utf-8" },
+  css: { ext: "css", mime: "text/css; charset=utf-8" },
+  json: { ext: "json", mime: "application/json; charset=utf-8" },
+  markdown: { ext: "md", mime: "text/markdown; charset=utf-8" },
+  md: { ext: "md", mime: "text/markdown; charset=utf-8" },
+  document: { ext: "md", mime: "text/markdown; charset=utf-8" },
+  bash: { ext: "sh", mime: "text/x-shellscript; charset=utf-8" },
+  sh: { ext: "sh", mime: "text/x-shellscript; charset=utf-8" },
+  sql: { ext: "sql", mime: "application/sql; charset=utf-8" },
+  go: { ext: "go", mime: "text/x-go; charset=utf-8" },
+  rust: { ext: "rs", mime: "text/x-rustsrc; charset=utf-8" },
+  rs: { ext: "rs", mime: "text/x-rustsrc; charset=utf-8" },
+  java: { ext: "java", mime: "text/x-java-source; charset=utf-8" },
+  cpp: { ext: "cpp", mime: "text/x-c++src; charset=utf-8" },
+  c: { ext: "c", mime: "text/x-csrc; charset=utf-8" },
+  yaml: { ext: "yaml", mime: "text/yaml; charset=utf-8" },
+  yml: { ext: "yml", mime: "text/yaml; charset=utf-8" },
+  xml: { ext: "xml", mime: "application/xml; charset=utf-8" },
+});
+
+// Per-runtime and per-page WeakMaps: zero cross-slot global business state, automatic GC cleanup.
+const runtimeStates = new WeakMap();
+const pageMutationBridges = new WeakMap();
+
+function getRuntimeState(runtime) {
+  if (!runtime || typeof runtime !== "object") {
+    throw createRelayError(500, "PROXY_10808_ERROR", "槽位运行上下文不可用");
+  }
+  let state = runtimeStates.get(runtime);
+  if (!state) {
+    state = {
+      activeStreams: new Map(),
+      stopInFlight: new Map(),
+      stoppedRequestIds: new Set(),
+    };
+    runtimeStates.set(runtime, state);
+  }
+  return state;
+}
+
+function markStoppedRequestId(state, requestId) {
+  const id = String(requestId || "").trim();
+  if (!id) return;
+  if (state.stoppedRequestIds.has(id)) {
+    state.stoppedRequestIds.delete(id);
+  }
+  state.stoppedRequestIds.add(id);
+  while (state.stoppedRequestIds.size > MAX_STOPPED_HISTORY) {
+    const oldest = state.stoppedRequestIds.values().next().value;
+    state.stoppedRequestIds.delete(oldest);
+  }
+}
+
+function generateRequestId(prefix = "req") {
+  return `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
+}
+
+function normalizeCid(raw) {
+  return String(raw ?? "").trim().replace(/^c_/, "");
+}
+
+function createAbortError(reason) {
+  if (reason instanceof Error && (reason.name === "AbortError" || reason.code === "ABORT_ERR")) {
+    return reason;
+  }
+  const err = new Error(typeof reason === "string" && reason ? reason : "The operation was aborted");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function isAbortError(err) {
+  return Boolean(err && (err.name === "AbortError" || err.code === "ABORT_ERR"));
+}
+
+function normalizeActionError(
+  err,
+  fallbackStatus = 502,
+  fallbackCode = "UPSTREAM_BUSY",
+  fallbackMessage = "上游服务暂时不可用，请稍后重试"
+) {
+  if (err && typeof err === "object" && KNOWN_RELAY_CODES.has(err.code) && Number.isInteger(err.status)) {
+    return err;
+  }
+  const msg = String(err?.message || "");
+  if (/timeout|timed out|超时/i.test(msg)) {
+    return createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试", err);
+  }
+  if (/auth|login|sign.?in|登录|SNlM0e|401/i.test(msg)) {
+    return createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证", err);
+  }
+  if (/busy|429|503|锁定|接管/i.test(msg)) {
+    return createRelayError(503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试", err);
+  }
+  if (/not found|未找到|未能定位|不存在|404/i.test(msg)) {
+    return createRelayError(404, "NOT_FOUND", msg || "未找到目标内容", err);
+  }
+  if (/proxy|socks|10808|ECONNREFUSED|ECONNRESET|ENOTFOUND|EPIPE|sorry/i.test(msg)) {
+    return createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err);
+  }
+  return createRelayError(fallbackStatus, fallbackCode, msg || fallbackMessage, err);
+}
+
+function isPageClosed(page) {
+  if (!page) return true;
+  if (typeof page.isClosed === "function") {
+    try {
+      return Boolean(page.isClosed());
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createLinkedController(externalSignal) {
+  const controller = new AbortController();
+  let onExternalAbort = null;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else if (typeof externalSignal.addEventListener === "function") {
+      onExternalAbort = () => {
+        if (!controller.signal.aborted) {
+          controller.abort(externalSignal.reason);
+        }
+      };
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  return {
+    controller,
+    cleanup() {
+      if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === "function") {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+        onExternalAbort = null;
+      }
+    },
+  };
+}
+
+function assertNonEmptyCid(cid) {
+  const clean = normalizeCid(cid);
+  if (!clean) {
+    throw createRelayError(400, "FORBIDDEN", "缺少有效的会话标识 cid");
+  }
+  return clean;
+}
+
+function assertNonNegativeInteger(value, fieldName) {
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 0) {
+    throw createRelayError(400, "FORBIDDEN", `参数 ${fieldName} 必须为非负整数`);
+  }
+  return num;
+}
+
+function assertRuntimeAvailable(runtime, { cid = "", userId = "", requiresPageNavigation = true } = {}) {
+  if (!runtime || typeof runtime !== "object") {
+    throw createRelayError(500, "PROXY_10808_ERROR", "槽位运行上下文不可用");
+  }
+  if (typeof runtime.isLoginLocked === "function" && runtime.isLoginLocked()) {
+    throw createRelayError(503, "UPSTREAM_BUSY", "当前账号槽位正在执行远程登录验证，请稍后再试");
+  }
+  if (requiresPageNavigation && typeof runtime.getTaskLease === "function") {
+    const lease = runtime.getTaskLease();
+    if (lease && typeof lease === "object" && lease.active !== false) {
+      const notExpired = !lease.expiresAt || Number(lease.expiresAt) > Date.now();
+      const leaseCid = normalizeCid(lease.cid);
+      const targetCid = normalizeCid(cid);
+      const leaseUserId = String(lease.userId || "").trim();
+      const targetUserId = String(userId || "").trim();
+      if (notExpired && (leaseCid || leaseUserId)) {
+        const differentCid = !targetCid || (leaseCid && leaseCid !== targetCid);
+        const differentUser = Boolean(leaseUserId && targetUserId && leaseUserId !== targetUserId);
+        if (differentCid || differentUser) {
+          throw createRelayError(
+            409,
+            "UPSTREAM_BUSY",
+            "当前槽位正在执行其他会话的任务远程接管，请先交还控制权后再试"
+          );
+        }
+      }
+    }
+  }
+}
+
+async function awaitWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => {});
+    throw createAbortError(signal.reason || "USER_STOP");
+  }
+  let onAbort = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        onAbort = () => reject(createAbortError(signal.reason || "USER_STOP"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } catch (err) {
+    Promise.resolve(promise).catch(() => {});
+    throw err;
+  } finally {
+    if (onAbort && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+    }
+  }
+}
+
+function createQueuePositionHandler(tripletEmitter) {
+  return ({ position = 0, aheadCount = position } = {}) => {
+    tripletEmitter.emitEvent("queue", {
+      position: Math.max(0, Math.floor(Number(position) || 0)),
+      aheadCount: Math.max(0, Math.floor(Number(aheadCount) || 0)),
+    });
+  };
+}
+
+function safeInvalidateConvCache(runtime, cid, { isTemporary = false } = {}) {
+  const cleanCid = normalizeCid(cid);
+  if (!cleanCid || isTemporary) return;
+  if (typeof runtime?.isTempSession === "function" && runtime.isTempSession(cleanCid)) return;
+  try {
+    runtime?.invalidateConvCache?.(cleanCid);
+  } catch {
+    // Cache invalidation must never corrupt completed upstream actions
+  }
+}
+
+function normalizeUploadList(uploads) {
+  if (!Array.isArray(uploads) || uploads.length === 0) return [];
+  const normalized = [];
+  for (const item of uploads) {
+    if (!item || typeof item !== "object") continue;
+    const uploadPath = String(item.uploadPath || item.remoteFileId || "").trim();
+    if (!uploadPath) {
+      throw createRelayError(400, "UNSUPPORTED_FILE", "附件缺少有效的流式上传路径，请重新上传");
+    }
+    const name = sanitizeMediaFilename(item.name || item.filename || "attachment.bin", "attachment.bin");
+    const mimeType = sanitizeMimeType(item.mimeType || item.type || "application/octet-stream");
+    const size = Math.max(0, Number(item.size) || 0);
+    normalized.push({
+      uploadId: String(item.uploadId || ""),
+      uploadPath,
+      name,
+      mimeType,
+      size,
+    });
+  }
+  return normalized;
+}
+
+function hasInlineFilesPayload(inlineFiles) {
+  if (inlineFiles === undefined || inlineFiles === null) return false;
+  if (Array.isArray(inlineFiles)) return inlineFiles.length > 0;
+  if (typeof inlineFiles === "string") return inlineFiles.trim().length > 0;
+  if (typeof inlineFiles === "object") return Object.keys(inlineFiles).length > 0;
+  return Boolean(inlineFiles);
+}
+
+// ============================================================================
+// Validation & Heartbeat Exports
+// ============================================================================
+
+export function validateModifyStyle(style) {
+  const norm = String(style ?? "").trim().toLowerCase();
+  if (!VALID_MODIFY_STYLES.includes(norm)) {
+    throw createRelayError(
+      400,
+      "FORBIDDEN",
+      `不支持的回复调整风格（仅允许 ${VALID_MODIFY_STYLES.join(" / ")}）`
+    );
+  }
+  return norm;
+}
+
+export function validateFeedbackRating(rating) {
+  const norm = String(rating ?? "").trim().toLowerCase();
+  if (!VALID_FEEDBACK_RATINGS.includes(norm)) {
+    throw createRelayError(
+      400,
+      "FORBIDDEN",
+      `不支持的反馈评价类型（仅允许 ${VALID_FEEDBACK_RATINGS.join(" / ")}）`
+    );
+  }
+  return norm;
+}
+
+export function validateShareMode(mode) {
+  const norm = String(mode ?? "").trim().toLowerCase();
+  if (!VALID_SHARE_MODES.includes(norm)) {
+    throw createRelayError(
+      400,
+      "FORBIDDEN",
+      `不支持的分享模式（仅允许 ${VALID_SHARE_MODES.join(" / ")}）`
+    );
+  }
+  return norm;
+}
+
+export function validateCanvasExportFormat(format) {
+  const norm = String(format ?? "").trim().toLowerCase();
+  if (!VALID_CANVAS_EXPORT_FORMATS.includes(norm)) {
+    throw createRelayError(
+      400,
+      "FORBIDDEN",
+      `不支持的画布导出格式（仅允许 ${VALID_CANVAS_EXPORT_FORMATS.join(" / ")}）`
+    );
+  }
+  return norm;
+}
+
+export function validateResearchAction(action) {
+  const norm = String(action ?? "").trim().toLowerCase();
+  if (!VALID_RESEARCH_ACTIONS.includes(norm)) {
+    throw createRelayError(
+      400,
+      "FORBIDDEN",
+      `不支持的深度研究审批动作（仅允许 ${VALID_RESEARCH_ACTIONS.join(" / ")}）`
+    );
+  }
+  return norm;
+}
+
+export function startSseHeartbeat(emit, { intervalMs = SSE_HEARTBEAT_INTERVAL_MS, signal = null } = {}) {
+  const parsed = Number(intervalMs);
+  const safeInterval = Number.isFinite(parsed) && parsed > 0 ? Math.max(10, Math.trunc(parsed)) : SSE_HEARTBEAT_INTERVAL_MS;
+  let count = 0;
+  let stopped = false;
+  let timer = null;
+
+  const sendBeat = () => {
+    if (stopped) return;
+    count += 1;
+    try {
+      if (emit && typeof emit.writeComment === "function") {
+        emit.writeComment(": keep-alive\n\n");
+      } else if (emit && typeof emit.write === "function") {
+        emit.write(": keep-alive\n\n");
+      } else if (typeof emit === "function") {
+        emit("heartbeat", { comment: ": keep-alive\n\n" });
+      }
+    } catch {
+      // Downstream already closed; stop quietly
+      stop();
+    }
+  };
+
+  const onAbort = () => {
+    stop();
+  };
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+  };
+
+  if (signal?.aborted) {
+    stopped = true;
+  } else {
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    timer = setInterval(sendBeat, safeInterval);
+    timer.unref?.();
+  }
+
+  return {
+    stop,
+    getCount: () => count,
+  };
+}
+
+// ============================================================================
+// Triplet Emitter & Browser Helpers
+// ============================================================================
+
+function createTripletEmitter(rawEmit, { userId = "", cid = "", requestId = "" } = {}) {
+  let currentCid = normalizeCid(cid);
+  const safeUserId = String(userId || "");
+  const safeRequestId = String(requestId || "");
+
+  const emitEvent = (eventName, data = {}) => {
+    const payload = data && typeof data === "object" ? data : {};
+    const resolvedCid = normalizeCid(payload.cid || currentCid);
+    if (resolvedCid && !currentCid) {
+      currentCid = resolvedCid;
+    }
+    const enriched = {
+      ...payload,
+      userId: safeUserId,
+      cid: resolvedCid,
+      requestId: safeRequestId,
+    };
+    try {
+      if (typeof rawEmit === "function") {
+        rawEmit(eventName, enriched);
+      } else if (rawEmit && typeof rawEmit.emit === "function") {
+        rawEmit.emit(eventName, enriched);
+      }
+    } catch {
+      // Ignore closed client writer errors; upstream lifecycle continues cleanup cleanly
+    }
+    return enriched;
+  };
+
+  return {
+    emitEvent,
+    getCid: () => currentCid,
+    setCid: (nextCid) => {
+      const clean = normalizeCid(nextCid);
+      if (clean) currentCid = clean;
+      return currentCid;
+    },
+    getTriplet: () => ({
+      userId: safeUserId,
+      cid: currentCid,
+      requestId: safeRequestId,
+    }),
+  };
+}
+
+async function runInRuntimeQueue(runtime, taskFn, queueOpts = {}) {
+  if (typeof runtime?.runConcurrentPageTask === "function") {
+    return runtime.runConcurrentPageTask((scopedRuntime) => taskFn(scopedRuntime), queueOpts);
+  }
+  if (typeof runtime.enqueue === "function") {
+    return runtime.enqueue(() => taskFn(runtime), queueOpts);
+  }
+  return taskFn(runtime);
+}
+
+function resolveAppOrigin(page, runtime) {
+  const explicitOrigin = String(runtime?.appOrigin || "").trim().replace(/\/+$/, "");
+  if (explicitOrigin && /^https?:\/\//i.test(explicitOrigin)) {
+    return explicitOrigin;
+  }
+  if (page && typeof page.url === "function") {
+    try {
+      const cur = String(page.url() || "");
+      if (/^https?:\/\//i.test(cur)) {
+        const u = new URL(cur);
+        if (
+          u.hostname === "gemini.google.com" ||
+          u.hostname === "127.0.0.1" ||
+          u.hostname === "localhost" ||
+          u.hostname === "::1"
+        ) {
+          return u.origin;
+        }
+      }
+    } catch {
+      // Fall through to default Gemini origin
+    }
+  }
+  return GEMINI_DEFAULT_ORIGIN;
+}
+
+function extractCidFromUrl(rawUrl) {
+  const m = String(rawUrl || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+  return m ? normalizeCid(m[1]) : "";
+}
+
+async function navigatePageIfNeeded(
+  page,
+  runtime,
+  { cid = "", gemId = "", forceNewChat = false, timeoutMs = 28_000, waitSelector = "", signal = null } = {}
+) {
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason || "USER_STOP");
+  }
+  if (!page || isPageClosed(page)) {
+    throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+  }
+
+  const currentUrl = typeof page.url === "function" ? String(page.url() || "") : "";
+  if (/\/sorry\//i.test(currentUrl)) {
+    throw createRelayError(502, "PROXY_10808_ERROR", "代理出口触发上游异常流量验证，请检查代理节点");
+  }
+  if (/accounts\.google\.com/i.test(currentUrl)) {
+    throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+  }
+
+  // If a synthetic test page loaded via setContent() (about:blank / data:) already holds DOM nodes,
+  // avoid navigating away unless an explicit appOrigin was configured.
+  const isSyntheticBlank = !currentUrl || currentUrl === "about:blank" || currentUrl.startsWith("data:");
+  if (isSyntheticBlank && !runtime?.appOrigin) {
+    const hasDom = await awaitWithAbort(
+      page
+        .evaluate((extraSelector) => {
+          if (
+            document.querySelector(
+              "user-query, model-response, rich-textarea, [contenteditable='true'], textarea, immersive-panel, deep-research-plan, immersive-entry-chip, [data-test-id='share-conversation'], [data-test-id='share'], [data-test-id='canvas-panel']"
+            )
+          ) {
+            return true;
+          }
+          if (extraSelector) {
+            try {
+              if (document.querySelector(extraSelector)) return true;
+            } catch {}
+          }
+          return Boolean(document.body && document.body.children.length > 0);
+        }, waitSelector)
+        .catch(() => false),
+      signal
+    );
+    if (hasDom) {
+      return;
+    }
+  }
+
+  const origin = resolveAppOrigin(page, runtime);
+  let targetPath = "/app";
+  if (cid) {
+    targetPath = `/app/${encodeURIComponent(cid)}`;
+  } else if (gemId) {
+    targetPath = `/gem/${encodeURIComponent(gemId)}`;
+  }
+  const targetUrl = `${origin}${targetPath}`;
+
+  let needsGoto = false;
+  if (cid) {
+    needsGoto = !currentUrl.includes(`/app/${cid}`) && !currentUrl.includes(`/app/${encodeURIComponent(cid)}`);
+  } else if (gemId) {
+    needsGoto = !currentUrl.includes(`/gem/${gemId}`) && !currentUrl.includes(`/gem/${encodeURIComponent(gemId)}`);
+  } else if (forceNewChat) {
+    needsGoto = !currentUrl.startsWith(`${origin}/app`) || /\/app\/[a-zA-Z0-9_-]+/.test(currentUrl);
+    if (!needsGoto && typeof page.evaluate === "function") {
+      // Even when URL is still /app, an interrupted or unfinished previous chat leaves active turns or a Stop button on screen.
+      const hasStaleChatDom = await awaitWithAbort(
+        page
+          .evaluate(() =>
+            Boolean(
+              document.querySelector(
+                'user-query, model-response, response-container, button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
+              )
+            )
+          )
+          .catch(() => false),
+        signal
+      );
+      if (hasStaleChatDom) {
+        needsGoto = true;
+      }
+    }
+  } else {
+    needsGoto = !currentUrl.startsWith(origin);
+  }
+
+  if (needsGoto && typeof page.goto === "function") {
+    // Fast SPA navigation when already on gemini.google.com (disabled in native X11 Chrome to avoid synthetic DOM clicks)
+    let spaNavigated = false;
+    const isAlreadyOnGemini =
+      !runtime?.nativeX11Display &&
+      /^https:\/\/gemini\.google\.com\//i.test(currentUrl) &&
+      typeof page.evaluate === "function";
+    if (isAlreadyOnGemini && forceNewChat && !cid && !gemId) {
+      spaNavigated = await awaitWithAbort(
+        page
+          .evaluate(async () => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const isVis = (el) => {
+              if (!el) return false;
+              const st = window.getComputedStyle(el);
+              if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            };
+            // Never SPA-click over an actively running upstream generation; let full goto cleanly detach it
+            const activeStop = Array.from(
+              document.querySelectorAll('button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]')
+            ).find((b) => !b.disabled && isVis(b));
+            if (activeStop) return false;
+
+            // Always select the inner clickable <a>/<button> BEFORE any outer <gem-nav-list-item> wrapper!
+            // (CSS comma-separated querySelector returns document-order first match, which hit the wrapper.)
+            const newChatBtn =
+              document.querySelector('[data-test-id="new-chat-button"] a[href]') ||
+              document.querySelector('[data-test-id="new-chat-button"] button') ||
+              document.querySelector('a[href="/app"][aria-label*="New chat" i]') ||
+              document.querySelector('a[href="/app"][aria-label*="新对话"]') ||
+              document.querySelector('a[data-test-id="side-nav-sparkle-button"]') ||
+              document.querySelector('a[href="/app"]') ||
+              Array.from(document.querySelectorAll('a[href], button')).find((el) => {
+                if (!isVis(el)) return false;
+                const aria = String(el.getAttribute("aria-label") || "").trim();
+                const txt = String(el.textContent || "").trim();
+                return /^(new chat|发起新对话|新对话)$/i.test(aria) || /^(new chat|发起新对话|新对话)$/i.test(txt);
+              });
+            if (!newChatBtn || !isVis(newChatBtn)) return false;
+            newChatBtn.click();
+            const deadline = Date.now() + 1800;
+            while (Date.now() < deadline) {
+              const pathClean = !/\/app\/[a-zA-Z0-9_-]+/.test(String(location.pathname || ""));
+              const turnsGone = !document.querySelector("user-query, model-response, response-container");
+              const editorReady = Boolean(
+                document.querySelector('rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea')
+              );
+              if (pathClean && turnsGone && editorReady) return true;
+              await wait(40);
+            }
+            return false;
+          })
+          .catch(() => false),
+        signal
+      );
+    } else if (isAlreadyOnGemini && cid && !gemId) {
+      spaNavigated = await awaitWithAbort(
+        page
+          .evaluate(async (targetCid) => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const link = Array.from(document.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]')).find((el) => {
+              const href = String(el.getAttribute("href") || "");
+              return href.includes(`/app/${targetCid}`);
+            });
+            if (!link) return false;
+            const prevFirstTurnSig = String(
+              document.querySelector("user-query, model-response")?.textContent || ""
+            )
+              .trim()
+              .slice(0, 80);
+            link.click();
+            const deadline = Date.now() + 2600;
+            let pathMatchedAt = 0;
+            while (Date.now() < deadline) {
+              const onTarget = String(location.pathname || "").includes(`/app/${targetCid}`);
+              if (onTarget) {
+                if (!pathMatchedAt) pathMatchedAt = Date.now();
+                const hasModel = Boolean(document.querySelector("model-response, [data-role='model']"));
+                const curFirstTurnSig = String(
+                  document.querySelector("user-query, model-response")?.textContent || ""
+                )
+                  .trim()
+                  .slice(0, 80);
+                const turnsSwapped = !prevFirstTurnSig || (curFirstTurnSig && curFirstTurnSig !== prevFirstTurnSig);
+                if (hasModel && (turnsSwapped || Date.now() - pathMatchedAt >= 450)) {
+                  await wait(120);
+                  return true;
+                }
+              }
+              await wait(40);
+            }
+            return false;
+          }, cid)
+          .catch(() => false),
+        signal
+      );
+    }
+
+    if (!spaNavigated) {
+      await awaitWithAbort(page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: timeoutMs }), signal);
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason || "USER_STOP");
+      }
+      const landedUrl = typeof page.url === "function" ? String(page.url() || "") : "";
+      if (/\/sorry\//i.test(landedUrl)) {
+        throw createRelayError(502, "PROXY_10808_ERROR", "代理出口触发上游异常流量验证，请检查代理节点");
+      }
+      if (/accounts\.google\.com/i.test(landedUrl)) {
+        throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+      }
+      if (waitSelector && typeof page.waitForSelector === "function") {
+        await awaitWithAbort(
+          page.waitForSelector(waitSelector, { timeout: Math.min(timeoutMs, 10_000) }).catch(() => {}),
+          signal
+        );
+      }
+    }
+  }
+}
+
+async function evaluateWithExtractor(page, fn, arg = undefined) {
+  return page.evaluate(
+    ({ extractorSrc, fnSrc, payload }) => {
+      if (!window.__gemM04Extractor) {
+        window.__gemM04Extractor = new Function(`return (${extractorSrc});`)();
+      }
+      if (!window.__gemM04FnCache) {
+        window.__gemM04FnCache = new Map();
+      }
+      let runner = window.__gemM04FnCache.get(fnSrc);
+      if (!runner) {
+        runner = new Function(`return (${fnSrc});`)();
+        if (window.__gemM04FnCache.size > 16) window.__gemM04FnCache.clear();
+        window.__gemM04FnCache.set(fnSrc, runner);
+      }
+      return runner(window.__gemM04Extractor, payload);
+    },
+    {
+      extractorSrc: BROWSER_TURN_EXTRACTOR_SCRIPT,
+      fnSrc: fn.toString(),
+      payload: arg,
+    }
+  );
+}
+
+async function attachPageMutationObserver(page, onMutation, { rootSelector = "main, body" } = {}) {
+  if (!page || isPageClosed(page) || typeof page.evaluate !== "function") {
+    return {
+      hasRealBridge: false,
+      disconnect: async () => {},
+    };
+  }
+
+  let bridge = pageMutationBridges.get(page);
+  if (!bridge) {
+    bridge = {
+      installed: false,
+      activeCallback: null,
+      activeToken: 0,
+      tokenCounter: 0,
+    };
+    pageMutationBridges.set(page, bridge);
+  }
+
+  if (!bridge.installed && typeof page.exposeFunction === "function") {
+    try {
+      await page.exposeFunction(MUTATION_BRIDGE_FN, (token) => {
+        if (bridge.activeCallback && token === bridge.activeToken) {
+          try {
+            bridge.activeCallback();
+          } catch {
+            // Swallow listener errors inside bridge wakeup
+          }
+        }
+      });
+      bridge.installed = true;
+    } catch (err) {
+      if (/already been registered|already registered/i.test(String(err?.message || ""))) {
+        bridge.installed = true;
+      }
+    }
+  }
+
+  const token = ++bridge.tokenCounter;
+  bridge.activeToken = token;
+  bridge.activeCallback = onMutation;
+
+  if (bridge.installed) {
+    await page
+      .evaluate(
+        ({ fnName, tok, rootSel }) => {
+          try {
+            if (window.__gemM04Observer && typeof window.__gemM04Observer.disconnect === "function") {
+              window.__gemM04Observer.disconnect();
+            }
+          } catch {}
+          if (window.__gemM04ObserverTimer) {
+            clearTimeout(window.__gemM04ObserverTimer);
+          }
+          window.__gemM04ObserverTimer = null;
+          const root = document.querySelector(rootSel) || document.body || document.documentElement;
+          if (!root || typeof MutationObserver !== "function") return false;
+          const debounceMs = /gemini\.google\.com/i.test(String(location.hostname || "")) ? 50 : 6;
+          let scheduled = false;
+          const notify = () => {
+            if (scheduled) return;
+            scheduled = true;
+            window.__gemM04ObserverTimer = setTimeout(() => {
+              scheduled = false;
+              window.__gemM04ObserverTimer = null;
+              try {
+                if (typeof window[fnName] === "function") {
+                  window[fnName](tok);
+                }
+              } catch {}
+            }, debounceMs);
+          };
+          const obs = new MutationObserver(() => {
+            notify();
+          });
+          obs.observe(root, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: [
+              "class",
+              "aria-busy",
+              "aria-label",
+              "aria-pressed",
+              "aria-selected",
+              "src",
+              "data-status",
+              "data-active-draft",
+              "data-draft-count",
+              "disabled",
+              "style",
+            ],
+          });
+          window.__gemM04Observer = obs;
+          window.__gemM04ObserverToken = tok;
+          return true;
+        },
+        { fnName: MUTATION_BRIDGE_FN, tok: token, rootSel: rootSelector }
+      )
+      .catch(() => false);
+  }
+
+  let disconnected = false;
+  return {
+    hasRealBridge: bridge.installed,
+    async disconnect() {
+      if (disconnected) return;
+      disconnected = true;
+      if (bridge.activeToken === token) {
+        bridge.activeCallback = null;
+      }
+      if (!isPageClosed(page)) {
+        let timer = null;
+        try {
+          await Promise.race([
+            page
+              .evaluate((tok) => {
+                if (window.__gemM04ObserverToken === tok) {
+                  if (window.__gemM04ObserverTimer) {
+                    clearTimeout(window.__gemM04ObserverTimer);
+                  }
+                  window.__gemM04ObserverTimer = null;
+                  if (window.__gemM04Observer && typeof window.__gemM04Observer.disconnect === "function") {
+                    window.__gemM04Observer.disconnect();
+                  }
+                  window.__gemM04Observer = null;
+                }
+              }, token)
+              .catch(() => {}),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, 500);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        }
+      }
+    },
+  };
+}
+
+function createWakeupChannel() {
+  let pending = false;
+  let disposed = false;
+  let resolver = null;
+  let activeCleanup = null;
+  let mutationCount = 0;
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    pending = false;
+    if (activeCleanup) {
+      const fn = activeCleanup;
+      activeCleanup = null;
+      fn("dispose");
+    } else {
+      resolver = null;
+    }
+  };
+
+  return {
+    trigger() {
+      if (disposed) return;
+      mutationCount += 1;
+      if (resolver) {
+        const fn = resolver;
+        resolver = null;
+        fn("mutation");
+      } else {
+        pending = true;
+      }
+    },
+    getMutationCount: () => mutationCount,
+    dispose,
+    wait(timeoutMs, signal) {
+      if (disposed) return Promise.resolve("dispose");
+      if (signal?.aborted) return Promise.resolve("abort");
+      if (pending) {
+        pending = false;
+        return Promise.resolve("mutation");
+      }
+      return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const finish = (reason) => {
+          if (settled) return;
+          settled = true;
+          if (resolver === onMutation) resolver = null;
+          if (activeCleanup === finish) activeCleanup = null;
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (signal && typeof signal.removeEventListener === "function") {
+            signal.removeEventListener("abort", onAbort);
+          }
+          resolve(reason);
+        };
+        const onMutation = (r) => finish(r || "mutation");
+        const onAbort = () => finish("abort");
+        resolver = onMutation;
+        activeCleanup = finish;
+        if (signal && typeof signal.addEventListener === "function") {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        timer = setTimeout(() => finish("poll"), Math.max(10, Number(timeoutMs) || MUTATION_FALLBACK_POLL_MS));
+        timer.unref?.();
+      });
+    },
+  };
+}
+
+async function clickUpstreamStopButton(page, timeoutMs = 1500) {
+  if (!page || isPageClosed(page) || typeof page.evaluate !== "function") return false;
+  let timer = null;
+  try {
+    const evalPromise = page.evaluate(() => {
+      const isVis = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const candidates = Array.from(
+        document.querySelectorAll(
+          'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button, .send-button-container button.stop'
+        )
+      );
+      const target = candidates.find((b) => !b.disabled && isVis(b));
+      if (target) {
+        target.click();
+        return true;
+      }
+      return false;
+    });
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+      timer.unref?.();
+    });
+    return await Promise.race([evalPromise.catch(() => false), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function buildPartialTurnFromTracker(tracker, { turnIndex = 0, latestTurn = null } = {}) {
+  const snap = tracker.getSnapshot();
+  const base = latestTurn && typeof latestTurn === "object" ? latestTurn : {};
+  return {
+    turnIndex: Number.isInteger(base.turnIndex) ? base.turnIndex : turnIndex,
+    role: "model",
+    markdown: snap.markdown || base.markdown || "",
+    thinking: {
+      text: snap.thinking?.text || base.thinking?.text || "",
+      durationSec: snap.thinking?.durationSec ?? base.thinking?.durationSec ?? null,
+      isThinking: false,
+    },
+    citations: snap.citations?.length ? snap.citations : base.citations || [],
+    richCards: snap.richCards?.length ? snap.richCards : base.richCards || [],
+    media: snap.media?.length ? snap.media : base.media || [],
+    canvases: snap.canvases?.length ? snap.canvases : base.canvases || [],
+    userAttachments: [],
+    drafts: snap.drafts || base.drafts || { activeIndex: 0, totalCount: 1, canSwitch: false },
+    feedbackState: snap.feedbackState || base.feedbackState || "none",
+    deepResearchPlan: snap.deepResearchPlan || base.deepResearchPlan || null,
+    turnActions: base.turnActions || {
+      canEdit: false,
+      canRedo: true,
+      canModify: true,
+      canShare: true,
+      canListen: true,
+    },
+  };
+}
+
+async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, cid, turnIndex, resolveFrames = true } = {}) {
+  if (!rawTurn || typeof rawTurn !== "object") return null;
+  let workingTurn = rawTurn;
+  if (
+    resolveFrames &&
+    page &&
+    !isPageClosed(page) &&
+    Array.isArray(rawTurn.canvases) &&
+    rawTurn.canvases.some((c) => (c?.frameKey || c?.svgFrameKey) && !c?.content)
+  ) {
+    const resolvedCanvases = await resolveInteractiveGenUiFrames(page, rawTurn.canvases, {
+      timeoutMs: 2500,
+      maxContentBytes: MAX_CANVAS_CONTENT_BYTES,
+    });
+    workingTurn = { ...rawTurn, canvases: resolvedCanvases };
+  }
+  return normalizeExtractedTurn(workingTurn, {
+    turnIndex,
+    cid,
+    slotId: runtime?.slotId || "",
+    userId: String(userId || ""),
+    runtime,
+  });
+}
+
+function fingerprintRawTurn(rawTurn) {
+  if (!rawTurn || typeof rawTurn !== "object") return "";
+  const md = String(rawTurn.markdown ?? rawTurn.text ?? "");
+  const th = String(rawTurn.thinking?.text ?? "");
+  const thTitle = String(rawTurn.thinking?.title ?? "");
+  const thSteps = Array.isArray(rawTurn.thinking?.steps) ? rawTurn.thinking.steps.length : 0;
+  const dAct = rawTurn.drafts?.activeIndex ?? 0;
+  const dTot = rawTurn.drafts?.totalCount ?? 1;
+  const rp = rawTurn.deepResearchPlan
+    ? `${rawTurn.deepResearchPlan.status || ""}|${(rawTurn.deepResearchPlan.steps || []).join(";")}`
+    : "";
+  const ac = rawTurn.actionConfirmation
+    ? `${rawTurn.actionConfirmation.status || ""}|${rawTurn.actionConfirmation.title || ""}|${String(rawTurn.actionConfirmation.command || "").length}`
+    : "";
+  const med = Array.isArray(rawTurn.media) ? rawTurn.media.length : 0;
+  const cv = Array.isArray(rawTurn.canvases)
+    ? rawTurn.canvases.map((c) => `${c.title || ""}:${String(c.content || "").length}`).join(",")
+    : "";
+  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}|${dAct}/${dTot}|${rp}|${ac}|m=${med}|c=${cv}`;
+}
+
+/**
+ * Shared MutationObserver + 80ms fallback streaming loop backed by M02 TurnDeltaTracker.
+ */
+async function runPageStreamingLoop({
+  runtime,
+  page,
+  tripletEmitter,
+  controller,
+  tracker,
+  activeRecord,
+  wakeup,
+  readSnapshot,
+  pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+  timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
+  stallTimeoutMs = 0,
+  previousFingerprint = null,
+  expectChange = false,
+  stableTicksRequired = 2,
+  onSnapshot = null,
+}) {
+  const loopStartedAt = Date.now();
+  const deadline = loopStartedAt + Math.max(500, Number(timeoutMs) || DEFAULT_CHAT_TIMEOUT_MS);
+  const safePollMs = Math.max(15, Number(pollIntervalMs) || MUTATION_FALLBACK_POLL_MS);
+
+  let hasObservedActivity = !expectChange;
+  let hasObservedOutput = false;
+  let stableTicks = 0;
+  let lastTurnIndex = activeRecord.turnIndex ?? 0;
+  let lastTaskUiSig = "";
+  let lastStepsCount = 0;
+  let lastThinkingTitle = "";
+  let lastNormalizedFp = null;
+  let lastNormalizedWasGenerating = null;
+
+  while (!controller.signal.aborted) {
+    const nowMs = Date.now();
+    if (nowMs > deadline) {
+      throw createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试");
+    }
+    if (stallTimeoutMs > 0 && !hasObservedOutput && nowMs - loopStartedAt >= stallTimeoutMs) {
+      const stallErr = new Error("UPSTREAM_STREAM_STALL");
+      stallErr.code = "UPSTREAM_STREAM_STALL";
+      throw stallErr;
+    }
+    if (isPageClosed(page)) {
+      throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面已关闭，请重试");
+    }
+
+    const snap = await readSnapshot();
+    if (snap?.signInGate) {
+      throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+    }
+    if (snap?.error) {
+      throw normalizeActionError(new Error(snap.error));
+    }
+    if (snap?.cid && !tripletEmitter.getCid()) {
+      tripletEmitter.setCid(snap.cid);
+      runtime.bindCidPage?.(snap.cid, page);
+    }
+
+    // Emit live Task header badge / Computer / Remote browser transitions immediately
+    if (snap && (snap.taskProgressBadge || snap.hasComputer || snap.remoteBrowserOpen)) {
+      const taskUiSig = `${snap.taskProgressBadge || ""}|${snap.hasComputer ? 1 : 0}|${snap.remoteBrowserOpen ? 1 : 0}`;
+      if (taskUiSig !== lastTaskUiSig) {
+        lastTaskUiSig = taskUiSig;
+        tripletEmitter.emitEvent("status", {
+          stage: "streaming",
+          taskProgressBadge: snap.taskProgressBadge || "",
+          hasComputer: Boolean(snap.hasComputer),
+          remoteBrowserOpen: Boolean(snap.remoteBrowserOpen),
+        });
+      }
+    }
+
+    if (snap?.found && snap?.rawTurn) {
+      const fp = fingerprintRawTurn(snap.rawTurn);
+      const changedFromPrev = previousFingerprint === null ? true : fp !== previousFingerprint;
+      const hasContent = Boolean(
+        String(snap.rawTurn.markdown || "").trim() ||
+          String(snap.rawTurn.thinking?.text || "").trim() ||
+          String(snap.rawTurn.thinking?.title || "").trim() ||
+          (Array.isArray(snap.rawTurn.thinking?.steps) && snap.rawTurn.thinking.steps.length > 0) ||
+          (Array.isArray(snap.rawTurn.media) && snap.rawTurn.media.length > 0) ||
+          (Array.isArray(snap.rawTurn.generatedFiles) && snap.rawTurn.generatedFiles.length > 0) ||
+          (Array.isArray(snap.rawTurn.canvases) && snap.rawTurn.canvases.length > 0) ||
+          (Array.isArray(snap.rawTurn.citations) && snap.rawTurn.citations.length > 0) ||
+          snap.rawTurn.deepResearchPlan ||
+          snap.rawTurn.actionConfirmation ||
+          snap.hasPendingGenImage
+      );
+      if (hasContent) {
+        hasObservedOutput = true;
+      }
+      if (snap.hasPendingGenImage && lastTaskUiSig !== "__gen_img__") {
+        lastTaskUiSig = "__gen_img__";
+        tripletEmitter.emitEvent("status", {
+          stage: "generating_image",
+          message: "正在绘制图像，请稍候…",
+        });
+      }
+
+      if (snap.isGenerating || (expectChange ? changedFromPrev : hasContent)) {
+        hasObservedActivity = true;
+      }
+
+      if (hasObservedActivity) {
+        if (Number.isInteger(snap.turnIndex) && snap.turnIndex >= 0) {
+          lastTurnIndex = snap.turnIndex;
+          activeRecord.turnIndex = lastTurnIndex;
+        }
+
+        const canSkipNormalize =
+          snap.isGenerating &&
+          lastNormalizedFp !== null &&
+          fp === lastNormalizedFp &&
+          lastNormalizedWasGenerating === true &&
+          typeof onSnapshot !== "function";
+
+        const normalized = canSkipNormalize
+          ? null
+          : await normalizeTurnWithGenUi(page, snap.rawTurn, {
+              runtime,
+              userId: tripletEmitter.getTriplet().userId,
+              cid: tripletEmitter.getCid(),
+              turnIndex: lastTurnIndex,
+              resolveFrames: !snap.isGenerating,
+            });
+        if (!canSkipNormalize) {
+          lastNormalizedFp = fp;
+          lastNormalizedWasGenerating = Boolean(snap.isGenerating);
+        }
+
+        if (normalized) {
+          const prevConfirmSig = activeRecord.latestTurn?.actionConfirmation
+            ? JSON.stringify(activeRecord.latestTurn.actionConfirmation)
+            : "";
+          activeRecord.latestTurn = normalized;
+          const diff = tracker.push(normalized);
+          if (diff.hasChanges) {
+            const events = tracker.toSseEvents(diff, tripletEmitter.getTriplet());
+            for (const ev of events) {
+              if (ev.event === "thinking" && normalized.thinking) {
+                ev.data = {
+                  ...ev.data,
+                  title: normalized.thinking.title || "",
+                  steps: Array.isArray(normalized.thinking.steps) ? normalized.thinking.steps : [],
+                };
+              }
+              tripletEmitter.emitEvent(ev.event, ev.data);
+            }
+            stableTicks = 0;
+          } else if (
+            (Array.isArray(normalized.thinking?.steps) && normalized.thinking.steps.length > lastStepsCount) ||
+            (normalized.thinking?.title && normalized.thinking.title !== lastThinkingTitle)
+          ) {
+            lastStepsCount = Array.isArray(normalized.thinking?.steps) ? normalized.thinking.steps.length : lastStepsCount;
+            lastThinkingTitle = normalized.thinking?.title || lastThinkingTitle;
+            tripletEmitter.emitEvent("thinking", {
+              delta: "",
+              reset: false,
+              replaceFrom: 0,
+              title: normalized.thinking.title || "",
+              steps: Array.isArray(normalized.thinking?.steps) ? normalized.thinking.steps : [],
+              durationSec: normalized.thinking.durationSec ?? null,
+              isThinking: Boolean(normalized.thinking.isThinking),
+            });
+            stableTicks = 0;
+          }
+          const nextConfirmSig = normalized.actionConfirmation
+            ? JSON.stringify(normalized.actionConfirmation)
+            : "";
+          if (nextConfirmSig && nextConfirmSig !== prevConfirmSig) {
+            tripletEmitter.emitEvent("action_confirmation", {
+              actionConfirmation: normalized.actionConfirmation,
+              turnIndex: lastTurnIndex,
+            });
+          }
+          if (typeof onSnapshot === "function") {
+            await onSnapshot({ snap, normalized, diff });
+          }
+        }
+
+        if (!snap.isGenerating) {
+          stableTicks += 1;
+          const needed = snap.hasActionBar ? Math.max(1, stableTicksRequired - 1) : stableTicksRequired;
+          if (stableTicks >= needed) {
+            break;
+          }
+        } else {
+          stableTicks = 0;
+        }
+      }
+    } else if (snap?.isGenerating) {
+      hasObservedActivity = true;
+      stableTicks = 0;
+    }
+
+    if (controller.signal.aborted) break;
+    await wakeup.wait(safePollMs, controller.signal);
+  }
+
+  // Stopped path: capture best partial snapshot preserving partial text, formulas & completed media, and stop upstream generation cleanly
+  if (controller.signal.aborted) {
+    if (!isPageClosed(page)) {
+      await clickUpstreamStopButton(page, 1000).catch(() => {});
+      let quickSnapTimer = null;
+      let quickSnap = null;
+      try {
+        quickSnap = await Promise.race([
+          readSnapshot().catch(() => null),
+          new Promise((resolve) => {
+            quickSnapTimer = setTimeout(() => resolve(null), 250);
+            quickSnapTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (quickSnapTimer) {
+          clearTimeout(quickSnapTimer);
+          quickSnapTimer = null;
+        }
+      }
+      if (quickSnap?.cid && !tripletEmitter.getCid()) {
+        tripletEmitter.setCid(quickSnap.cid);
+      }
+      if (quickSnap?.found && quickSnap?.rawTurn) {
+        const partialNorm = await normalizeTurnWithGenUi(page, quickSnap.rawTurn, {
+          runtime,
+          userId: tripletEmitter.getTriplet().userId,
+          cid: tripletEmitter.getCid(),
+          turnIndex: Number.isInteger(quickSnap.turnIndex) ? quickSnap.turnIndex : lastTurnIndex,
+          resolveFrames: false,
+        }).catch(() => null);
+        if (partialNorm) {
+          activeRecord.latestTurn = partialNorm;
+          tracker.push(partialNorm);
+        }
+      }
+    }
+    const stoppedTurn = buildPartialTurnFromTracker(tracker, {
+      turnIndex: lastTurnIndex,
+      latestTurn: activeRecord.latestTurn,
+    });
+    return {
+      stopped: true,
+      turn: stoppedTurn,
+      turnIndex: lastTurnIndex,
+      cid: tripletEmitter.getCid(),
+      mutationWakeups: wakeup.getMutationCount(),
+    };
+  }
+
+  // Normal completion: one final read with interactive GenUI frame resolution
+  let finalTurn = activeRecord.latestTurn;
+  if (!isPageClosed(page)) {
+    const finalSnap = await readSnapshot().catch(() => null);
+    if (finalSnap?.cid && !tripletEmitter.getCid()) {
+      tripletEmitter.setCid(finalSnap.cid);
+    }
+    if (finalSnap?.found && finalSnap?.rawTurn) {
+      if (Number.isInteger(finalSnap.turnIndex) && finalSnap.turnIndex >= 0) {
+        lastTurnIndex = finalSnap.turnIndex;
+      }
+      const norm = await normalizeTurnWithGenUi(page, finalSnap.rawTurn, {
+        runtime,
+        userId: tripletEmitter.getTriplet().userId,
+        cid: tripletEmitter.getCid(),
+        turnIndex: lastTurnIndex,
+        resolveFrames: true,
+      });
+      if (norm) {
+        finalTurn = norm;
+        activeRecord.latestTurn = norm;
+        const finalDiff = tracker.push(norm);
+        if (finalDiff.hasChanges) {
+          const events = tracker.toSseEvents(finalDiff, tripletEmitter.getTriplet());
+          for (const ev of events) {
+            tripletEmitter.emitEvent(ev.event, ev.data);
+          }
+        }
+      }
+    }
+  }
+
+  const resolvedTurn =
+    finalTurn ||
+    buildPartialTurnFromTracker(tracker, {
+      turnIndex: lastTurnIndex,
+      latestTurn: activeRecord.latestTurn,
+    });
+
+  return {
+    stopped: false,
+    turn: {
+      ...resolvedTurn,
+      thinking: {
+        ...(resolvedTurn.thinking || { text: "", durationSec: null }),
+        isThinking: false,
+      },
+    },
+    turnIndex: lastTurnIndex,
+    cid: tripletEmitter.getCid(),
+    mutationWakeups: wakeup.getMutationCount(),
+  };
+}
+
+function createActiveStreamRecord({
+  requestId,
+  userId,
+  tripletEmitter,
+  controller,
+  tracker,
+  usesPage = true,
+  turnIndex = 0,
+}) {
+  let resolveSettled;
+  const settledPromise = new Promise((resolve) => {
+    resolveSettled = resolve;
+  });
+  return {
+    requestId,
+    userId: String(userId || ""),
+    tripletEmitter,
+    getCid: () => tripletEmitter.getCid(),
+    controller,
+    tracker,
+    usesPage,
+    startedOnPage: false,
+    turnIndex,
+    latestTurn: null,
+    stopRequested: false,
+    doneEmitted: false,
+    finalTurn: null,
+    settledPromise,
+    markSettled(turn) {
+      if (turn) this.finalTurn = turn;
+      resolveSettled(this.finalTurn);
+    },
+    emitDoneOnce({ stopped = false, turn = null, extra = {} } = {}) {
+      if (this.doneEmitted) return null;
+      this.doneEmitted = true;
+      const finalTurn =
+        turn ||
+        this.finalTurn ||
+        buildPartialTurnFromTracker(this.tracker, {
+          turnIndex: this.turnIndex,
+          latestTurn: this.latestTurn,
+        });
+      this.finalTurn = finalTurn;
+      const doneEvt = this.tracker.finalize({
+        ...this.tripletEmitter.getTriplet(),
+        stopped: Boolean(stopped),
+        turn: finalTurn,
+      });
+      const payload = {
+        ...doneEvt.data,
+        ...extra,
+        stopped: Boolean(stopped),
+        turn: finalTurn,
+      };
+      this.tripletEmitter.emitEvent("done", payload);
+      return payload;
+    },
+  };
+}
+
+async function readModelTurnSnapshotFromPage(
+  page,
+  { targetMode = "latest", beforeModelCount = 0, turnIndex = -1, isTaskMode = false, elapsedMs = 0 } = {}
+) {
+  return evaluateWithExtractor(
+    page,
+    (extractor, opts) => {
+      const isVis = (el) => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+
+      const signInGate = Boolean(
+        document.querySelector(
+          'mat-dialog-container a[href*="accounts.google.com"], [role="dialog"] a[href*="ServiceLogin"]'
+        )
+      );
+
+      const allTurnNodes = Array.from(
+        document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+      );
+      const modelNodes = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+      const responseContainers = Array.from(document.querySelectorAll("response-container")).filter(
+        (rc) =>
+          !rc.closest("model-response, [data-role='model']") &&
+          Boolean(rc.querySelector("spark-thinking-steps, model-thoughts, message-content, .markdown"))
+      );
+      const effectiveModelNodes =
+        modelNodes.length > opts.beforeModelCount
+          ? modelNodes
+          : responseContainers.length > opts.beforeModelCount
+            ? responseContainers
+            : modelNodes;
+
+      let targetEl = null;
+      let resolvedTurnIndex = 0;
+
+      if (opts.targetMode === "byTurnIndex" && opts.turnIndex >= 0) {
+        const direct = allTurnNodes[opts.turnIndex];
+        if (
+          direct &&
+          (direct.tagName.toLowerCase() === "model-response" ||
+            String(direct.getAttribute("data-role") || "").toLowerCase() === "model")
+        ) {
+          targetEl = direct;
+          resolvedTurnIndex = opts.turnIndex;
+        } else if (modelNodes[opts.turnIndex]) {
+          targetEl = modelNodes[opts.turnIndex];
+          const globalIdx = allTurnNodes.indexOf(targetEl);
+          resolvedTurnIndex = globalIdx >= 0 ? globalIdx : opts.turnIndex;
+        }
+      } else if (opts.targetMode === "afterUserTurn" && opts.turnIndex >= 0) {
+        const userEl = allTurnNodes[opts.turnIndex];
+        if (userEl) {
+          const container = userEl.closest("div.conversation-container, .conversation-turn");
+          if (container) {
+            targetEl = container.querySelector("model-response, [data-role='model'], response-container");
+          }
+          if (!targetEl) {
+            const nextEl = allTurnNodes[opts.turnIndex + 1];
+            if (
+              nextEl &&
+              (nextEl.tagName.toLowerCase() === "model-response" ||
+                String(nextEl.getAttribute("data-role") || "").toLowerCase() === "model")
+            ) {
+              targetEl = nextEl;
+            }
+          }
+          if (targetEl) {
+            const globalIdx = allTurnNodes.indexOf(targetEl);
+            resolvedTurnIndex = globalIdx >= 0 ? globalIdx : opts.turnIndex + 1;
+          }
+        }
+      } else {
+        if (effectiveModelNodes.length > opts.beforeModelCount) {
+          targetEl = effectiveModelNodes[effectiveModelNodes.length - 1];
+          const globalIdx = allTurnNodes.indexOf(targetEl);
+          resolvedTurnIndex = globalIdx >= 0 ? globalIdx : Math.max(allTurnNodes.length, 1);
+        }
+      }
+
+      const stopBtn = Array.from(
+        document.querySelectorAll(
+          'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
+        )
+      ).find((b) => !b.disabled && isVis(b));
+
+      const activeSpinners = targetEl
+        ? Array.from(
+            targetEl.querySelectorAll(
+              'mat-progress-spinner, mat-spinner, [role="progressbar"], .loading-indicator, .response-streaming, [aria-busy="true"]'
+            )
+          ).filter((el) => !el.closest("generated-image, single-image") && isVis(el))
+        : [];
+
+      const targetBusy = Boolean(
+        targetEl &&
+          (targetEl.getAttribute("aria-busy") === "true" ||
+            targetEl.getAttribute("data-streaming") === "true" ||
+            (targetEl.className || "").toString().toLowerCase().includes("streaming"))
+      );
+
+      const hasPendingGenImage = Boolean(
+        targetEl &&
+          Array.from(targetEl.querySelectorAll("generated-image")).some((gi) => {
+            const rect = gi.getBoundingClientRect();
+            if (!rect || rect.width < 40 || rect.height < 40) return false;
+            const cls = (gi.className || "").toString().toLowerCase();
+            if (cls.includes("error") || cls.includes("failed") || gi.querySelector(".error-state, [data-error]")) {
+              return false;
+            }
+            const img = gi.querySelector("img");
+            if (!img) return true;
+            const rawAttr =
+              img.getAttribute("data-original-src") ||
+              img.getAttribute("data-src") ||
+              img.getAttribute("src") ||
+              "";
+            if (rawAttr.startsWith("https://") || rawAttr.startsWith("http://")) {
+              return false;
+            }
+            const cur = img.currentSrc || img.src || "";
+            if (cur.startsWith("blob:")) {
+              const mapped = window.__gemBlobUrlMap && typeof window.__gemBlobUrlMap.has === "function"
+                ? window.__gemBlobUrlMap.has(cur)
+                : true;
+              return !(mapped && img.complete && (img.naturalWidth || 0) > 0);
+            }
+            return !(img.complete && (img.naturalWidth || 0) > 0);
+          })
+      );
+
+      const rawTurn = targetEl ? extractor.extractModelTurnElement(targetEl) : null;
+      // CRITICAL: Google Angular mounts an empty invisible <spark-waiting-for-user-banner><!----></spark-waiting-for-user-banner>
+      // inside EVERY Task Mode <model-response> from T+0s! Must strictly require visibility + non-empty text!
+      const hasVisibleWaitingBanner = Boolean(
+        targetEl &&
+          Array.from(targetEl.querySelectorAll("spark-waiting-for-user-banner")).some(
+            (b) => isVis(b) && String(b.textContent || "").trim().length > 0
+          )
+      );
+      const awaitingConfirmation = Boolean(
+        rawTurn?.actionConfirmation?.status === "pending" || hasVisibleWaitingBanner
+      );
+      // Require a genuinely VISIBLE primary turn-completion action button (thumb-up/down, copy, regenerate, etc.)
+      // so empty/hidden or placeholder <message-actions> mounted early during Task Mode never trigger early exit.
+      const hasActionBar =
+        awaitingConfirmation ||
+        Boolean(
+          targetEl &&
+            Array.from(
+              targetEl.querySelectorAll(
+                "message-actions button, .response-footer button, .turn-actions button, [data-test-id='thumb-up'], [data-test-id='regenerate'], button[aria-label*='Good response' i], button[aria-label*='Bad response' i], button[aria-label*='Copy' i], button[aria-label*='复制'], button[aria-label*='有帮助']"
+              )
+            ).some(isVis)
+        );
+
+      const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+
+      // Fast, exact Task top-bar status extraction (check Google's exact remy-plan-pill & computer-use elements first!)
+      const cleanTopLabel = (el) => {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll("mat-icon, gem-icon, .material-symbols-outlined, .google-symbols, svg").forEach((n) => n.remove());
+        return String(clone.textContent || el.textContent || "").trim().replace(/\s+/g, " ");
+      };
+      let taskProgressBadge = "";
+      let hasComputer = Boolean(
+        document.querySelector(
+          'computer-use-action-menu button, [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
+        )
+      );
+      const exactPlanPill = document.querySelector("remy-plan-pill button, remy-plan-pill, .remy-plan-pill");
+      if (exactPlanPill && isVis(exactPlanPill)) {
+        const pt = cleanTopLabel(exactPlanPill);
+        const bm = pt.match(/\b(getting started|complete|\d+\s*\/\s*\d+\s*steps?)\b/i);
+        if (bm) taskProgressBadge = bm[1];
+      }
+      if (!taskProgressBadge || !hasComputer) {
+        const headerBtns = Array.from(
+          document.querySelectorAll("header button, top-bar-actions button, .top-bar button, top-bar-actions [role='button']")
+        ).filter(isVis);
+        for (const b of headerBtns) {
+          const rect = b.getBoundingClientRect();
+          if (rect.top > 96 || rect.width > 260) continue;
+          const txt = cleanTopLabel(b);
+          if (!txt || txt.length > 48) continue;
+          if (!hasComputer && (/^computer$/i.test(txt) || (/\bcomputer\b/i.test(txt) && txt.length <= 24))) {
+            hasComputer = true;
+          } else if (!taskProgressBadge) {
+            const bm = txt.match(/\b(getting started|complete|\d+\s*\/\s*\d+\s*steps?)\b/i);
+            if (bm) {
+              taskProgressBadge = bm[1];
+            }
+          }
+        }
+      }
+      const remoteBrowserOpen = Boolean(
+        document.querySelector(
+          'computer-use-panel, remy-computer-use-panel, [data-test-id*="remote-browser"], [aria-label*="Remote browser" i]'
+        ) ||
+          Array.from(document.querySelectorAll("aside, section")).find((el) => {
+            if (!isVis(el) || el.getBoundingClientRect().width <= 240) return false;
+            const t = String(el.textContent || "").trim().slice(0, 120);
+            return t.startsWith("Remote browser") || t.includes("Preparing your computer");
+          })
+      );
+
+      const hasSubstantiveBody = Boolean(
+        String(rawTurn?.markdown || "").trim() ||
+          (Array.isArray(rawTurn?.media) && rawTurn.media.length > 0) ||
+          (Array.isArray(rawTurn?.canvases) && rawTurn.canvases.length > 0) ||
+          (Array.isArray(rawTurn?.generatedFiles) && rawTurn.generatedFiles.length > 0) ||
+          rawTurn?.deepResearchPlan ||
+          rawTurn?.actionConfirmation
+      );
+      const hasErrorNotice = Boolean(
+        targetEl &&
+          targetEl.querySelector('[data-test-id="error-message"], .error-message, .response-error')
+      );
+
+      // Keep Task Mode alive across multi-step transitions (e.g. Getting started -> 1/3 steps -> Remote browser -> Complete)
+      // NEVER let an empty turn with premature action bar or "Finished thinking" terminate Task Mode before real output or "Complete" badge!
+      const isRealGemini = /gemini\.google\.com/i.test(String(location.hostname || ""));
+      const taskBadgeInProgress = Boolean(
+        taskProgressBadge && !/^complete$/i.test(taskProgressBadge)
+      );
+      const thinkingStillActive = Boolean(
+        rawTurn?.thinking?.isThinking &&
+          !hasActionBar &&
+          !String(rawTurn?.markdown || "").trim()
+      );
+      const taskActionBarReady = Boolean(
+        hasActionBar &&
+          (hasSubstantiveBody ||
+            /^complete$/i.test(taskProgressBadge) ||
+            (Number(opts.elapsedMs) >= 22_000 && !taskBadgeInProgress && !remoteBrowserOpen))
+      );
+      const taskModeAwaitingFinish = Boolean(
+        isRealGemini &&
+          opts.isTaskMode &&
+          !awaitingConfirmation &&
+          !hasErrorNotice &&
+          !taskActionBarReady &&
+          !/^complete$/i.test(taskProgressBadge)
+      );
+      const chatModeAwaitingBody = Boolean(
+        isRealGemini &&
+          !opts.isTaskMode &&
+          !awaitingConfirmation &&
+          !hasErrorNotice &&
+          !hasSubstantiveBody &&
+          Number(opts.elapsedMs) < 35_000
+      );
+      const isGenerating = awaitingConfirmation
+        ? false
+        : Boolean(
+            stopBtn ||
+              activeSpinners.length > 0 ||
+              targetBusy ||
+              hasPendingGenImage ||
+              taskBadgeInProgress ||
+              thinkingStillActive ||
+              taskModeAwaitingFinish ||
+              chatModeAwaitingBody
+          );
+
+      return {
+        found: Boolean(targetEl),
+        turnIndex: resolvedTurnIndex,
+        totalTurns: allTurnNodes.length,
+        modelCount: modelNodes.length,
+        isGenerating,
+        hasPendingGenImage,
+        awaitingConfirmation,
+        hasActionBar: opts.isTaskMode && isRealGemini ? taskActionBarReady : hasActionBar,
+        hasSubstantiveBody,
+        signInGate,
+        cid: m ? m[1] : "",
+        taskProgressBadge,
+        hasComputer,
+        remoteBrowserOpen,
+        rawTurn,
+      };
+    },
+    { targetMode, beforeModelCount, turnIndex, isTaskMode, elapsedMs }
+  );
+}
+
+// ============================================================================
+// Page Composer Configuration Helpers (Mode / Model / Thinking / Tools / Temp)
+// ============================================================================
+
+async function configurePageComposer(
+  page,
+  {
+    cid = "",
+    mode = "chat",
+    model = "",
+    thinkingLevel = "",
+    tools = [],
+    temporary = false,
+    imageAspectRatio = "",
+    imageFormat = "",
+    skipModelSwitch = false,
+  } = {}
+) {
+  if (!page || isPageClosed(page)) return;
+
+  // 1. Temporary chat toggle (when starting new temp chat)
+  if (temporary) {
+    await page
+      .evaluate(() => {
+        const btn = document.querySelector(
+          'button[data-test-id="temporary-chat-button"], button[aria-label*="Temporary chat" i], button[aria-label*="临时对话"]'
+        );
+        if (btn && btn.getAttribute("aria-pressed") !== "true" && btn.getAttribute("data-active") !== "true") {
+          btn.click();
+        }
+      })
+      .catch(() => {});
+  }
+
+  // Helper: ensure Chat / Task mode button on Google Gemini composer is genuinely pressed (idempotent & fast)
+  const ensureComposerMode = async (targetMode) => {
+    if (cid || (targetMode !== "task" && targetMode !== "chat")) return;
+    const modeState = await page
+      .evaluate((tm) => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const isActiveEl = (el) => {
+          if (!el) return false;
+          if (
+            el.getAttribute("aria-selected") === "true" ||
+            el.getAttribute("aria-checked") === "true" ||
+            el.getAttribute("aria-pressed") === "true" ||
+            el.getAttribute("data-active") === "true"
+          ) {
+            return true;
+          }
+          const cls = String(el.className || "").toLowerCase();
+          if (/\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked)\b/.test(cls)) {
+            return true;
+          }
+          const parentToggle = el.closest?.("mat-button-toggle, [role='tab'], [role='radio']");
+          if (parentToggle && parentToggle !== el) {
+            const pCls = String(parentToggle.className || "").toLowerCase();
+            if (
+              parentToggle.getAttribute("aria-selected") === "true" ||
+              parentToggle.getAttribute("aria-checked") === "true" ||
+              /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)
+            ) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const candidates = Array.from(
+          document.querySelectorAll('[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]')
+        ).filter((el) => !el.closest("bard-sidenav, side-navigation-v2, mat-nav-list") && isVis(el));
+        const matcher =
+          tm === "task"
+            ? (el) => {
+                const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
+                const t = String(el.textContent || "").trim().toLowerCase();
+                return dm === "task" || t === "task" || t === "任务" || t === "任务模式";
+              }
+            : (el) => {
+                const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
+                const t = String(el.textContent || "").trim().toLowerCase();
+                return dm === "chat" || t === "chat" || t === "对话" || t === "对话模式";
+              };
+        const tab = candidates.find(matcher);
+        if (!tab) return { found: false, alreadyActive: false };
+        if (isActiveEl(tab)) return { found: true, alreadyActive: true };
+        tab.click();
+        return { found: true, alreadyActive: false, clicked: true };
+      }, targetMode)
+      .catch(() => ({ found: false, alreadyActive: false }));
+
+    if (modeState?.alreadyActive) {
+      return;
+    }
+    if (modeState?.clicked) {
+      await page.waitForTimeout?.(180).catch(() => {});
+      return;
+    }
+    // Fallback to Playwright locator click if DOM query missed shadow/late-hydrated toggle
+    if (typeof page.locator === "function") {
+      try {
+        const modeRe = targetMode === "task" ? /^\s*(Task|任务|任务模式)\s*$/i : /^\s*(Chat|对话|对话模式)\s*$/i;
+        const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: modeRe }).first();
+        if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
+          await btnLoc.click({ timeout: 2500 });
+          await page.waitForTimeout?.(200).catch(() => {});
+        }
+      } catch {}
+    }
+  };
+
+  // 2. Chat / Task mode switch (on new conversation)
+  await ensureComposerMode(mode);
+
+  // 3. Model & Thinking level (idempotent: skip clicking if already selected; NEVER open Thinking level in Task mode; always close overlays)
+  const cleanModel = skipModelSwitch ? "" : String(model || "").trim();
+  const cleanThinking = mode === "task" ? "" : normalizeThinkingLevel(thinkingLevel);
+  if (cleanModel || cleanThinking) {
+    const switchRes = await page
+      .evaluate(
+        async ({ wantedModel, wantedThinking, thinkingWords, isTaskMode }) => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          let changedModel = false;
+          let openedMenu = false;
+          const closeOverlay = async () => {
+            const backdrop = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+            if (backdrop) {
+              document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+              await wait(60);
+            }
+          };
+
+          if (wantedModel) {
+            const w = wantedModel.toLowerCase();
+            const trigger = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+            const currentTriggerText = String(trigger?.textContent || "").trim().toLowerCase();
+            const alreadyActive =
+              Boolean(trigger) &&
+              ((w === "auto" && currentTriggerText.includes("auto")) ||
+                (w === "hydrogen" && currentTriggerText.includes("hydrogen")) ||
+                (w === "neon" && currentTriggerText.includes("neon")) ||
+                (w === "carbon" && currentTriggerText.includes("carbon")));
+
+            if (!alreadyActive) {
+              const directModel = Array.from(
+                document.querySelectorAll('[data-mode-id], [data-model-id], option[data-model-id]')
+              ).find((el) => {
+                const id = String(el.getAttribute("data-mode-id") || el.getAttribute("data-model-id") || "").toLowerCase();
+                const txt = String(el.textContent || "").toLowerCase();
+                return id === w || txt.includes(w);
+              });
+              if (directModel && typeof directModel.click === "function") {
+                directModel.click();
+                changedModel = true;
+                await wait(80);
+              } else if (trigger) {
+                trigger.click();
+                openedMenu = true;
+                let items = [];
+                for (let k = 0; k < 12; k += 1) {
+                  await wait(40);
+                  const menu = document.querySelector('[data-test-id="gem-mode-menu"]') || document;
+                  items = Array.from(
+                    menu.querySelectorAll('gem-menu-item[data-mode-id], [role="menuitemradio"], [role="menuitem"]')
+                  );
+                  if (items.length > 0) break;
+                }
+                const hit = items.find((el) => {
+                  const id = String(el.getAttribute("data-mode-id") || "").toLowerCase();
+                  const t = String(el.textContent || "").toLowerCase();
+                  return id === w || t.includes(w);
+                });
+                if (hit) {
+                  hit.click();
+                  changedModel = true;
+                  await wait(120);
+                }
+                await closeOverlay();
+              }
+            }
+          }
+
+          if (!isTaskMode && wantedThinking && Array.isArray(thinkingWords) && thinkingWords.length > 0) {
+            const directThinking = document.querySelector(
+              `button[data-thinking-level="${wantedThinking}"], [role="menuitemradio"][data-thinking-level="${wantedThinking}"]`
+            );
+            if (directThinking) {
+              directThinking.click();
+              await wait(80);
+            } else {
+              const trigger = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+              const curTxt = String(trigger?.textContent || "").trim().toLowerCase();
+              const alreadyMatches =
+                thinkingWords.some((w) => curTxt.includes(w)) ||
+                (wantedThinking === "balanced" && !/\b(low|high)\b|低|高|快速|深度/i.test(curTxt));
+              if (trigger && !alreadyMatches) {
+                trigger.click();
+                openedMenu = true;
+                await wait(160);
+                const tlItem =
+                  document.querySelector('[data-test-id="gem-mode-menu"] gem-menu-item[value="thinking_level"]') ||
+                  Array.from(document.querySelectorAll('[role="menuitem"], gem-menu-item, button')).find((el) =>
+                    /thinking level|思考深度/i.test(String(el.textContent || ""))
+                  );
+                if (tlItem) {
+                  tlItem.click();
+                  await wait(140);
+                  const opts = Array.from(
+                    document.querySelectorAll(
+                      '[data-test-id="gem-mode-menu"] [role="menuitemradio"], [role="menuitemradio"], gem-menu-item'
+                    )
+                  );
+                  const match = opts.find((el) => {
+                    const attr = String(el.getAttribute("data-thinking-level") || "").toLowerCase();
+                    const txt = String(el.textContent || "").toLowerCase();
+                    return attr === wantedThinking || thinkingWords.some((w) => txt.includes(w));
+                  });
+                  if (match) {
+                    match.click();
+                    await wait(100);
+                  }
+                }
+                await closeOverlay();
+              }
+            }
+          }
+          return { changedModel, openedMenu };
+        },
+        {
+          wantedModel: cleanModel,
+          wantedThinking: cleanThinking,
+          thinkingWords: cleanThinking ? THINKING_LEVEL_MATCHERS[cleanThinking] || [] : [],
+          isTaskMode: mode === "task",
+        }
+      )
+      .catch(() => ({ changedModel: false, openedMenu: false }));
+
+    // Guarantee ANY CDK overlay menu is dismissed before typing (even if openedMenu didn't match an item!)
+    if ((switchRes?.openedMenu || switchRes?.changedModel) && page.keyboard && typeof page.keyboard.press === "function") {
+      const hasBackdrop = await page
+        .evaluate(() => Boolean(document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")))
+        .catch(() => false);
+      if (hasBackdrop) {
+        await page.keyboard.press("Escape").catch(() => {});
+        await page.waitForTimeout?.(80).catch(() => {});
+      }
+    }
+    if (switchRes?.changedModel) {
+      // Re-verify Chat/Task toggle stayed pressed ONLY if we actually switched models
+      await ensureComposerMode(mode);
+    }
+  }
+
+  // 4. Tools idempotent toggle
+  const normTools = Array.isArray(tools) ? tools : [];
+  if (mode !== "task" && normTools.length > 0) {
+    for (const toolId of normTools) {
+      const matchers = TOOL_LABEL_MATCHERS[toolId] || [toolId];
+      await page
+        .evaluate(
+          async ({ id, words }) => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const isChecked = (el) =>
+              el.getAttribute("aria-checked") === "true" ||
+              el.getAttribute("aria-pressed") === "true" ||
+              el.getAttribute("data-active") === "true" ||
+              el.querySelector('[aria-checked="true"]') !== null;
+
+            // Direct tool toggle button on composer
+            const direct = document.querySelector(`button[data-tool="${id}"], [data-test-id="tool-${id}"]`);
+            if (direct) {
+              if (!isChecked(direct)) direct.click();
+              return true;
+            }
+
+            // Already active companion chip check
+            if (id === "image_gen") {
+              if (
+                document.querySelector(
+                  'button[aria-label="Deselect Images"], button[aria-label*="Deselect" i][aria-label*="Image" i], input-companion-chip'
+                )
+              ) {
+                return true;
+              }
+            } else if (id === "canvas") {
+              if (document.querySelector('button[aria-label*="Deselect" i][aria-label*="Canvas" i]')) {
+                return true;
+              }
+            }
+
+            const plus = document.querySelector(
+              'button[aria-label="Upload & tools"], button[aria-label*="Open upload"], button[aria-label*="Add files"], button[aria-label*="添加"], button[data-test-id="tools-menu-button"]'
+            );
+            if (!plus) return false;
+            plus.click();
+            await wait(120);
+
+            const findItem = () =>
+              Array.from(
+                document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitem"], gem-menu-item, button[data-tool]')
+              ).find((el) => {
+                const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
+                const txt = String(el.textContent || "").toLowerCase();
+                return attr === id || words.some((w) => txt.includes(w));
+              });
+
+            let item = findItem();
+            if (!item) {
+              const moreTools = Array.from(document.querySelectorAll('[role="menuitem"], gem-menu-item, button')).find(
+                (el) => /more tools|更多工具/i.test(el.textContent || "")
+              );
+              if (moreTools) {
+                moreTools.click();
+                await wait(100);
+                item = findItem();
+              }
+            }
+            if (item && !isChecked(item)) {
+              item.click();
+              return true;
+            }
+            return Boolean(item);
+          },
+          { id: toolId, words: matchers }
+        )
+        .catch(() => {});
+    }
+
+    // Companion image options (aspect ratio / format) when image_gen is enabled
+    if (normTools.includes("image_gen") && (imageAspectRatio || imageFormat)) {
+      await page
+        .evaluate(
+          async ({ aspectRatio, imgFormat }) => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const pick = async (reSrc, val) => {
+              if (!val) return;
+              const re = new RegExp(reSrc, "i");
+              const chip = Array.from(
+                document.querySelectorAll("input-companion-chip button, .input-companion-wrapper button")
+              ).find((b) => re.test(b.getAttribute("aria-label") || "") || re.test(b.textContent || ""));
+              if (!chip) return;
+              chip.click();
+              await wait(100);
+              const vLow = val.trim().toLowerCase();
+              const opt = Array.from(
+                document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], .mat-mdc-menu-item')
+              ).find((o) => {
+                const t = String(o.textContent || "").trim().toLowerCase();
+                return t === vLow || t.includes(vLow);
+              });
+              if (opt) opt.click();
+            };
+            if (aspectRatio && aspectRatio !== "Aspect ratio") {
+              await pick("aspect ratio|画幅比例|1:1|9:16|3:4|4:3|16:9", aspectRatio);
+            }
+            if (imgFormat && imgFormat !== "Format") {
+              await pick("^format$|^image$|^gif$", imgFormat);
+            }
+          },
+          { aspectRatio: String(imageAspectRatio || ""), imgFormat: String(imageFormat || "") }
+        )
+        .catch(() => {});
+    }
+  }
+}
+
+async function submitPromptOnPage(page, promptText) {
+  const textStr = String(promptText ?? "");
+  const hasRealLocator = Boolean(page && typeof page.locator === "function" && page.keyboard && typeof page.keyboard.insertText === "function");
+
+  if (hasRealLocator) {
+    // 0. Ensure no lingering CDK backdrop can swallow clicks on the composer editor
+    const hasOpenBackdrop = await page
+      .evaluate(() => Boolean(document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")))
+      .catch(() => false);
+    if (hasOpenBackdrop && typeof page.keyboard.press === "function") {
+      await page.keyboard.press("Escape").catch(() => {});
+      await page.waitForTimeout?.(80).catch(() => {});
+    }
+
+    // 1. Click real editor via Playwright hit-test so Blink/Quill focuses and places caret reliably
+    const editorLoc = page
+      .locator(
+        'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea[data-test-id="composer-input"], rich-textarea textarea, textarea'
+      )
+      .first();
+    const clickedEditor = await editorLoc.click({ timeout: 4000 }).then(() => true).catch(() => false);
+    if (clickedEditor) {
+      await page.keyboard.insertText(textStr).catch(() => {});
+    }
+
+    // 2. Verify text actually landed in editor; if not, populate via DOM input event fallback
+    const filled = await page.evaluate((text) => {
+      const editor =
+        document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
+        document.querySelector('[contenteditable="true"][role="textbox"]') ||
+        document.querySelector('textarea[data-test-id="composer-input"]') ||
+        document.querySelector('textarea[aria-label*="Gemini" i]') ||
+        document.querySelector("rich-textarea textarea, textarea");
+      if (!editor) return { ok: false, error: "未找到上游对话输入框" };
+      const curVal = String(editor.value !== undefined ? editor.value : editor.textContent || "").trim();
+      if (!curVal && text.trim()) {
+        editor.focus?.();
+        if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
+          editor.value = text;
+          editor.dispatchEvent(new Event("input", { bubbles: true }));
+          editor.dispatchEvent(new Event("change", { bubbles: true }));
+        } else {
+          editor.textContent = text;
+          editor.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+      return { ok: true };
+    }, textStr);
+
+    if (!filled?.ok) {
+      throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "上游输入框不可用");
+    }
+
+    // Record pre-submit DOM counts/path so we NEVER double-submit in Task Mode when Angular takes >450ms to clear editor
+    const preSubmitState = await page
+      .evaluate(() => ({
+        userCount: document.querySelectorAll("user-query, [data-role='user']").length,
+        modelCount: document.querySelectorAll("model-response, [data-role='model']").length,
+        pathname: String(location.pathname || ""),
+      }))
+      .catch(() => ({ userCount: 0, modelCount: 0, pathname: "" }));
+
+    // 3. Wait up to 3000ms for Angular to enable the Send button, then click it (or press Enter)
+    const sendInfo = await page
+      .evaluate(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const findSend = () => {
+          const direct =
+            document.querySelector('button[data-test-id="send-button"]') ||
+            document.querySelector('button[aria-label="Send message"]') ||
+            document.querySelector('button[aria-label="Submit"]') ||
+            document.querySelector('button[aria-label="Send"]') ||
+            document.querySelector('button[aria-label="发送消息"]') ||
+            document.querySelector('button[aria-label="发送"]') ||
+            document.querySelector('button[aria-label="提交"]') ||
+            document.querySelector(".send-button-container button.send-button, input-area-v2 button.send-button, button.send-button");
+          if (direct && isVis(direct)) return direct;
+          const area = document.querySelector("input-area-v2, .input-area-container, main") || document;
+          const btns = Array.from(area.querySelectorAll("button")).filter(isVis);
+          return (
+            btns.find((b) => {
+              const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
+              const mat = String(b.querySelector("mat-icon, gem-icon")?.textContent || b.textContent || "").toLowerCase();
+              return (
+                /send|submit|发送|提交/.test(aria) ||
+                /arrow_upward|send/.test(mat)
+              );
+            }) || null
+          );
+        };
+        for (let i = 0; i < 60; i += 1) {
+          const btn = findSend();
+          if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+            btn.click();
+            return {
+              clicked: true,
+              aria: btn.getAttribute("aria-label") || "",
+              tid: btn.getAttribute("data-test-id") || "",
+              iter: i,
+            };
+          }
+          await wait(50);
+        }
+        return { clicked: false };
+      })
+      .catch((e) => ({ clicked: false, err: String(e?.message || e) }));
+
+    const clickedSend = Boolean(sendInfo?.clicked);
+
+    if (!clickedSend && typeof page.keyboard.press === "function") {
+      await page.keyboard.press("Enter");
+    }
+
+    // 4. Fast-poll submission confirmation on real Gemini pages (exits in ~40ms when confirmed; NEVER double-submits if turn/URL/stop already changed!)
+    if (/gemini\.google\.com/i.test(String(page.url?.() || ""))) {
+      const confirmMaxMs = clickedSend ? 2200 : 700;
+      const confirmed = await page
+        .evaluate(
+          async ({ before, maxWaitMs }) => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const deadline = Date.now() + maxWaitMs;
+            while (Date.now() < deadline) {
+              const stop = document.querySelector(
+                'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]'
+              );
+              if (stop && stop.getBoundingClientRect().width > 0) return true;
+              if (String(location.pathname || "") !== before.pathname) return true;
+              if (document.querySelectorAll("user-query, [data-role='user']").length > before.userCount) return true;
+              if (document.querySelectorAll("model-response, [data-role='model']").length > before.modelCount) return true;
+              if (document.querySelector("remy-plan-pill, computer-use-action-menu, spark-thinking-steps")) return true;
+              const ed =
+                document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
+                document.querySelector('[contenteditable="true"][role="textbox"]') ||
+                document.querySelector("rich-textarea textarea, textarea");
+              const val = String(ed ? (ed.value !== undefined ? ed.value : ed.textContent || "") : "").trim();
+              if (val.length === 0) return true;
+              await wait(40);
+            }
+            return false;
+          },
+          { before: preSubmitState, maxWaitMs: confirmMaxMs }
+        )
+        .catch(() => true);
+
+      if (!confirmed) {
+        const sendLoc = page
+          .locator(
+            'button[aria-label="Send message"], button[aria-label="Submit"], button[aria-label="Send"], button[data-test-id="send-button"], button.send-button'
+          )
+          .first();
+        const clickedAgain = await sendLoc.click({ timeout: 2000 }).then(() => true).catch(() => false);
+        if (!clickedAgain && typeof page.keyboard.press === "function") {
+          await page.keyboard.press("Enter").catch(() => {});
+        }
+      }
+    }
+    return;
+  }
+
+  // Fallback for synthetic/unit-test mock pages without page.keyboard.insertText
+  const filled = await page.evaluate((text) => {
+    const editor =
+      document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
+      document.querySelector('[contenteditable="true"][role="textbox"]') ||
+      document.querySelector('textarea[data-test-id="composer-input"]') ||
+      document.querySelector('textarea[aria-label*="Gemini" i]') ||
+      document.querySelector("rich-textarea textarea, textarea");
+    if (!editor) return { ok: false, error: "未找到上游对话输入框" };
+
+    editor.focus?.();
+    if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
+      editor.value = text;
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+      editor.dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      editor.textContent = text;
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    const sendBtn =
+      document.querySelector('button[data-test-id="send-button"]') ||
+      document.querySelector('button[aria-label="Send message"]') ||
+      document.querySelector('button[aria-label="发送消息"]') ||
+      document.querySelector('button[aria-label="发送"]') ||
+      document.querySelector('button[aria-label="提交"]') ||
+      document.querySelector(".send-button-container button.send-button, input-area-v2 button.send-button");
+
+    if (sendBtn && !sendBtn.disabled) {
+      sendBtn.click();
+      return { ok: true, submittedBy: "click" };
+    }
+    return { ok: true, submittedBy: "enter" };
+  }, promptText);
+
+  if (!filled?.ok) {
+    throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "上游输入框不可用");
+  }
+  if (filled.submittedBy === "enter" && page.keyboard && typeof page.keyboard.press === "function") {
+    await page.keyboard.press("Enter");
+  }
+}
+
+async function attachFilesOnPage(page, stagedFiles = [], signal = null) {
+  if (!page || isPageClosed(page) || !Array.isArray(stagedFiles) || stagedFiles.length === 0) {
+    return;
+  }
+  const filePayloads = stagedFiles
+    .filter((f) => f && Buffer.isBuffer(f.buffer) && f.buffer.length > 0)
+    .map((f) => ({
+      name: String(f.name || "upload.bin"),
+      mimeType: String(f.mimeType || "application/octet-stream"),
+      buffer: f.buffer,
+    }));
+  if (filePayloads.length === 0) return;
+
+  const hasImagePayload = filePayloads.some((f) => /^image\//i.test(f.mimeType));
+  const readComposerPreviewState = () =>
+    page
+      .evaluate((expectImg) => {
+        const area =
+          document.querySelector("input-area-v2, .input-area-container, form") ||
+          document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
+          document;
+        const previews = Array.from(
+          area.querySelectorAll(
+            'uploader-file-preview, xap-deferred-image-loader, .file-preview, .file-preview-container, [data-test-id*="file-preview"], [data-test-id*="cancel-upload"], [data-test-id*="remove-file"], button[aria-label*="Remove file" i], button[aria-label*="Remove image" i], button[aria-label*="移除"]'
+          )
+        );
+        const previewImgs = Array.from(
+          area.querySelectorAll(
+            'uploader-file-preview img, .file-preview img, .file-preview-container img, [data-test-id*="file-preview"] img, input-area-v2 img[src^="blob:"], input-area-v2 img[src^="data:"], input-area-v2 img[src^="https://"]'
+          )
+        );
+        const spinners = Array.from(
+          area.querySelectorAll(
+            'mat-progress-spinner, mat-spinner, [role="progressbar"], .loading-indicator, .uploading'
+          )
+        ).filter((el) => {
+          const st = window.getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
+        });
+        const imgReady =
+          !expectImg ||
+          previewImgs.some((im) => im.complete && (im.naturalWidth || 0) > 0);
+        return {
+          previewCount: previews.length + previewImgs.length,
+          spinnerCount: spinners.length,
+          imgReady,
+        };
+      }, hasImagePayload)
+      .catch(() => ({ previewCount: 0, spinnerCount: 0, imgReady: false }));
+
+  const beforeState = await readComposerPreviewState();
+  let attached = false;
+
+  // 1. Preferred authentic flow: click composer '+' button -> 'Upload files' and fulfill Playwright filechooser
+  if (typeof page.waitForEvent === "function" && typeof page.locator === "function") {
+    const clickedPlus = await page
+      .evaluate(() => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const direct =
+          document.querySelector('button[aria-label="Upload & tools"]') ||
+          document.querySelector('button[aria-label*="upload" i]') ||
+          document.querySelector('button[aria-label*="Add files" i]') ||
+          document.querySelector('button[aria-label*="Attach" i]') ||
+          document.querySelector('button[aria-label*="tools" i]') ||
+          document.querySelector('button[aria-label*="添加"]') ||
+          document.querySelector('button[aria-label*="上传"]') ||
+          document.querySelector('button[data-test-id="tools-menu-button"]');
+        if (direct && isVis(direct)) {
+          direct.click();
+          return true;
+        }
+        // Fallback: leftmost visible button inside the composer container holding rich-textarea / textbox
+        const editor =
+          document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
+          document.querySelector('[contenteditable="true"][role="textbox"]') ||
+          document.querySelector("rich-textarea, textarea");
+        let box = editor?.parentElement || null;
+        while (box && box !== document.body) {
+          const btns = Array.from(box.querySelectorAll("button")).filter(isVis);
+          const r = box.getBoundingClientRect();
+          if (btns.length >= 2 && r.height < 320 && r.width > 240) {
+            btns.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+            btns[0].click();
+            return true;
+          }
+          box = box.parentElement;
+        }
+        return false;
+      })
+      .catch(() => false);
+
+    if (clickedPlus) {
+      await page.waitForTimeout?.(300).catch(() => {});
+      const uploadItemLoc = page
+        .locator('[role="menuitem"], gem-menu-item, .mat-mdc-menu-item, button, li')
+        .filter({ hasText: /upload files|upload image|from device|上传文件|上传图片/i })
+        .first();
+      const hasUploadItem = await uploadItemLoc.isVisible({ timeout: 3000 }).catch(() => false);
+      if (hasUploadItem) {
+        try {
+          const [chooser] = await awaitWithAbort(
+            Promise.all([
+              page.waitForEvent("filechooser", { timeout: 6000 }),
+              uploadItemLoc.click({ timeout: 3000 }),
+            ]),
+            signal
+          );
+          await chooser.setFiles(filePayloads);
+          attached = true;
+        } catch {
+          // Fall through to direct <input type="file"> fallback below
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: attach directly to hidden/mounted <input type="file"> if present
+  if (!attached && typeof page.locator === "function") {
+    const inputLoc = page.locator('input[type="file"]').first();
+    if ((await inputLoc.count().catch(() => 0)) > 0) {
+      await inputLoc.setInputFiles(filePayloads);
+      attached = true;
+    }
+  }
+
+  // Dismiss any lingering overlay menu
+  if (page.keyboard && typeof page.keyboard.press === "function") {
+    const hasBackdrop = await page
+      .evaluate(() => Boolean(document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")))
+      .catch(() => false);
+    if (hasBackdrop) {
+      await page.keyboard.press("Escape").catch(() => {});
+      await page.waitForTimeout?.(120).catch(() => {});
+    }
+  }
+
+  if (!attached) {
+    throw createRelayError(502, "UPSTREAM_BUSY", "未能触发上游文件上传选择器，请稍后重试");
+  }
+
+  // 3. Wait for NEW Gemini composer attachment chip/thumbnail to render and finish uploading
+  const uploadDeadline = Date.now() + 20_000;
+  let seenPreview = false;
+  let stableReadyTicks = 0;
+  while (Date.now() < uploadDeadline) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason || "USER_STOP");
+    }
+    const status = await readComposerPreviewState();
+    if (status.previewCount > beforeState.previewCount) {
+      seenPreview = true;
+    }
+    if (seenPreview && status.spinnerCount === 0 && status.imgReady) {
+      stableReadyTicks += 1;
+      if (stableReadyTicks >= 2) {
+        await page.waitForTimeout?.(500).catch(() => {});
+        break;
+      }
+    } else {
+      stableReadyTicks = 0;
+    }
+    await page.waitForTimeout?.(250).catch(() => {});
+  }
+}
+
+// ============================================================================
+// 1. streamChatMessage
+// ============================================================================
+
+export async function streamChatMessage(runtime, params = {}, emit) {
+  const {
+    userId = "",
+    cid = "",
+    requestId: rawRequestId = "",
+    prompt = "",
+    mode: rawMode = "chat",
+    model = "",
+    thinkingLevel: rawThinkingLevel = "balanced",
+    tools: rawTools = [],
+    uploads: rawUploads = [],
+    stagedFiles: rawStagedFiles = [],
+    gemId = null,
+    temporary = false,
+    imageAspectRatio = "",
+    imageFormat = "",
+    inlineFiles = undefined,
+    signal = null,
+    timeoutMs = undefined,
+    idleTimeoutMs = undefined,
+    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+    executeRpc = executeStreamGenerateRpc,
+    tlsOptions = undefined,
+    httpsRequest = undefined,
+    agent = undefined,
+    signMediaToken = undefined,
+    wizTokens = null,
+  } = params || {};
+
+  // Hard guard: legacy inlineFiles base64 transport is completely abolished
+  if (hasInlineFilesPayload(inlineFiles)) {
+    throw createRelayError(400, "UNSUPPORTED_FILE", "已废除 inlineFiles 内联传输，请改用流式上传通道");
+  }
+
+  const mode = String(rawMode || "chat").trim().toLowerCase();
+  if (!VALID_CHAT_MODES.includes(mode)) {
+    throw createRelayError(400, "FORBIDDEN", `不支持的对话模式（仅允许 ${VALID_CHAT_MODES.join(" / ")}）`);
+  }
+
+  const rawThinkingStr = String(rawThinkingLevel ?? "").trim();
+  const thinkingLevel = rawThinkingStr ? normalizeThinkingLevel(rawThinkingStr) : "";
+  if (rawThinkingStr && !thinkingLevel) {
+    throw createRelayError(
+      400,
+      "FORBIDDEN",
+      `不支持的思考深度（仅允许 ${VALID_THINKING_LEVELS.join(" / ")}）`
+    );
+  }
+
+  const normalizedTools = normalizeRpcTools(rawTools).filter((t) => VALID_CHAT_TOOLS.includes(t));
+  const normalizedUploads = normalizeUploadList(rawUploads);
+  const validStagedFiles = Array.isArray(rawStagedFiles)
+    ? rawStagedFiles.filter((f) => f && Buffer.isBuffer(f.buffer) && f.buffer.length > 0)
+    : [];
+  const promptText = String(prompt ?? "");
+  if (!promptText.trim() && normalizedUploads.length === 0) {
+    throw createRelayError(400, "FORBIDDEN", "请输入消息内容或附加流式上传文件");
+  }
+
+  const initialCid = normalizeCid(cid);
+  const cleanGemId = gemId ? String(gemId).trim() : "";
+  const isTemporary = Boolean(temporary) || Boolean(initialCid && runtime?.isTempSession?.(initialCid));
+  const canUsePageNativeAttach =
+    normalizedUploads.length > 0 &&
+    validStagedFiles.length === normalizedUploads.length &&
+    !tlsOptions &&
+    executeRpc === executeStreamGenerateRpc &&
+    (runtime?.page ? typeof runtime.page.locator === "function" : typeof runtime?.ensureReady === "function");
+  const useRpcUploadPath = normalizedUploads.length > 0 && !canUsePageNativeAttach;
+
+  assertRuntimeAvailable(runtime, {
+    cid: initialCid,
+    userId,
+    requiresPageNavigation: !useRpcUploadPath,
+  });
+
+  const requestId = String(rawRequestId || "").trim() || generateRequestId("chat");
+  const state = getRuntimeState(runtime);
+  const tripletEmitter = createTripletEmitter(emit, { userId, cid: initialCid, requestId });
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  const tracker = new TurnDeltaTracker({
+    meta: {
+      cid: initialCid,
+      mode,
+      model: String(model || ""),
+      thinkingLevel,
+      tools: normalizedTools,
+      gemId: cleanGemId || null,
+      temporary: isTemporary,
+    },
+  });
+
+  const activeRecord = createActiveStreamRecord({
+    requestId,
+    userId,
+    tripletEmitter,
+    controller,
+    tracker,
+    usesPage: !useRpcUploadPath,
+    turnIndex: 0,
+  });
+
+  state.activeStreams.set(requestId, activeRecord);
+  runtime.registerAbort?.(requestId, controller);
+
+  if (isTemporary && initialCid) {
+    runtime.markTempSession?.(initialCid);
+  }
+
+  const heartbeat = startSseHeartbeat(emit, {
+    intervalMs: heartbeatIntervalMs,
+    signal: controller.signal,
+  });
+
+  const effectiveTimeoutMs =
+    Number(timeoutMs) > 0 ? Number(timeoutMs) : mode === "task" ? DEFAULT_TASK_TIMEOUT_MS : DEFAULT_CHAT_TIMEOUT_MS;
+
+  let observerHandle = null;
+  let wakeup = null;
+
+  try {
+    const result = await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) {
+          throw createAbortError(controller.signal.reason || "USER_STOP");
+        }
+        assertRuntimeAvailable(activeRt, {
+          cid: initialCid,
+          userId,
+          requiresPageNavigation: !useRpcUploadPath,
+        });
+        await activeRt.ensureReady?.();
+        if (controller.signal.aborted) {
+          throw createAbortError(controller.signal.reason || "USER_STOP");
+        }
+
+        // Path A: M01 uploadPath -> M02 zero-buffering incremental executeStreamGenerateRpc
+        if (useRpcUploadPath) {
+          tripletEmitter.emitEvent("status", {
+            stage: "streaming",
+            message: "正在流式发送至 Gemini…",
+          });
+
+          let wiz = wizTokens && typeof wizTokens === "object" ? wizTokens : null;
+          if (!wiz && activeRt.page && !isPageClosed(activeRt.page)) {
+            wiz = await activeRt.page
+              .evaluate(() => ({
+                at: String(window.WIZ_global_data?.SNlM0e || ""),
+                bl: String(window.WIZ_global_data?.cfb2h || ""),
+                sid: String(window.WIZ_global_data?.FdrFJe || ""),
+              }))
+              .catch(() => null);
+          }
+          if (!wiz || !String(wiz.at || "").trim()) {
+            throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+          }
+
+          const cookieHeader = (await runtime.getGoogleCookieHeader?.("https://gemini.google.com")) || "";
+          const KNOWN_MODE_IDS = {
+            auto: "1d44b34bcaa1c04d",
+            hydrogen: "56fdd199312815e2",
+            neon: "797f3d0293f288ad",
+            carbon: "95a4c0abcba24364",
+          };
+          const normModelKey = String(model || "").trim().toLowerCase();
+          const matchedModelEntry = Array.isArray(runtime.lastModels?.models)
+            ? runtime.lastModels.models.find(
+                (m) => String(m?.id || "").toLowerCase() === normModelKey || String(m?.triggerLabel || "").toLowerCase() === normModelKey
+              )
+            : null;
+          const resolvedModeId = String(matchedModelEntry?.modeId || KNOWN_MODE_IDS[normModelKey] || "").trim();
+          const rpcReq = buildStreamGenerateRequest({
+            prompt: promptText,
+            cid: tripletEmitter.getCid(),
+            model: String(model || ""),
+            modelHeaderId: resolvedModeId,
+            thinkingLevel,
+            tools: normalizedTools,
+            uploads: normalizedUploads,
+            gemId: cleanGemId,
+            temporary: isTemporary,
+            at: wiz.at,
+            bl: wiz.bl,
+            sid: wiz.sid,
+            wireFormat: tlsOptions ? "compat" : "google",
+          });
+
+          const proxyUrl = runtime.getProxyUrl?.() || DEFAULT_LOCAL_PROXY_URL;
+          let stopped = false;
+
+          try {
+            for await (const frame of executeRpc({
+              request: rpcReq,
+              proxyUrl,
+              cookieHeader,
+              signal: controller.signal,
+              timeoutMs: effectiveTimeoutMs,
+              idleTimeoutMs,
+              tlsOptions,
+              httpsRequest,
+              agent,
+              userId: String(userId || ""),
+              slotId: runtime.slotId || "",
+              runtime,
+              signMediaToken,
+            })) {
+              if (frame?.error) {
+                throw createRelayError(
+                  frame.error.status || 502,
+                  frame.error.code || "PROXY_10808_ERROR",
+                  frame.error.message || "上游 RPC 返回异常"
+                );
+              }
+              if (frame?.cid) {
+                tripletEmitter.setCid(frame.cid);
+              }
+              if (frame?.kind === "end") {
+                continue;
+              }
+              const diff = tracker.push(frame);
+              if (diff.hasChanges) {
+                const events = tracker.toSseEvents(diff, tripletEmitter.getTriplet());
+                for (const ev of events) {
+                  tripletEmitter.emitEvent(ev.event, ev.data);
+                }
+              }
+              if (controller.signal.aborted) {
+                stopped = true;
+                break;
+              }
+            }
+          } catch (rpcErr) {
+            if (isAbortError(rpcErr) || controller.signal.aborted) {
+              stopped = true;
+            } else {
+              throw rpcErr;
+            }
+          }
+
+          const resolvedCid = tripletEmitter.getCid();
+          if (isTemporary && resolvedCid) {
+            runtime.markTempSession?.(resolvedCid);
+          } else {
+            safeInvalidateConvCache(runtime, resolvedCid, { isTemporary });
+          }
+
+          const finalTurn = buildPartialTurnFromTracker(tracker, {
+            turnIndex: activeRecord.turnIndex,
+            latestTurn: activeRecord.latestTurn,
+          });
+          const donePayload = activeRecord.emitDoneOnce({ stopped, turn: finalTurn });
+          return {
+            ok: true,
+            cid: resolvedCid,
+            requestId,
+            stopped,
+            turn: donePayload?.turn || finalTurn,
+            meta: donePayload?.meta || tracker.getSnapshot().meta,
+          };
+        }
+
+        // Path B: Page interactive streaming via MutationObserver push bridge + 80ms fallback
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+
+        activeRecord.startedOnPage = true;
+        activeRecord.page = page;
+        try {
+          await navigatePageIfNeeded(page, runtime, {
+            cid: initialCid,
+            gemId: cleanGemId,
+            forceNewChat: !initialCid && !cleanGemId,
+            waitSelector: initialCid
+              ? "model-response, [data-role='model']"
+              : "rich-textarea, [contenteditable='true'], textarea, model-response",
+            signal: controller.signal,
+          });
+
+          // Ensure Gemini's Angular composer shell (model selector / hydrated input) has mounted before clicking controls
+          if (typeof page.waitForSelector === "function" && /gemini\.google\.com/i.test(String(page.url?.() || ""))) {
+            await awaitWithAbort(
+              page
+                .waitForSelector('[data-test-id="bard-mode-menu-button"]', { timeout: 10_000 })
+                .catch(() => {}),
+              controller.signal
+            );
+          }
+
+          const requestedModelLower = String(model || "").trim().toLowerCase();
+          // Default unspecified Chat Mode turns to 'auto' (so Task Mode's 'neon' never bleeds into Chat),
+          // while always honoring explicit user model choices including Neon and Carbon.
+          const effectivePageModel = mode === "chat" && !requestedModelLower ? "auto" : model;
+
+          const nativeX11Display = /gemini\.google\.com/i.test(String(page.url?.() || ""))
+            ? String(activeRt.nativeX11Display || "").trim()
+            : "";
+
+          if (nativeX11Display && typeof page.waitForTimeout === "function") {
+            await page.waitForTimeout(1200).catch(() => {});
+          }
+
+          const hasImageGenTool = normalizedTools.includes("image_gen");
+          const nonImageTools = normalizedTools.filter((t) => t !== "image_gen");
+          const needsComposerDomConfig =
+            !nativeX11Display ||
+            mode === "task" ||
+            isTemporary ||
+            nonImageTools.length > 0 ||
+            (Boolean(thinkingLevel) && normalizeThinkingLevel(thinkingLevel) !== "balanced");
+
+          if (needsComposerDomConfig) {
+            await configurePageComposer(page, {
+              cid: initialCid,
+              mode,
+              model: effectivePageModel,
+              thinkingLevel,
+              tools: nativeX11Display ? nonImageTools : normalizedTools,
+              temporary: isTemporary,
+              imageAspectRatio: nativeX11Display ? "" : imageAspectRatio,
+              imageFormat: nativeX11Display ? "" : imageFormat,
+              skipModelSwitch: Boolean(nativeX11Display && mode !== "task"),
+            });
+          }
+
+          if (canUsePageNativeAttach && validStagedFiles.length > 0) {
+            tripletEmitter.emitEvent("status", {
+              stage: "streaming",
+              message: "正在上传附件至 Gemini…",
+            });
+            await attachFilesOnPage(page, validStagedFiles, controller.signal);
+          }
+
+          // When continuing an existing conversation (initialCid), guarantee existing <model-response> turns
+          // have hydrated before measuring beforeModelCount so Turn N+1 never misreads Turn N as the new reply.
+          if (initialCid && /gemini\.google\.com/i.test(String(page.url?.() || ""))) {
+            await awaitWithAbort(
+              page
+                .evaluate(async () => {
+                  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+                  const deadline = Date.now() + 6000;
+                  let lastCount = -1;
+                  let stableTicks = 0;
+                  while (Date.now() < deadline) {
+                    const cnt = document.querySelectorAll("model-response, [data-role='model']").length;
+                    if (cnt > 0 && cnt === lastCount) {
+                      stableTicks += 1;
+                      if (stableTicks >= 3) return cnt;
+                    } else {
+                      lastCount = cnt;
+                      stableTicks = 0;
+                    }
+                    await wait(80);
+                  }
+                  return Math.max(0, lastCount);
+                })
+                .catch(() => 0),
+              controller.signal
+            );
+          }
+
+          const isRealGeminiChat =
+            mode === "chat" &&
+            !canUsePageNativeAttach &&
+            /gemini\.google\.com/i.test(String(page.url?.() || ""));
+          const maxSubmitAttempts = isRealGeminiChat ? 2 : 1;
+          let loopRes = null;
+
+          for (let attempt = 1; attempt <= maxSubmitAttempts; attempt += 1) {
+            const beforeModelCount = await page
+              .evaluate(() => document.querySelectorAll("model-response, [data-role='model']").length)
+              .catch(() => 0);
+
+            if (observerHandle) {
+              await observerHandle.disconnect?.().catch?.(() => {});
+              observerHandle = null;
+            }
+            wakeup = createWakeupChannel();
+            // In native X11 Chrome mode, NEVER call page.exposeFunction (Runtime.addBinding / addScriptToEvaluateOnNewDocument)
+            // so Chrome tabs remain 100% free of injected CDP bindings across navigations; use 120ms polling instead.
+            observerHandle = nativeX11Display
+              ? { hasRealBridge: false, disconnect: async () => {} }
+              : await attachPageMutationObserver(page, () => wakeup.trigger());
+
+            tripletEmitter.emitEvent("status", {
+              stage: attempt > 1 ? "retrying" : "streaming",
+              message:
+                attempt > 1
+                  ? "上游模型通道暂无响应，正在自动重新发送…"
+                  : mode === "task"
+                    ? "正在同步任务执行环境…"
+                    : "正在生成回复…",
+            });
+
+            const streamStartedAt = Date.now();
+            if (nativeX11Display) {
+              await x11SubmitPromptOnPage(page, {
+                display: nativeX11Display,
+                promptText,
+                mode,
+                model: effectivePageModel,
+                enableImageTool: mode !== "task" && hasImageGenTool,
+                imageAspectRatio: mode !== "task" && hasImageGenTool ? imageAspectRatio : "",
+                imageFormat: mode !== "task" && hasImageGenTool ? imageFormat : "",
+                withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
+                signal: controller.signal,
+              });
+            } else {
+              await submitPromptOnPage(page, promptText);
+            }
+
+            try {
+              loopRes = await runPageStreamingLoop({
+                runtime: activeRt,
+                page,
+                tripletEmitter,
+                controller,
+                tracker,
+                activeRecord,
+                wakeup,
+                pollIntervalMs: nativeX11Display ? Math.min(Number(pollIntervalMs) || 120, 120) : pollIntervalMs,
+                timeoutMs: effectiveTimeoutMs,
+                stallTimeoutMs: isRealGeminiChat ? (hasImageGenTool ? 65_000 : 28_000) : 0,
+                expectChange: false,
+                stableTicksRequired: mode === "task" ? 4 : 2,
+                readSnapshot: () =>
+                  readModelTurnSnapshotFromPage(page, {
+                    targetMode: "latest",
+                    beforeModelCount,
+                    isTaskMode: mode === "task",
+                    elapsedMs: Date.now() - streamStartedAt,
+                  }),
+              });
+              break;
+            } catch (loopErr) {
+              if (loopErr?.code === "UPSTREAM_STREAM_STALL" && !controller.signal.aborted) {
+                await clickUpstreamStopButton(page, 1200).catch(() => {});
+                if (attempt < maxSubmitAttempts) {
+                  // Cleanly reload target page & re-apply exact requested model before auto-retrying
+                  const retryUrl = initialCid
+                    ? `${resolveAppOrigin(page, activeRt)}/app/${encodeURIComponent(initialCid)}`
+                    : `${resolveAppOrigin(page, activeRt)}/app`;
+                  await awaitWithAbort(
+                    page.goto(retryUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }),
+                    controller.signal
+                  );
+                  if (typeof page.waitForSelector === "function") {
+                    await awaitWithAbort(
+                      page
+                        .waitForSelector(
+                          initialCid ? "model-response, [data-role='model']" : '[data-test-id="bard-mode-menu-button"]',
+                          { timeout: 10_000 }
+                        )
+                        .catch(() => {}),
+                      controller.signal
+                    );
+                  }
+                  if (needsComposerDomConfig) {
+                    await configurePageComposer(page, {
+                      cid: initialCid,
+                      mode,
+                      model: effectivePageModel,
+                      thinkingLevel,
+                      tools: nativeX11Display ? nonImageTools : normalizedTools,
+                      temporary: isTemporary,
+                      imageAspectRatio: nativeX11Display ? "" : imageAspectRatio,
+                      imageFormat: nativeX11Display ? "" : imageFormat,
+                      skipModelSwitch: Boolean(nativeX11Display && mode !== "task"),
+                    });
+                  }
+                  continue;
+                }
+                const modelTag = String(effectivePageModel || model || "当前").trim();
+                throw createRelayError(
+                  504,
+                  "UPSTREAM_TIMEOUT",
+                  `Google 上游 ${modelTag} 模型通道（processSession）连续两次无响应，请点击重试或切换代理出口 / Auto 模型`
+                );
+              }
+              throw loopErr;
+            }
+          }
+
+          const resolvedCid = loopRes.cid || extractCidFromUrl(page.url?.()) || tripletEmitter.getCid();
+          if (resolvedCid) tripletEmitter.setCid(resolvedCid);
+
+          if (isTemporary && resolvedCid) {
+            runtime.markTempSession?.(resolvedCid);
+          } else {
+            safeInvalidateConvCache(runtime, resolvedCid, { isTemporary });
+          }
+
+          const donePayload = activeRecord.emitDoneOnce({
+            stopped: loopRes.stopped,
+            turn: loopRes.turn,
+          });
+
+          return {
+            ok: true,
+            cid: resolvedCid,
+            requestId,
+            stopped: loopRes.stopped,
+            turn: donePayload?.turn || loopRes.turn,
+            meta: {
+              ...(donePayload?.meta || tracker.getSnapshot().meta),
+              mutationWakeups: loopRes.mutationWakeups,
+              hasMutationBridge: Boolean(observerHandle?.hasRealBridge),
+            },
+          };
+        } finally {
+          activeRecord.startedOnPage = false;
+        }
+      },
+      {
+        priority: "high",
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: initialCid,
+        requestId,
+        timeoutMs: effectiveTimeoutMs,
+        requiresPageNavigation: !useRpcUploadPath,
+        onQueuePosition: createQueuePositionHandler(tripletEmitter),
+      }
+    );
+
+    activeRecord.markSettled(result.turn);
+    return result;
+  } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      const resolvedCid = tripletEmitter.getCid();
+      if (!isTemporary) {
+        safeInvalidateConvCache(runtime, resolvedCid, { isTemporary });
+      }
+      const partialTurn = buildPartialTurnFromTracker(tracker, {
+        turnIndex: activeRecord.turnIndex,
+        latestTurn: activeRecord.latestTurn,
+      });
+      const donePayload = activeRecord.emitDoneOnce({
+        stopped: true,
+        turn: partialTurn,
+      });
+      activeRecord.markSettled(donePayload?.turn || partialTurn);
+      return {
+        ok: true,
+        cid: resolvedCid,
+        requestId,
+        stopped: true,
+        turn: donePayload?.turn || partialTurn,
+        meta: donePayload?.meta || tracker.getSnapshot().meta,
+      };
+    }
+
+    const normalizedErr = normalizeActionError(err);
+    tripletEmitter.emitEvent("error", {
+      code: normalizedErr.code,
+      status: normalizedErr.status,
+      message: normalizedErr.message,
+    });
+    activeRecord.markSettled(null);
+    throw normalizedErr;
+  } finally {
+    wakeup?.dispose();
+    if (observerHandle) {
+      await observerHandle.disconnect().catch(() => {});
+    }
+    heartbeat.stop();
+    cleanupLink();
+    state.activeStreams.delete(requestId);
+    if (activeRecord.stopRequested || controller.signal.aborted) {
+      markStoppedRequestId(state, requestId);
+    }
+    try {
+      runtime.clearAbort?.(requestId);
+    } catch {
+      // Never mask primary error during abort handle cleanup
+    }
+  }
+}
+
+// ============================================================================
+// 2. stopGeneration (Strictly Idempotent Bidirectional Stop)
+// ============================================================================
+
+export async function stopGeneration(runtime, { requestId = "", cid = "" } = {}) {
+  const state = getRuntimeState(runtime);
+  const reqId = String(requestId || "").trim();
+  const fallbackCid = normalizeCid(cid);
+
+  if (!reqId) {
+    return {
+      ok: true,
+      alreadyStopped: true,
+      stopped: true,
+      requestId: "",
+      cid: fallbackCid,
+    };
+  }
+
+  // Concurrent duplicate stop call: coalesce onto in-flight stop and report alreadyStopped: true
+  if (state.stopInFlight.has(reqId)) {
+    const inFlightResult = await state.stopInFlight.get(reqId).catch(() => null);
+    return {
+      ok: true,
+      alreadyStopped: true,
+      stopped: true,
+      requestId: reqId,
+      cid: inFlightResult?.cid || fallbackCid,
+    };
+  }
+
+  const record = state.activeStreams.get(reqId);
+  if (!record) {
+    if (state.stoppedRequestIds.has(reqId)) {
+      return {
+        ok: true,
+        alreadyStopped: true,
+        stopped: true,
+        requestId: reqId,
+        cid: fallbackCid,
+      };
+    }
+
+    // Check if runtime holds an externally registered abort controller for this requestId
+    let externallyAborted = false;
+    try {
+      externallyAborted = Boolean(runtime.abortRequest?.(reqId));
+    } catch {
+      externallyAborted = false;
+    }
+
+    if (!externallyAborted) {
+      return {
+        ok: true,
+        alreadyStopped: true,
+        stopped: true,
+        requestId: reqId,
+        cid: fallbackCid,
+      };
+    }
+
+    await clickUpstreamStopButton(
+      (fallbackCid && runtime.getPageForCid?.(fallbackCid)) || runtime.page,
+      1200
+    ).catch(() => false);
+    try {
+      runtime.clearAbort?.(reqId);
+    } catch {}
+    markStoppedRequestId(state, reqId);
+    return {
+      ok: true,
+      alreadyStopped: false,
+      stopped: true,
+      requestId: reqId,
+      cid: fallbackCid,
+    };
+  }
+
+  const stopPromise = (async () => {
+    record.stopRequested = true;
+
+    // 1. Abort local AbortController & runtime abort registry (cancels queue or 10808 socket immediately)
+    if (!record.controller.signal.aborted) {
+      try {
+        record.controller.abort("USER_STOP");
+      } catch {}
+    }
+    try {
+      runtime.abortRequest?.(reqId);
+    } catch {}
+
+    // 2. Click upstream Stop button on page ONLY when this request actually started running on page
+    if (record.usesPage && record.startedOnPage) {
+      await clickUpstreamStopButton(record.page || runtime.page, 1500).catch(() => false);
+    }
+
+    // 3. Await stream settlement (bounded so stopGeneration never hangs)
+    let waitTimer = null;
+    try {
+      await Promise.race([
+        record.settledPromise,
+        new Promise((resolve) => {
+          waitTimer = setTimeout(resolve, 1500);
+          waitTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (waitTimer) clearTimeout(waitTimer);
+    }
+
+    const partialTurn =
+      record.finalTurn ||
+      buildPartialTurnFromTracker(record.tracker, {
+        turnIndex: record.turnIndex,
+        latestTurn: record.latestTurn,
+      });
+
+    // Ensure done(stopped: true) was emitted exactly once even if still queued when aborted
+    record.emitDoneOnce({ stopped: true, turn: partialTurn });
+
+    const resolvedCid = record.getCid() || fallbackCid;
+    markStoppedRequestId(state, reqId);
+    try {
+      runtime.clearAbort?.(reqId);
+    } catch {}
+
+    return {
+      ok: true,
+      alreadyStopped: false,
+      stopped: true,
+      requestId: reqId,
+      cid: resolvedCid,
+      turn: partialTurn,
+    };
+  })();
+
+  state.stopInFlight.set(reqId, stopPromise);
+  try {
+    return await stopPromise;
+  } finally {
+    state.stopInFlight.delete(reqId);
+  }
+}
+
+// ============================================================================
+// 3. editUserTurn (In-place Branch Recalculation — Never Appends Duplicate Turn)
+// ============================================================================
+
+export async function editUserTurn(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    requestId: rawRequestId = "",
+    turnIndex,
+    prompt = "",
+    signal = null,
+    timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
+    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+  } = {},
+  emit
+) {
+  const cleanCid = assertNonEmptyCid(cid);
+  const targetTurnIndex = assertNonNegativeInteger(turnIndex, "turnIndex");
+  const nextPrompt = String(prompt ?? "").trim();
+  if (!nextPrompt) {
+    throw createRelayError(400, "FORBIDDEN", "编辑后的提问内容不能为空");
+  }
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  const requestId = String(rawRequestId || "").trim() || generateRequestId("edit");
+  const state = getRuntimeState(runtime);
+  const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  const tracker = new TurnDeltaTracker({ meta: { cid: cleanCid, action: "edit", editedUserTurnIndex: targetTurnIndex } });
+  const targetModelTurnIndex = targetTurnIndex + 1;
+
+  const activeRecord = createActiveStreamRecord({
+    requestId,
+    userId,
+    tripletEmitter,
+    controller,
+    tracker,
+    usesPage: true,
+    turnIndex: targetModelTurnIndex,
+  });
+  state.activeStreams.set(requestId, activeRecord);
+  runtime.registerAbort?.(requestId, controller);
+
+  const heartbeat = startSseHeartbeat(emit, {
+    intervalMs: heartbeatIntervalMs,
+    signal: controller.signal,
+  });
+
+  let observerHandle = null;
+  let wakeup = null;
+
+  try {
+    const result = await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) throw createAbortError("USER_STOP");
+        assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+        await activeRt.ensureReady?.();
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+
+        activeRecord.startedOnPage = true;
+        activeRecord.page = page;
+        try {
+          await navigatePageIfNeeded(page, runtime, {
+            cid: cleanCid,
+            waitSelector: "user-query, model-response, [data-role='user']",
+            signal: controller.signal,
+          });
+
+          // Capture paired model turn baseline before triggering in-place edit
+          const beforeSnap = await readModelTurnSnapshotFromPage(page, {
+            targetMode: "afterUserTurn",
+            turnIndex: targetTurnIndex,
+          });
+          const previousFingerprint = beforeSnap?.found ? fingerprintRawTurn(beforeSnap.rawTurn) : null;
+
+          // Open inline editor on target user-query (strictly in-place, never bottom composer)
+          const opened = await page.evaluate((idx) => {
+            const allTurns = Array.from(
+              document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+            );
+            const userEl = allTurns[idx];
+            if (!userEl) return { ok: false, code: "NOT_FOUND", message: "未找到目标提问轮次" };
+            const isUser =
+              userEl.tagName.toLowerCase() === "user-query" ||
+              String(userEl.getAttribute("data-role") || "").toLowerCase() === "user";
+            if (!isUser) {
+              return { ok: false, code: "NOT_FOUND", message: "目标轮次不是用户提问，无法执行就地编辑" };
+            }
+            userEl.scrollIntoView?.({ block: "center" });
+            const editBtn =
+              userEl.querySelector('button[data-test-id="edit-turn"]') ||
+              userEl.querySelector('button[data-test-id="edit-query"]') ||
+              userEl.querySelector('button[aria-label*="Edit" i]') ||
+              userEl.querySelector('button[aria-label*="编辑"]');
+            if (!editBtn || editBtn.disabled) {
+              return { ok: false, code: "NOT_FOUND", message: "未找到上游就地编辑按钮" };
+            }
+            editBtn.click();
+            return { ok: true };
+          }, targetTurnIndex);
+
+          if (!opened?.ok) {
+            throw createRelayError(404, "NOT_FOUND", opened?.message || "未找到目标提问轮次");
+          }
+
+          // Wait briefly for inline input to mount inside the target user turn
+          if (typeof page.waitForFunction === "function") {
+            await page
+              .waitForFunction(
+                (idx) => {
+                  const allTurns = Array.from(
+                    document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+                  );
+                  const el = allTurns[idx];
+                  return Boolean(el && el.querySelector('textarea, [contenteditable="true"], input[type="text"]'));
+                },
+                targetTurnIndex,
+                { timeout: 3000 }
+              )
+              .catch(() => {});
+          }
+
+          wakeup = createWakeupChannel();
+          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+
+          tripletEmitter.emitEvent("status", {
+            stage: "editing",
+            message: "正在重新生成分支回复…",
+          });
+
+          const submitted = await page.evaluate(
+            ({ idx, text }) => {
+              const allTurns = Array.from(
+                document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+              );
+              const userEl = allTurns[idx];
+              if (!userEl) return { ok: false, message: "目标提问轮次已失效" };
+              const input = userEl.querySelector('textarea, [contenteditable="true"], input[type="text"]');
+              if (!input) return { ok: false, message: "未找到就地编辑输入框" };
+
+              input.focus?.();
+              if (input.tagName === "TEXTAREA" || input.tagName === "INPUT") {
+                input.value = text;
+                input.dispatchEvent(new Event("input", { bubbles: true }));
+                input.dispatchEvent(new Event("change", { bubbles: true }));
+              } else {
+                input.textContent = text;
+                input.dispatchEvent(new Event("input", { bubbles: true }));
+              }
+
+              const saveBtn =
+                userEl.querySelector('button[data-test-id="save-edit"]') ||
+                userEl.querySelector('button[data-test-id="submit-edit"]') ||
+                userEl.querySelector('button[aria-label*="Update" i]') ||
+                userEl.querySelector('button[aria-label*="Save" i]') ||
+                userEl.querySelector('button[aria-label*="更新"]') ||
+                userEl.querySelector('button[aria-label*="保存"]') ||
+                userEl.querySelector('button.update-button, button[type="submit"]');
+              if (!saveBtn || saveBtn.disabled) {
+                return { ok: false, message: "未找到就地编辑保存按钮" };
+              }
+              saveBtn.click();
+              return { ok: true };
+            },
+            { idx: targetTurnIndex, text: nextPrompt }
+          );
+
+          if (!submitted?.ok) {
+            throw createRelayError(502, "PROXY_10808_ERROR", submitted?.message || "就地编辑提交失败");
+          }
+
+          const loopRes = await runPageStreamingLoop({
+            runtime,
+            page,
+            tripletEmitter,
+            controller,
+            tracker,
+            activeRecord,
+            wakeup,
+            pollIntervalMs,
+            timeoutMs,
+            previousFingerprint,
+            expectChange: true,
+            readSnapshot: () =>
+              readModelTurnSnapshotFromPage(page, {
+                targetMode: "afterUserTurn",
+                turnIndex: targetTurnIndex,
+              }),
+          });
+
+          safeInvalidateConvCache(runtime, cleanCid);
+
+          const donePayload = activeRecord.emitDoneOnce({
+            stopped: loopRes.stopped,
+            turn: loopRes.turn,
+            extra: {
+              branchReplaced: true,
+              editedUserTurnIndex: targetTurnIndex,
+              turnIndex: loopRes.turnIndex,
+            },
+          });
+
+          return {
+            ok: true,
+            cid: cleanCid,
+            requestId,
+            editedUserTurnIndex: targetTurnIndex,
+            turnIndex: loopRes.turnIndex,
+            branchReplaced: true,
+            stopped: loopRes.stopped,
+            turn: donePayload?.turn || loopRes.turn,
+          };
+        } finally {
+          activeRecord.startedOnPage = false;
+        }
+      },
+      {
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: cleanCid,
+        requestId,
+        timeoutMs,
+        onQueuePosition: createQueuePositionHandler(tripletEmitter),
+      }
+    );
+
+    activeRecord.markSettled(result.turn);
+    return result;
+  } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      safeInvalidateConvCache(runtime, cleanCid);
+      const partialTurn = buildPartialTurnFromTracker(tracker, {
+        turnIndex: activeRecord.turnIndex,
+        latestTurn: activeRecord.latestTurn,
+      });
+      const donePayload = activeRecord.emitDoneOnce({
+        stopped: true,
+        turn: partialTurn,
+        extra: { branchReplaced: true, editedUserTurnIndex: targetTurnIndex, turnIndex: activeRecord.turnIndex },
+      });
+      activeRecord.markSettled(donePayload?.turn || partialTurn);
+      return {
+        ok: true,
+        cid: cleanCid,
+        requestId,
+        editedUserTurnIndex: targetTurnIndex,
+        turnIndex: activeRecord.turnIndex,
+        branchReplaced: true,
+        stopped: true,
+        turn: donePayload?.turn || partialTurn,
+      };
+    }
+
+    const normalizedErr = normalizeActionError(err);
+    tripletEmitter.emitEvent("error", {
+      code: normalizedErr.code,
+      status: normalizedErr.status,
+      message: normalizedErr.message,
+    });
+    activeRecord.markSettled(null);
+    throw normalizedErr;
+  } finally {
+    wakeup?.dispose();
+    if (observerHandle) await observerHandle.disconnect().catch(() => {});
+    heartbeat.stop();
+    cleanupLink();
+    state.activeStreams.delete(requestId);
+    if (activeRecord.stopRequested || controller.signal.aborted) {
+      markStoppedRequestId(state, requestId);
+    }
+    try {
+      runtime.clearAbort?.(requestId);
+    } catch {}
+  }
+}
+
+// ============================================================================
+// 4. regenerateTurn
+// ============================================================================
+
+export async function regenerateTurn(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    requestId: rawRequestId = "",
+    turnIndex,
+    signal = null,
+    timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
+    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+  } = {},
+  emit
+) {
+  const cleanCid = assertNonEmptyCid(cid);
+  const targetTurnIndex = assertNonNegativeInteger(turnIndex, "turnIndex");
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  const requestId = String(rawRequestId || "").trim() || generateRequestId("regen");
+  const state = getRuntimeState(runtime);
+  const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  const tracker = new TurnDeltaTracker({ meta: { cid: cleanCid, action: "regenerate", turnIndex: targetTurnIndex } });
+
+  const activeRecord = createActiveStreamRecord({
+    requestId,
+    userId,
+    tripletEmitter,
+    controller,
+    tracker,
+    usesPage: true,
+    turnIndex: targetTurnIndex,
+  });
+  state.activeStreams.set(requestId, activeRecord);
+  runtime.registerAbort?.(requestId, controller);
+
+  const heartbeat = startSseHeartbeat(emit, {
+    intervalMs: heartbeatIntervalMs,
+    signal: controller.signal,
+  });
+
+  let observerHandle = null;
+  let wakeup = null;
+
+  try {
+    const result = await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) throw createAbortError("USER_STOP");
+        assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+        await activeRt.ensureReady?.();
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+
+        activeRecord.startedOnPage = true;
+        activeRecord.page = page;
+        try {
+          await navigatePageIfNeeded(page, runtime, {
+            cid: cleanCid,
+            waitSelector: "model-response, [data-role='model']",
+            signal: controller.signal,
+          });
+
+          const beforeSnap = await readModelTurnSnapshotFromPage(page, {
+            targetMode: "byTurnIndex",
+            turnIndex: targetTurnIndex,
+          });
+          if (!beforeSnap?.found) {
+            throw createRelayError(404, "NOT_FOUND", "未找到目标助手回复轮次");
+          }
+          const previousFingerprint = fingerprintRawTurn(beforeSnap.rawTurn);
+
+          wakeup = createWakeupChannel();
+          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+
+          tripletEmitter.emitEvent("status", {
+            stage: "regenerating",
+            message: "正在重新生成回复…",
+          });
+
+          const triggered = await page.evaluate(async (idx) => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const allTurns = Array.from(
+              document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+            );
+            const modelTurns = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+            let target = allTurns[idx];
+            if (
+              !target ||
+              (target.tagName.toLowerCase() !== "model-response" &&
+                String(target.getAttribute("data-role") || "").toLowerCase() !== "model")
+            ) {
+              target = modelTurns[idx] || null;
+            }
+            if (!target) return { ok: false, message: "未找到目标助手回复轮次" };
+
+            const findRedo = (scope) =>
+              scope.querySelector('[data-test-id="regenerate"]') ||
+              scope.querySelector('button[aria-label*="Regenerate" i]') ||
+              scope.querySelector('button[aria-label*="Redo" i]') ||
+              scope.querySelector('button[aria-label*="重新生成"]');
+
+            let btn = findRedo(target);
+            if (!btn) {
+              const moreBtn = target.querySelector('button[aria-label*="More" i], button[aria-label*="更多"]');
+              if (moreBtn) {
+                moreBtn.click();
+                await wait(120);
+                btn = Array.from(document.querySelectorAll('[role="menuitem"], button')).find((el) =>
+                  /regenerate|redo|重新生成/i.test(`${el.getAttribute("aria-label") || ""} ${el.textContent || ""}`)
+                );
+              }
+            }
+            if (!btn || btn.disabled) {
+              return { ok: false, message: "未找到上游重新生成按钮" };
+            }
+            btn.click();
+            return { ok: true };
+          }, targetTurnIndex);
+
+          if (!triggered?.ok) {
+            throw createRelayError(404, "NOT_FOUND", triggered?.message || "未找到上游重新生成按钮");
+          }
+
+          const loopRes = await runPageStreamingLoop({
+            runtime,
+            page,
+            tripletEmitter,
+            controller,
+            tracker,
+            activeRecord,
+            wakeup,
+            pollIntervalMs,
+            timeoutMs,
+            previousFingerprint,
+            expectChange: true,
+            readSnapshot: () =>
+              readModelTurnSnapshotFromPage(page, {
+                targetMode: "byTurnIndex",
+                turnIndex: targetTurnIndex,
+              }),
+          });
+
+          safeInvalidateConvCache(runtime, cleanCid);
+
+          const donePayload = activeRecord.emitDoneOnce({
+            stopped: loopRes.stopped,
+            turn: loopRes.turn,
+            extra: {
+              turnIndex: loopRes.turnIndex,
+              activeIndex: loopRes.turn.drafts.activeIndex,
+              totalCount: loopRes.turn.drafts.totalCount,
+            },
+          });
+
+          const finalTurn = donePayload?.turn || loopRes.turn;
+          return {
+            ok: true,
+            cid: cleanCid,
+            requestId,
+            turnIndex: loopRes.turnIndex,
+            activeIndex: finalTurn.drafts.activeIndex,
+            totalCount: finalTurn.drafts.totalCount,
+            stopped: loopRes.stopped,
+            turn: finalTurn,
+          };
+        } finally {
+          activeRecord.startedOnPage = false;
+        }
+      },
+      {
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: cleanCid,
+        requestId,
+        timeoutMs,
+        onQueuePosition: createQueuePositionHandler(tripletEmitter),
+      }
+    );
+
+    activeRecord.markSettled(result.turn);
+    return result;
+  } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      safeInvalidateConvCache(runtime, cleanCid);
+      const partialTurn = buildPartialTurnFromTracker(tracker, {
+        turnIndex: activeRecord.turnIndex,
+        latestTurn: activeRecord.latestTurn,
+      });
+      const donePayload = activeRecord.emitDoneOnce({ stopped: true, turn: partialTurn });
+      activeRecord.markSettled(donePayload?.turn || partialTurn);
+      return {
+        ok: true,
+        cid: cleanCid,
+        requestId,
+        turnIndex: activeRecord.turnIndex,
+        activeIndex: partialTurn.drafts.activeIndex,
+        totalCount: partialTurn.drafts.totalCount,
+        stopped: true,
+        turn: donePayload?.turn || partialTurn,
+      };
+    }
+
+    const normalizedErr = normalizeActionError(err);
+    tripletEmitter.emitEvent("error", {
+      code: normalizedErr.code,
+      status: normalizedErr.status,
+      message: normalizedErr.message,
+    });
+    activeRecord.markSettled(null);
+    throw normalizedErr;
+  } finally {
+    wakeup?.dispose();
+    if (observerHandle) await observerHandle.disconnect().catch(() => {});
+    heartbeat.stop();
+    cleanupLink();
+    state.activeStreams.delete(requestId);
+    if (activeRecord.stopRequested || controller.signal.aborted) {
+      markStoppedRequestId(state, requestId);
+    }
+    try {
+      runtime.clearAbort?.(requestId);
+    } catch {}
+  }
+}
+
+// ============================================================================
+// 5. switchDraft
+// ============================================================================
+
+export async function switchDraft(runtime, { userId = "", cid = "", turnIndex, draftIndex, signal = null } = {}) {
+  const cleanCid = assertNonEmptyCid(cid);
+  const targetTurnIndex = assertNonNegativeInteger(turnIndex, "turnIndex");
+  const targetDraftIndex = assertNonNegativeInteger(draftIndex, "draftIndex");
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  return runInRuntimeQueue(
+    runtime,
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
+      if (signal?.aborted) throw createAbortError(signal.reason);
+      assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+      await activeRt.ensureReady?.();
+      const page = activeRt.page;
+      if (!page || isPageClosed(page)) {
+        throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+      }
+
+      await navigatePageIfNeeded(page, runtime, {
+        cid: cleanCid,
+        waitSelector: "model-response, [data-role='model']",
+        signal,
+      });
+
+      const switched = await page.evaluate(
+        async ({ idx, wantedDraft }) => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          const allTurns = Array.from(
+            document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+          );
+          const modelTurns = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+          let target = allTurns[idx];
+          if (
+            !target ||
+            (target.tagName.toLowerCase() !== "model-response" &&
+              String(target.getAttribute("data-role") || "").toLowerCase() !== "model")
+          ) {
+            target = modelTurns[idx] || null;
+          }
+          if (!target) return { ok: false, code: "NOT_FOUND", message: "未找到目标助手回复轮次" };
+
+          const scope = target.querySelector(
+            ".draft-switcher, [data-test-id*='draft'], draft-picker, [data-draft-count], .drafts-container"
+          );
+          if (!scope) {
+            return { ok: false, code: "NOT_FOUND", message: "当前回复未提供多草稿切换器" };
+          }
+
+          // Expand collapsed drafts drawer if a toggle button exists
+          const toggleBtn = scope.querySelector(
+            'button[data-test-id="show-drafts"], button[aria-label*="View other drafts" i], button[aria-label*="Show drafts" i], button[aria-label*="查看其他草稿"]'
+          );
+          let tabs = Array.from(scope.querySelectorAll('[role="tab"], .draft-item, button[data-draft-index]'));
+          if (tabs.length === 0 && toggleBtn) {
+            toggleBtn.click();
+            await wait(120);
+            tabs = Array.from(scope.querySelectorAll('[role="tab"], .draft-item, button[data-draft-index]'));
+          }
+
+          if (tabs.length > 0) {
+            if (wantedDraft >= tabs.length) {
+              return { ok: false, code: "NOT_FOUND", message: `草稿索引 ${wantedDraft} 超出可用范围（共 ${tabs.length} 个）` };
+            }
+            const exact =
+              tabs.find((t) => Number.parseInt(t.getAttribute("data-draft-index") || "", 10) === wantedDraft) ||
+              tabs[wantedDraft];
+            if (!exact) {
+              return { ok: false, code: "NOT_FOUND", message: "目标草稿项不存在" };
+            }
+            exact.click();
+            await wait(80);
+            return { ok: true, totalCount: tabs.length };
+          }
+
+          // Fallback: prev/next stepper buttons with counter
+          const readCounter = () => {
+            const attrTotal = Number.parseInt(
+              scope.getAttribute("data-draft-count") || scope.getAttribute("data-total-drafts") || "",
+              10
+            );
+            const attrActive = Number.parseInt(scope.getAttribute("data-active-draft") || "", 10);
+            if (Number.isInteger(attrTotal) && attrTotal >= 1) {
+              return {
+                active: Number.isInteger(attrActive) && attrActive >= 0 ? attrActive : 0,
+                total: attrTotal,
+              };
+            }
+            const m = String(scope.textContent || "").match(/(\d+)\s*(?:\/|of|／)\s*(\d+)/i);
+            if (m) {
+              return { active: Math.max(0, Number.parseInt(m[1], 10) - 1), total: Number.parseInt(m[2], 10) };
+            }
+            return { active: 0, total: 1 };
+          };
+
+          const initial = readCounter();
+          if (wantedDraft >= initial.total) {
+            return { ok: false, code: "NOT_FOUND", message: `草稿索引 ${wantedDraft} 超出可用范围（共 ${initial.total} 个）` };
+          }
+          const prevBtn = scope.querySelector('button[data-draft-nav="prev"], button[aria-label*="Previous" i], button[aria-label*="上一个"]');
+          const nextBtn = scope.querySelector('button[data-draft-nav="next"], button[aria-label*="Next" i], button[aria-label*="下一个"]');
+          let guard = 0;
+          while (guard < initial.total + 2) {
+            const cur = readCounter();
+            if (cur.active === wantedDraft) break;
+            const btn = wantedDraft > cur.active ? nextBtn : prevBtn;
+            if (!btn || btn.disabled) break;
+            btn.click();
+            await wait(60);
+            guard += 1;
+          }
+          return { ok: true, totalCount: initial.total };
+        },
+        { idx: targetTurnIndex, wantedDraft: targetDraftIndex }
+      );
+
+      if (!switched?.ok) {
+        throw createRelayError(404, "NOT_FOUND", switched?.message || "切换草稿失败");
+      }
+
+      const snap = await readModelTurnSnapshotFromPage(page, {
+        targetMode: "byTurnIndex",
+        turnIndex: targetTurnIndex,
+      });
+      if (!snap?.found || !snap?.rawTurn) {
+        throw createRelayError(404, "NOT_FOUND", "切换草稿后未能读取目标轮次");
+      }
+
+      const turn = await normalizeTurnWithGenUi(page, snap.rawTurn, {
+        runtime,
+        userId,
+        cid: cleanCid,
+        turnIndex: snap.turnIndex,
+        resolveFrames: true,
+      });
+
+      safeInvalidateConvCache(runtime, cleanCid);
+
+      return {
+        ok: true,
+        cid: cleanCid,
+        turnIndex: snap.turnIndex,
+        activeIndex: turn.drafts.activeIndex,
+        totalCount: turn.drafts.totalCount,
+        turn,
+      };
+    },
+    { signal, userId: String(userId || ""), cid: cleanCid }
+  );
+}
+
+// ============================================================================
+// 6. modifyResponse (5-tier Enum Strict Validation + Streaming Rewrite)
+// ============================================================================
+
+export async function modifyResponse(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    requestId: rawRequestId = "",
+    turnIndex,
+    style = "",
+    signal = null,
+    timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
+    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+  } = {},
+  emit
+) {
+  // Strict validation BEFORE touching queue or upstream page
+  const validStyle = validateModifyStyle(style);
+  const cleanCid = assertNonEmptyCid(cid);
+  const targetTurnIndex = assertNonNegativeInteger(turnIndex, "turnIndex");
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  const requestId = String(rawRequestId || "").trim() || generateRequestId("modify");
+  const state = getRuntimeState(runtime);
+  const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  const tracker = new TurnDeltaTracker({
+    meta: { cid: cleanCid, action: "modify", turnIndex: targetTurnIndex, style: validStyle },
+  });
+
+  const activeRecord = createActiveStreamRecord({
+    requestId,
+    userId,
+    tripletEmitter,
+    controller,
+    tracker,
+    usesPage: true,
+    turnIndex: targetTurnIndex,
+  });
+  state.activeStreams.set(requestId, activeRecord);
+  runtime.registerAbort?.(requestId, controller);
+
+  const heartbeat = startSseHeartbeat(emit, {
+    intervalMs: heartbeatIntervalMs,
+    signal: controller.signal,
+  });
+
+  let observerHandle = null;
+  let wakeup = null;
+
+  try {
+    const result = await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) throw createAbortError("USER_STOP");
+        assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+        await activeRt.ensureReady?.();
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+
+        activeRecord.startedOnPage = true;
+        activeRecord.page = page;
+        try {
+          await navigatePageIfNeeded(page, runtime, {
+            cid: cleanCid,
+            waitSelector: "model-response, [data-role='model']",
+            signal: controller.signal,
+          });
+
+          const beforeSnap = await readModelTurnSnapshotFromPage(page, {
+            targetMode: "byTurnIndex",
+            turnIndex: targetTurnIndex,
+          });
+          if (!beforeSnap?.found) {
+            throw createRelayError(404, "NOT_FOUND", "未找到目标助手回复轮次");
+          }
+          const previousFingerprint = fingerprintRawTurn(beforeSnap.rawTurn);
+
+          wakeup = createWakeupChannel();
+          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+
+          tripletEmitter.emitEvent("status", {
+            stage: "modifying",
+            style: validStyle,
+            message: "正在调整回复风格…",
+          });
+
+          const styleWords = MODIFY_STYLE_MATCHERS[validStyle] || [validStyle];
+          const triggered = await page.evaluate(
+            async ({ idx, wantedStyle, words }) => {
+              const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+              const allTurns = Array.from(
+                document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+              );
+              const modelTurns = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+              let target = allTurns[idx];
+              if (
+                !target ||
+                (target.tagName.toLowerCase() !== "model-response" &&
+                  String(target.getAttribute("data-role") || "").toLowerCase() !== "model")
+              ) {
+                target = modelTurns[idx] || null;
+              }
+              if (!target) return { ok: false, message: "未找到目标助手回复轮次" };
+
+              const modifyBtn =
+                target.querySelector('[data-test-id="modify"]') ||
+                target.querySelector('[data-test-id="modify-response"]') ||
+                target.querySelector('button[aria-label*="Modify" i]') ||
+                target.querySelector('button[aria-label*="调整回复"]');
+              if (modifyBtn && !modifyBtn.disabled) {
+                modifyBtn.click();
+                await wait(100);
+              }
+
+              const findOption = () => {
+                const direct = document.querySelector(
+                  `[data-modify-style="${wantedStyle}"], [data-style="${wantedStyle}"], [data-test-id="modify-${wantedStyle}"]`
+                );
+                if (direct) return direct;
+                const candidates = Array.from(
+                  document.querySelectorAll('[role="menuitem"], [role="option"], .modify-option, button[data-style]')
+                );
+                return candidates.find((el) => {
+                  const txt = `${el.getAttribute("aria-label") || ""} ${el.textContent || ""}`.toLowerCase();
+                  return words.some((w) => txt.includes(w));
+                });
+              };
+
+              const opt = findOption();
+              if (!opt || opt.disabled) {
+                return { ok: false, message: `未找到上游「${wantedStyle}」回复风格选项` };
+              }
+              opt.click();
+              return { ok: true };
+            },
+            { idx: targetTurnIndex, wantedStyle: validStyle, words: styleWords }
+          );
+
+          if (!triggered?.ok) {
+            throw createRelayError(404, "NOT_FOUND", triggered?.message || "未找到上游调整回复选项");
+          }
+
+          const loopRes = await runPageStreamingLoop({
+            runtime,
+            page,
+            tripletEmitter,
+            controller,
+            tracker,
+            activeRecord,
+            wakeup,
+            pollIntervalMs,
+            timeoutMs,
+            previousFingerprint,
+            expectChange: true,
+            readSnapshot: () =>
+              readModelTurnSnapshotFromPage(page, {
+                targetMode: "byTurnIndex",
+                turnIndex: targetTurnIndex,
+              }),
+          });
+
+          safeInvalidateConvCache(runtime, cleanCid);
+
+          const donePayload = activeRecord.emitDoneOnce({
+            stopped: loopRes.stopped,
+            turn: loopRes.turn,
+            extra: {
+              turnIndex: loopRes.turnIndex,
+              style: validStyle,
+            },
+          });
+
+          return {
+            ok: true,
+            cid: cleanCid,
+            requestId,
+            turnIndex: loopRes.turnIndex,
+            style: validStyle,
+            stopped: loopRes.stopped,
+            turn: donePayload?.turn || loopRes.turn,
+          };
+        } finally {
+          activeRecord.startedOnPage = false;
+        }
+      },
+      {
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: cleanCid,
+        requestId,
+        timeoutMs,
+        onQueuePosition: createQueuePositionHandler(tripletEmitter),
+      }
+    );
+
+    activeRecord.markSettled(result.turn);
+    return result;
+  } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      safeInvalidateConvCache(runtime, cleanCid);
+      const partialTurn = buildPartialTurnFromTracker(tracker, {
+        turnIndex: activeRecord.turnIndex,
+        latestTurn: activeRecord.latestTurn,
+      });
+      const donePayload = activeRecord.emitDoneOnce({
+        stopped: true,
+        turn: partialTurn,
+        extra: { turnIndex: activeRecord.turnIndex, style: validStyle },
+      });
+      activeRecord.markSettled(donePayload?.turn || partialTurn);
+      return {
+        ok: true,
+        cid: cleanCid,
+        requestId,
+        turnIndex: activeRecord.turnIndex,
+        style: validStyle,
+        stopped: true,
+        turn: donePayload?.turn || partialTurn,
+      };
+    }
+
+    const normalizedErr = normalizeActionError(err);
+    tripletEmitter.emitEvent("error", {
+      code: normalizedErr.code,
+      status: normalizedErr.status,
+      message: normalizedErr.message,
+    });
+    activeRecord.markSettled(null);
+    throw normalizedErr;
+  } finally {
+    wakeup?.dispose();
+    if (observerHandle) await observerHandle.disconnect().catch(() => {});
+    heartbeat.stop();
+    cleanupLink();
+    state.activeStreams.delete(requestId);
+    if (activeRecord.stopRequested || controller.signal.aborted) {
+      markStoppedRequestId(state, requestId);
+    }
+    try {
+      runtime.clearAbort?.(requestId);
+    } catch {}
+  }
+}
+
+// ============================================================================
+// 7. submitFeedback (Strict Enum + Idempotent Undo to "none" + Propagate Write Failures)
+// ============================================================================
+
+export async function submitFeedback(runtime, { userId = "", cid = "", turnIndex, rating = "", signal = null } = {}) {
+  const validRating = validateFeedbackRating(rating);
+  const cleanCid = assertNonEmptyCid(cid);
+  const targetTurnIndex = assertNonNegativeInteger(turnIndex, "turnIndex");
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  return runInRuntimeQueue(
+    runtime,
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
+      if (signal?.aborted) throw createAbortError(signal.reason);
+      assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+      await activeRt.ensureReady?.();
+      const page = activeRt.page;
+      if (!page || isPageClosed(page)) {
+        throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+      }
+
+      await navigatePageIfNeeded(page, runtime, {
+        cid: cleanCid,
+        waitSelector: "model-response, [data-role='model']",
+        signal,
+      });
+
+      let networkWriteError = null;
+      const onResponse = (resp) => {
+        try {
+          const url = String(resp.url?.() || "");
+          const status = Number(resp.status?.() || 0);
+          if (status >= 400 && /feedback|batchexecute|rating/i.test(url)) {
+            networkWriteError = status;
+          }
+        } catch {}
+      };
+      if (typeof page.on === "function") {
+        page.on("response", onResponse);
+      }
+
+      try {
+        const res = await page.evaluate(
+          async ({ idx, wanted }) => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const allTurns = Array.from(
+              document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+            );
+            const modelTurns = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+            let target = allTurns[idx];
+            if (
+              !target ||
+              (target.tagName.toLowerCase() !== "model-response" &&
+                String(target.getAttribute("data-role") || "").toLowerCase() !== "model")
+            ) {
+              target = modelTurns[idx] || null;
+            }
+            if (!target) {
+              return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到目标助手回复轮次" };
+            }
+
+            const upBtn = target.querySelector(
+              '[data-test-id="thumb-up"], button[aria-label*="Good response" i], button[aria-label*="Thumb up" i], button[aria-label*="有帮助"], button[data-feedback="up"]'
+            );
+            const downBtn = target.querySelector(
+              '[data-test-id="thumb-down"], button[aria-label*="Bad response" i], button[aria-label*="Thumb down" i], button[aria-label*="没帮助"], button[data-feedback="down"]'
+            );
+
+            const isBtnActive = (btn) => {
+              if (!btn) return false;
+              const cls = String(btn.className || "").toLowerCase();
+              return (
+                btn.getAttribute("aria-pressed") === "true" ||
+                btn.getAttribute("aria-checked") === "true" ||
+                btn.getAttribute("data-selected") === "true" ||
+                btn.getAttribute("data-active") === "true" ||
+                cls.includes("selected") ||
+                cls.includes("active") ||
+                cls.includes("filled")
+              );
+            };
+
+            const readState = () => {
+              if (isBtnActive(upBtn)) return "up";
+              if (isBtnActive(downBtn)) return "down";
+              return "none";
+            };
+
+            const current = readState();
+            if (current === wanted) {
+              return { ok: true, state: current, unchanged: true };
+            }
+
+            let btnToClick = null;
+            if (wanted === "up") btnToClick = upBtn;
+            else if (wanted === "down") btnToClick = downBtn;
+            else btnToClick = current === "up" ? upBtn : downBtn;
+
+            if (!btnToClick || btnToClick.disabled) {
+              return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到上游反馈操作按钮" };
+            }
+
+            target.removeAttribute("data-feedback-error");
+            btnToClick.click();
+
+            // Wait up to 1200ms for upstream write state transition or error flag
+            const deadline = Date.now() + 1200;
+            while (Date.now() < deadline) {
+              const errMsg =
+                target.getAttribute("data-feedback-error") ||
+                target.querySelector('[data-test-id="feedback-error"]')?.textContent?.trim() ||
+                "";
+              if (errMsg) {
+                return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: errMsg };
+              }
+              if (readState() === wanted) {
+                return { ok: true, state: wanted, unchanged: false };
+              }
+              await wait(40);
+            }
+
+            const finalState = readState();
+            if (finalState !== wanted) {
+              return {
+                ok: false,
+                status: 502,
+                code: "PROXY_10808_ERROR",
+                message: "上游反馈状态未生效，请重试",
+              };
+            }
+            return { ok: true, state: finalState, unchanged: false };
+          },
+          { idx: targetTurnIndex, wanted: validRating }
+        );
+
+        if (networkWriteError) {
+          throw createRelayError(
+            networkWriteError === 401 || networkWriteError === 403 ? 401 : 502,
+            networkWriteError === 401 || networkWriteError === 403 ? "SLOT_AUTH_EXPIRED" : "PROXY_10808_ERROR",
+            `上游反馈回写失败（HTTP ${networkWriteError}）`
+          );
+        }
+
+        if (!res?.ok) {
+          throw createRelayError(
+            res?.status || 502,
+            res?.code || "PROXY_10808_ERROR",
+            res?.message || "反馈提交失败，请重试"
+          );
+        }
+
+        safeInvalidateConvCache(runtime, cleanCid);
+
+        return {
+          ok: true,
+          cid: cleanCid,
+          turnIndex: targetTurnIndex,
+          rating: res.state,
+          feedbackState: res.state,
+          unchanged: Boolean(res.unchanged),
+        };
+      } finally {
+        if (typeof page.off === "function") {
+          page.off("response", onResponse);
+        } else if (typeof page.removeListener === "function") {
+          page.removeListener("response", onResponse);
+        }
+      }
+    },
+    { signal, userId: String(userId || ""), cid: cleanCid }
+  );
+}
+
+// ============================================================================
+// 8. createShareLink (Explicit Visibility Boundary: internal_link vs upstream_public)
+// ============================================================================
+
+function isTrustedPublicShareUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed || /[\r\n\t\x00-\x1f\x7f]/.test(trimmed)) return false;
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:" || u.username || u.password) return false;
+  if (u.hostname.toLowerCase() === "g.co" && u.pathname.startsWith("/gemini/share/")) {
+    return true;
+  }
+  return isAllowedGoogleUrl(trimmed);
+}
+
+export async function createShareLink(runtime, { userId = "", cid = "", mode = "", baseUrl = "", signal = null } = {}) {
+  const validMode = validateShareMode(mode);
+  const cleanCid = assertNonEmptyCid(cid);
+
+  if (validMode === "internal_link") {
+    const cleanBase = String(baseUrl || "").trim().replace(/\/+$/, "");
+    const safeOrigin = /^https?:\/\/[^\s/]+$/i.test(cleanBase) ? cleanBase : "";
+    const url = `${safeOrigin}/#chat/${encodeURIComponent(cleanCid)}`;
+    return {
+      ok: true,
+      cid: cleanCid,
+      mode: "internal_link",
+      url,
+      shareUrl: url,
+      visibility: "internal",
+      visibilityLabel: SHARE_VISIBILITY_LABELS.internal_link,
+      isPublic: false,
+    };
+  }
+
+  // upstream_public mode: strictly forbid temporary sessions and verify real upstream link
+  if (typeof runtime?.isTempSession === "function" && runtime.isTempSession(cleanCid)) {
+    throw createRelayError(400, "FORBIDDEN", "临时对话不支持生成公开分享链接");
+  }
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  return runInRuntimeQueue(
+    runtime,
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
+      if (signal?.aborted) throw createAbortError(signal.reason);
+      assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+      await activeRt.ensureReady?.();
+      const page = activeRt.page;
+      if (!page || isPageClosed(page)) {
+        throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+      }
+
+      await navigatePageIfNeeded(page, runtime, {
+        cid: cleanCid,
+        waitSelector: "model-response, [data-test-id='share'], button[aria-label*='Share' i], button[aria-label*='分享']",
+        signal,
+      });
+
+      try {
+        const extracted = await page.evaluate(async () => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          const shareTrigger =
+            document.querySelector('[data-test-id="share-conversation"]') ||
+            document.querySelector('[data-test-id="share"]') ||
+            document.querySelector('button[aria-label*="Share" i]') ||
+            document.querySelector('button[aria-label*="分享"]');
+          if (!shareTrigger || shareTrigger.disabled) {
+            return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到上游分享入口" };
+          }
+          shareTrigger.click();
+          await wait(150);
+
+          const findDialog = () =>
+            document.querySelector('[role="dialog"], mat-dialog-container, share-dialog, .share-dialog') || document;
+
+          const dialog = findDialog();
+          const createBtn =
+            dialog.querySelector('button[data-test-id="create-public-link"]') ||
+            dialog.querySelector('button[data-action="create-public-link"]') ||
+            Array.from(dialog.querySelectorAll("button")).find((b) =>
+              /create public link|create link|创建公开链接|生成公开链接/i.test(
+                `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`
+              )
+            );
+          if (createBtn && !createBtn.disabled) {
+            createBtn.click();
+          }
+
+          const readUrlFromDialog = () => {
+            const dlg = findDialog();
+            const errNode = dlg.querySelector('[data-test-id="share-error"], [data-share-error]');
+            if (errNode) {
+              return { error: String(errNode.textContent || errNode.getAttribute("data-share-error") || "分享失败").trim() };
+            }
+            const input =
+              dlg.querySelector('input[data-test-id="share-url"]') ||
+              dlg.querySelector('input[readonly][value^="https://"]') ||
+              dlg.querySelector('input[type="url"], input[type="text"]');
+            if (input && typeof input.value === "string" && input.value.trim().startsWith("https://")) {
+              return { url: input.value.trim() };
+            }
+            const link = dlg.querySelector(
+              'a[href^="https://g.co/gemini/share/"], a[href^="https://gemini.google.com/share/"], [data-share-url]'
+            );
+            if (link) {
+              const u = String(link.getAttribute("href") || link.getAttribute("data-share-url") || "").trim();
+              if (u.startsWith("https://")) return { url: u };
+            }
+            return null;
+          };
+
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const hit = readUrlFromDialog();
+            if (hit?.error) {
+              return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: hit.error };
+            }
+            if (hit?.url) {
+              return { ok: true, url: hit.url };
+            }
+            await wait(60);
+          }
+
+          return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "等待上游生成公开分享链接超时" };
+        });
+
+        if (!extracted?.ok) {
+          throw createRelayError(
+            extracted?.status || 502,
+            extracted?.code || "PROXY_10808_ERROR",
+            extracted?.message || "未能获取上游公开分享链接"
+          );
+        }
+
+        const shareUrl = String(extracted.url || "").trim();
+        if (!isTrustedPublicShareUrl(shareUrl)) {
+          throw createRelayError(403, "FORBIDDEN", "上游返回的公开分享链接未通过安全域名校验");
+        }
+
+        return {
+          ok: true,
+          cid: cleanCid,
+          mode: "upstream_public",
+          url: shareUrl,
+          shareUrl,
+          visibility: "public",
+          visibilityLabel: SHARE_VISIBILITY_LABELS.upstream_public,
+          isPublic: true,
+        };
+      } finally {
+        if (!isPageClosed(page)) {
+          await page
+            .evaluate(() => {
+              const closeBtn = document.querySelector(
+                '[role="dialog"] button[aria-label*="Close" i], [role="dialog"] button[aria-label*="关闭"], .share-dialog button.close'
+              );
+              if (closeBtn) closeBtn.click();
+            })
+            .catch(() => {});
+          await page.keyboard?.press?.("Escape").catch(() => {});
+        }
+      }
+    },
+    { signal, userId: String(userId || ""), cid: cleanCid }
+  );
+}
+
+// ============================================================================
+// 9. openCanvas / 10. syncCanvasEdit / 11. exportCanvas
+// ============================================================================
+
+async function extractOpenCanvasPanel(page, { fallbackTitle = "", fallbackKind = "", fallbackLanguage = "" } = {}) {
+  const raw = await evaluateWithExtractor(
+    page,
+    (extractor, opts) => {
+      const panel =
+        document.querySelector("immersive-panel") ||
+        document.querySelector("code-immersive-panel") ||
+        document.querySelector('[data-test-id="canvas-panel"]') ||
+        document.querySelector(".inline-preview-container");
+      if (!panel) return null;
+
+      const titleEl = panel.querySelector(
+        ".title-container .title, [data-test-id='canvas-title'], [data-test-id*='title'], header h2, .panel-title"
+      );
+      let title = "";
+      if (titleEl) {
+        const cl = titleEl.cloneNode(true);
+        cl.querySelectorAll("mat-icon, gem-icon, svg").forEach((n) => n.remove());
+        title = String(cl.textContent || "").trim();
+      }
+      if (!title) title = opts.fallbackTitle || "Canvas";
+
+      const canvasId = String(panel.getAttribute("data-canvas-id") || "").trim();
+      const attrLang = String(panel.getAttribute("data-language") || "").trim().toLowerCase();
+      const attrKind = String(panel.getAttribute("data-kind") || "").trim().toLowerCase();
+
+      const syncError =
+        String(panel.getAttribute("data-canvas-sync-error") || "").trim() ||
+        String(panel.querySelector('[data-test-id="canvas-error"]')?.textContent || "").trim();
+
+      const isBusy = Boolean(
+        panel.getAttribute("aria-busy") === "true" ||
+          panel.getAttribute("data-streaming") === "true" ||
+          panel.querySelector('mat-progress-spinner, mat-spinner, [role="progressbar"], .shimmer-loading')
+      );
+
+      // Check for genuine interactive iframe inside panel (ignore hidden/empty GenUI runtime shell)
+      const iframe = Array.from(panel.querySelectorAll("iframe")).find((ifr) => {
+        const sdoc = String(ifr.srcdoc || ifr.getAttribute("srcdoc") || "");
+        if (
+          /Neutralize 100vh/i.test(sdoc) &&
+          /<div\s+id=["']app-root["'][^>]*>\s*<\/div>/i.test(sdoc) &&
+          !/<svg\b/i.test(sdoc)
+        ) {
+          return false;
+        }
+        const ifrTitle = String(ifr.getAttribute("title") || "");
+        const rect = typeof ifr.getBoundingClientRect === "function" ? ifr.getBoundingClientRect() : null;
+        if (/Model Generated UI Container/i.test(ifrTitle) && rect && (rect.width < 10 || rect.height < 10)) {
+          return false;
+        }
+        return true;
+      });
+      if (iframe) {
+        const srcdoc = String(iframe.srcdoc || iframe.getAttribute("srcdoc") || "").trim();
+        if (srcdoc) {
+          return {
+            canvasId,
+            title,
+            language: attrLang || "html",
+            kindHint: attrKind || "genui",
+            content: srcdoc,
+            isBusy,
+            syncError,
+          };
+        }
+        let frameKey =
+          String(iframe.getAttribute("data-gem-genui-key") || "").trim() ||
+          String(iframe.getAttribute("data-gem-svg-key") || "").trim();
+        if (!frameKey) {
+          frameKey = `m04_cv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+          iframe.setAttribute("data-gem-genui-key", frameKey);
+        }
+        return {
+          canvasId,
+          title,
+          language: attrLang || "html",
+          kindHint: attrKind || "genui",
+          content: "",
+          frameKey,
+          isBusy,
+          syncError,
+        };
+      }
+
+      const textarea = panel.querySelector('textarea[data-test-id="canvas-editor"], textarea.canvas-editor');
+      if (textarea) {
+        return {
+          canvasId,
+          title,
+          language: attrLang || opts.fallbackLanguage || "",
+          kindHint: attrKind || opts.fallbackKind || "",
+          content: String(textarea.value || ""),
+          isBusy,
+          syncError,
+        };
+      }
+
+      const codePre = panel.querySelector("code-immersive-panel pre, .code-preview pre, pre");
+      const pmEl = panel.querySelector("immersive-editor .ProseMirror, .ProseMirror, [data-test-id='canvas-document']");
+
+      if (codePre && !pmEl) {
+        const codeNode = codePre.querySelector("code") || codePre;
+        const langMatch = String(codeNode.className || "").match(/language-([a-z0-9_+-]+)/i);
+        const language = attrLang || (langMatch ? langMatch[1].toLowerCase() : opts.fallbackLanguage || "");
+        const content = String(codeNode.innerText ?? codeNode.textContent ?? "").replace(/^\n+|\n+$/g, "");
+        return {
+          canvasId,
+          title,
+          language,
+          kindHint: attrKind || opts.fallbackKind || "code",
+          content,
+          isBusy,
+          syncError,
+        };
+      }
+
+      if (pmEl) {
+        const extracted = extractor.extractModelTurnElement(pmEl);
+        const content = String(extracted?.markdown || pmEl.innerText || pmEl.textContent || "").trim();
+        return {
+          canvasId,
+          title,
+          language: attrLang || opts.fallbackLanguage || "markdown",
+          kindHint: attrKind || opts.fallbackKind || "document",
+          content,
+          isBusy,
+          syncError,
+        };
+      }
+
+      const fallbackText = String(panel.innerText || panel.textContent || "").trim();
+      return {
+        canvasId,
+        title,
+        language: attrLang || opts.fallbackLanguage || "",
+        kindHint: attrKind || opts.fallbackKind || "",
+        content: fallbackText,
+        isBusy,
+        syncError,
+      };
+    },
+    { fallbackTitle, fallbackKind, fallbackLanguage }
+  );
+
+  if (!raw) return null;
+
+  let content = String(raw.content || "");
+  let language = String(raw.language || fallbackLanguage || "").trim().toLowerCase();
+  let kindHint = String(raw.kindHint || fallbackKind || "").trim().toLowerCase();
+  let title = String(raw.title || fallbackTitle || "Canvas").trim();
+
+  if (raw.frameKey && !content) {
+    const resolved = await resolveInteractiveGenUiFrames(page, [raw], {
+      timeoutMs: 2500,
+      maxContentBytes: MAX_CANVAS_CONTENT_BYTES,
+    });
+    if (resolved[0]) {
+      content = String(resolved[0].content || "");
+      language = String(resolved[0].language || language || "").trim().toLowerCase();
+      kindHint = String(resolved[0].kindHint || kindHint || "").trim().toLowerCase();
+      title = String(resolved[0].title || title || "Canvas").trim();
+    }
+  }
+
+  const classified = classifyCanvasArtifact({
+    content,
+    language,
+    kindHint,
+    title,
+    openable: true,
+  });
+
+  return {
+    canvasId: String(raw.canvasId || ""),
+    title,
+    language: classified.language || language,
+    kind: classified.kind,
+    content,
+    isInteractive: Boolean(classified.isInteractive),
+    openable: true,
+    isBusy: Boolean(raw.isBusy),
+    syncError: String(raw.syncError || ""),
+  };
+}
+
+async function clickCanvasChipIfNeeded(page, { canvasId = "", turnIndex = -1, blockIndex = 0, title = "" } = {}) {
+  const res = await page.evaluate(
+    ({ wantedId, tIdx, bIdx, wantedTitle }) => {
+      // Check if matching panel with explicit matching data-canvas-id is already open
+      const existingPanel = document.querySelector(
+        'immersive-panel, code-immersive-panel, [data-test-id="canvas-panel"]'
+      );
+      if (existingPanel) {
+        const openId = String(existingPanel.getAttribute("data-canvas-id") || "").trim();
+        if (openId && wantedId && openId === wantedId) {
+          return { ok: true, alreadyOpen: true };
+        }
+      }
+
+      const allTurns = Array.from(
+        document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+      );
+      const modelTurns = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+      let scope = document;
+      if (tIdx >= 0) {
+        const direct = allTurns[tIdx];
+        if (
+          direct &&
+          (direct.tagName.toLowerCase() === "model-response" ||
+            String(direct.getAttribute("data-role") || "").toLowerCase() === "model")
+        ) {
+          scope = direct;
+        } else if (modelTurns[tIdx]) {
+          scope = modelTurns[tIdx];
+        }
+      }
+
+      const chips = Array.from(
+        scope.querySelectorAll("immersive-entry-chip, gem-processing-card, [data-canvas-id], .canvas-chip")
+      );
+      let targetChip = null;
+      if (wantedId) {
+        targetChip =
+          chips.find((c) => String(c.getAttribute("data-canvas-id") || "").trim() === wantedId) ||
+          document.querySelector(`[data-canvas-id="${CSS.escape(wantedId)}"]`);
+      }
+      if (!targetChip && wantedTitle) {
+        const tLow = wantedTitle.trim().toLowerCase();
+        const matches = chips.filter((c) => String(c.textContent || "").toLowerCase().includes(tLow));
+        if (matches.length > 0) {
+          targetChip = tIdx >= 0 ? matches[0] : matches[matches.length - 1];
+        }
+      }
+      if (!targetChip && chips.length > 0) {
+        targetChip = chips[Math.max(0, bIdx)] || chips[0];
+      }
+      if (!targetChip) {
+        if (existingPanel) {
+          return { ok: true, alreadyOpen: true };
+        }
+        return { ok: false, message: "未能在上游会话中定位到目标画布卡片" };
+      }
+
+      const buttons = Array.from(targetChip.querySelectorAll("button"));
+      const openBtn =
+        buttons.find((b) => /open|canvas|打开/i.test(`${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`)) ||
+        buttons[buttons.length - 1] ||
+        targetChip;
+      openBtn.click();
+      return { ok: true, alreadyOpen: false };
+    },
+    {
+      wantedId: String(canvasId || "").trim(),
+      tIdx: Number.isInteger(turnIndex) ? turnIndex : -1,
+      bIdx: Number.isInteger(blockIndex) && blockIndex >= 0 ? blockIndex : 0,
+      wantedTitle: String(title || ""),
+    }
+  );
+  return res;
+}
+
+export async function openCanvas(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    canvasId = "",
+    turnIndex = -1,
+    blockIndex = 0,
+    title = "",
+    kind = "",
+    language = "",
+    signal = null,
+  } = {}
+) {
+  const cleanCid = assertNonEmptyCid(cid);
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  return runInRuntimeQueue(
+    runtime,
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
+      if (signal?.aborted) throw createAbortError(signal.reason);
+      assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+      await activeRt.ensureReady?.();
+      const page = activeRt.page;
+      if (!page || isPageClosed(page)) {
+        throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+      }
+
+      await navigatePageIfNeeded(page, runtime, {
+        cid: cleanCid,
+        waitSelector: "immersive-entry-chip, gem-processing-card, immersive-panel, model-response",
+        signal,
+      });
+
+      const clicked = await clickCanvasChipIfNeeded(page, { canvasId, turnIndex, blockIndex, title });
+      if (!clicked?.ok) {
+        throw createRelayError(404, "NOT_FOUND", clicked?.message || "未找到目标画布卡片");
+      }
+
+      if (typeof page.waitForFunction === "function") {
+        await page
+          .waitForFunction(
+            () => {
+              const p = document.querySelector(
+                'immersive-panel, code-immersive-panel, [data-test-id="canvas-panel"], .inline-preview-container'
+              );
+              if (!p) return false;
+              const ta = p.querySelector("textarea");
+              if (ta && ta.value.trim().length > 0) return true;
+              if (p.querySelector("iframe")) return true;
+              return String(p.textContent || "").trim().length > 0;
+            },
+            null,
+            { timeout: 5000 }
+          )
+          .catch(() => {});
+      }
+
+      const extracted = await extractOpenCanvasPanel(page, {
+        fallbackTitle: title,
+        fallbackKind: kind,
+        fallbackLanguage: language,
+      });
+
+      if (!extracted) {
+        throw createRelayError(404, "NOT_FOUND", "未能读取到画布内容，请重试");
+      }
+
+      const resolvedCanvasId =
+        String(canvasId || extracted.canvasId || "").trim() ||
+        createStableId("cv", `${cleanCid}|${turnIndex}|${blockIndex}|${extracted.title}`);
+
+      const canvas = {
+        canvasId: resolvedCanvasId,
+        title: extracted.title,
+        language: extracted.language,
+        kind: extracted.kind,
+        content: extracted.content,
+        isInteractive: extracted.isInteractive,
+        openable: true,
+      };
+
+      return {
+        ok: true,
+        cid: cleanCid,
+        canvas,
+        ...canvas,
+      };
+    },
+    { signal, userId: String(userId || ""), cid: cleanCid }
+  );
+}
+
+export async function syncCanvasEdit(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    requestId: rawRequestId = "",
+    canvasId = "",
+    title = "",
+    kind = "",
+    language = "",
+    content = "",
+    previousContent = "",
+    instruction = "",
+    turnIndex = -1,
+    signal = null,
+    timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
+    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+  } = {},
+  emit
+) {
+  const cleanCid = assertNonEmptyCid(cid);
+  const cleanInstruction = String(instruction ?? "").trim();
+  const hasContent = typeof content === "string" && content.length > 0;
+  if (!cleanInstruction && !hasContent) {
+    throw createRelayError(400, "FORBIDDEN", "请提供画布修改内容或行内修改指令");
+  }
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  const requestId = String(rawRequestId || "").trim() || generateRequestId("canvas");
+  const state = getRuntimeState(runtime);
+  const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  const tracker = new TurnDeltaTracker({
+    meta: { cid: cleanCid, action: "canvas_sync", canvasId: String(canvasId || "") },
+  });
+
+  const activeRecord = createActiveStreamRecord({
+    requestId,
+    userId,
+    tripletEmitter,
+    controller,
+    tracker,
+    usesPage: true,
+    turnIndex: Number.isInteger(turnIndex) && turnIndex >= 0 ? turnIndex : 0,
+  });
+  state.activeStreams.set(requestId, activeRecord);
+  runtime.registerAbort?.(requestId, controller);
+
+  const heartbeat = startSseHeartbeat(emit, {
+    intervalMs: heartbeatIntervalMs,
+    signal: controller.signal,
+  });
+
+  let observerHandle = null;
+  let wakeup = null;
+
+  try {
+    const result = await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) throw createAbortError("USER_STOP");
+        assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+        await activeRt.ensureReady?.();
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+
+        activeRecord.startedOnPage = true;
+        activeRecord.page = page;
+        try {
+          await navigatePageIfNeeded(page, runtime, {
+            cid: cleanCid,
+            waitSelector: "immersive-panel, code-immersive-panel, immersive-entry-chip, [data-test-id='canvas-panel']",
+            signal: controller.signal,
+          });
+
+          const opened = await clickCanvasChipIfNeeded(page, { canvasId, turnIndex, title });
+          if (!opened?.ok) {
+            throw createRelayError(404, "NOT_FOUND", opened?.message || "未找到目标画布面板");
+          }
+
+          const beforePanel = await extractOpenCanvasPanel(page, {
+            fallbackTitle: title,
+            fallbackKind: kind,
+            fallbackLanguage: language,
+          });
+          const baselineContent = String(beforePanel?.content ?? previousContent ?? "");
+
+          wakeup = createWakeupChannel();
+          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+
+          tripletEmitter.emitEvent("status", {
+            stage: "syncing_canvas",
+            message: "正在同步修改到上游画布…",
+          });
+
+          // Write instruction and/or inline edited content back to upstream Canvas panel
+          const writeRes = await page.evaluate(
+            ({ nextContent, hasNextContent, nextInstruction }) => {
+              const panel =
+                document.querySelector("immersive-panel") ||
+                document.querySelector("code-immersive-panel") ||
+                document.querySelector('[data-test-id="canvas-panel"]') ||
+                document.querySelector(".inline-preview-container");
+              if (!panel) return { ok: false, status: 404, code: "NOT_FOUND", message: "上游画布面板未打开" };
+
+              panel.removeAttribute("data-canvas-sync-error");
+
+              let touched = false;
+              if (hasNextContent) {
+                const editor =
+                  panel.querySelector('textarea[data-test-id="canvas-editor"], textarea.canvas-editor') ||
+                  panel.querySelector('immersive-editor .ProseMirror[contenteditable="true"], .ProseMirror[contenteditable="true"]') ||
+                  panel.querySelector('[contenteditable="true"]');
+                if (editor) {
+                  editor.focus?.();
+                  if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
+                    editor.value = nextContent;
+                    editor.dispatchEvent(new Event("input", { bubbles: true }));
+                    editor.dispatchEvent(new Event("change", { bubbles: true }));
+                  } else {
+                    editor.textContent = nextContent;
+                    editor.dispatchEvent(new Event("input", { bubbles: true }));
+                  }
+                  touched = true;
+                }
+              }
+
+              if (nextInstruction) {
+                const instrInput =
+                  panel.querySelector('[data-test-id="canvas-instruction-input"]') ||
+                  panel.querySelector('input[aria-label*="Ask Gemini" i], input[aria-label*="修改"], textarea[data-test-id*="instruction"]') ||
+                  document.querySelector('rich-textarea .ql-editor[contenteditable="true"], textarea[data-test-id="composer-input"]');
+                if (instrInput) {
+                  instrInput.focus?.();
+                  if (instrInput.tagName === "TEXTAREA" || instrInput.tagName === "INPUT") {
+                    instrInput.value = nextInstruction;
+                    instrInput.dispatchEvent(new Event("input", { bubbles: true }));
+                    instrInput.dispatchEvent(new Event("change", { bubbles: true }));
+                  } else {
+                    instrInput.textContent = nextInstruction;
+                    instrInput.dispatchEvent(new Event("input", { bubbles: true }));
+                  }
+                  touched = true;
+                }
+              }
+
+              const submitBtn =
+                panel.querySelector('button[data-test-id="canvas-sync-submit"]') ||
+                panel.querySelector('button[data-test-id="canvas-save"]') ||
+                panel.querySelector('button[aria-label*="Sync" i], button[aria-label*="Apply" i], button[aria-label*="Save" i], button[aria-label*="同步"], button[aria-label*="应用"], button[aria-label*="保存"]') ||
+                document.querySelector('button[data-test-id="send-button"], button[aria-label="Send message"]');
+              if (submitBtn && !submitBtn.disabled) {
+                submitBtn.click();
+                touched = true;
+              }
+
+              if (!touched) {
+                return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "上游画布无可写编辑控件" };
+              }
+              return { ok: true };
+            },
+            { nextContent: content, hasNextContent: hasContent, nextInstruction: cleanInstruction }
+          );
+
+          if (!writeRes?.ok) {
+            throw createRelayError(
+              writeRes?.status || 502,
+              writeRes?.code || "PROXY_10808_ERROR",
+              writeRes?.message || "画布写回失败"
+            );
+          }
+
+          const safePollMs = Math.max(15, Number(pollIntervalMs) || MUTATION_FALLBACK_POLL_MS);
+          const deadline = Date.now() + Math.max(500, Number(timeoutMs) || DEFAULT_CHAT_TIMEOUT_MS);
+          let latestCanvas = null;
+          let lastEmittedContent = "";
+          let stableTicks = 0;
+          let hasObservedChange = false;
+
+          while (!controller.signal.aborted) {
+            if (Date.now() > deadline) {
+              throw createRelayError(504, "UPSTREAM_TIMEOUT", "画布同步超时，请重试");
+            }
+            if (isPageClosed(page)) {
+              throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面已关闭，请重试");
+            }
+
+            const panelSnap = await extractOpenCanvasPanel(page, {
+              fallbackTitle: title || beforePanel?.title,
+              fallbackKind: kind || beforePanel?.kind,
+              fallbackLanguage: language || beforePanel?.language,
+            });
+            if (!panelSnap) {
+              throw createRelayError(502, "PROXY_10808_ERROR", "上游画布面板意外关闭");
+            }
+            if (panelSnap.syncError) {
+              throw createRelayError(502, "PROXY_10808_ERROR", panelSnap.syncError);
+            }
+
+            const resolvedCanvasId =
+              String(canvasId || panelSnap.canvasId || beforePanel?.canvasId || "").trim() ||
+              createStableId("cv", `${cleanCid}|${panelSnap.title}`);
+
+            const canvasDto = {
+              canvasId: resolvedCanvasId,
+              title: panelSnap.title,
+              language: panelSnap.language,
+              kind: panelSnap.kind,
+              content: panelSnap.content,
+              isInteractive: panelSnap.isInteractive,
+              openable: true,
+            };
+
+            if (panelSnap.isBusy || panelSnap.content !== baselineContent || hasContent) {
+              hasObservedChange = true;
+            }
+
+            if (hasObservedChange) {
+              latestCanvas = canvasDto;
+              const diff = tracker.push({
+                markdown: canvasDto.content,
+                canvases: [canvasDto],
+              });
+
+              if (diff.deltaText || diff.textReset) {
+                tripletEmitter.emitEvent("delta", {
+                  delta: diff.deltaText,
+                  reset: diff.textReset,
+                  replaceFrom: diff.replaceFrom,
+                });
+              }
+
+              if (canvasDto.content !== lastEmittedContent || diff.canvasesChanged) {
+                lastEmittedContent = canvasDto.content;
+                tripletEmitter.emitEvent("canvas", {
+                  canvas: canvasDto,
+                  canvases: [canvasDto],
+                });
+                stableTicks = 0;
+              }
+
+              if (!panelSnap.isBusy) {
+                stableTicks += 1;
+                if (stableTicks >= 2) break;
+              } else {
+                stableTicks = 0;
+              }
+            }
+
+            if (controller.signal.aborted) break;
+            await wakeup.wait(safePollMs, controller.signal);
+          }
+
+          const stopped = controller.signal.aborted;
+          const finalCanvas = latestCanvas || {
+            canvasId: String(canvasId || beforePanel?.canvasId || createStableId("cv", `${cleanCid}|${title}`)),
+            title: title || beforePanel?.title || "Canvas",
+            language: language || beforePanel?.language || "",
+            kind: kind || beforePanel?.kind || "code",
+            content: hasContent ? content : baselineContent,
+            isInteractive: Boolean(beforePanel?.isInteractive),
+            openable: true,
+          };
+
+          // Try reading latest model turn for client reconciliation
+          let syncedTurn = null;
+          if (!isPageClosed(page)) {
+            const turnSnap = await readModelTurnSnapshotFromPage(page, {
+              targetMode: turnIndex >= 0 ? "byTurnIndex" : "latest",
+              turnIndex,
+              beforeModelCount: 0,
+            }).catch(() => null);
+            if (turnSnap?.found && turnSnap?.rawTurn) {
+              syncedTurn = await normalizeTurnWithGenUi(page, turnSnap.rawTurn, {
+                runtime,
+                userId,
+                cid: cleanCid,
+                turnIndex: turnSnap.turnIndex,
+                resolveFrames: !stopped,
+              }).catch(() => null);
+            }
+          }
+
+          safeInvalidateConvCache(runtime, cleanCid);
+
+          const donePayload = activeRecord.emitDoneOnce({
+            stopped,
+            turn: syncedTurn,
+            extra: {
+              canvas: finalCanvas,
+              content: finalCanvas.content,
+            },
+          });
+
+          return {
+            ok: true,
+            cid: cleanCid,
+            requestId,
+            stopped,
+            canvas: finalCanvas,
+            content: finalCanvas.content,
+            turn: donePayload?.turn || syncedTurn,
+          };
+        } finally {
+          activeRecord.startedOnPage = false;
+        }
+      },
+      {
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: cleanCid,
+        requestId,
+        timeoutMs,
+        onQueuePosition: createQueuePositionHandler(tripletEmitter),
+      }
+    );
+
+    activeRecord.markSettled(result.turn);
+    return result;
+  } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      safeInvalidateConvCache(runtime, cleanCid);
+      const partialTurn = buildPartialTurnFromTracker(tracker, {
+        turnIndex: activeRecord.turnIndex,
+        latestTurn: activeRecord.latestTurn,
+      });
+      const donePayload = activeRecord.emitDoneOnce({ stopped: true, turn: partialTurn });
+      activeRecord.markSettled(donePayload?.turn || partialTurn);
+      return {
+        ok: true,
+        cid: cleanCid,
+        requestId,
+        stopped: true,
+        canvas: partialTurn.canvases?.[0] || null,
+        content: partialTurn.markdown || "",
+        turn: donePayload?.turn || partialTurn,
+      };
+    }
+
+    const normalizedErr = normalizeActionError(err);
+    tripletEmitter.emitEvent("error", {
+      code: normalizedErr.code,
+      status: normalizedErr.status,
+      message: normalizedErr.message,
+    });
+    activeRecord.markSettled(null);
+    throw normalizedErr;
+  } finally {
+    wakeup?.dispose();
+    if (observerHandle) await observerHandle.disconnect().catch(() => {});
+    heartbeat.stop();
+    cleanupLink();
+    state.activeStreams.delete(requestId);
+    if (activeRecord.stopRequested || controller.signal.aborted) {
+      markStoppedRequestId(state, requestId);
+    }
+    try {
+      runtime.clearAbort?.(requestId);
+    } catch {}
+  }
+}
+
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function buildDynamicCodeFence(content, language) {
+  const matches = String(content).match(/`{3,}/g) || [];
+  let maxLen = 2;
+  for (const m of matches) {
+    if (m.length > maxLen) maxLen = m.length;
+  }
+  const fence = "`".repeat(maxLen + 1);
+  const lang = String(language || "").replace(/[^a-z0-9_+-]/gi, "");
+  return `${fence}${lang}\n${content}\n${fence}`;
+}
+
+function resolveBaseStem(title, canvasId) {
+  const cleaned = sanitizeMediaFilename(title || canvasId || "canvas", "canvas");
+  return cleaned.replace(/\.[a-z0-9]{1,8}$/i, "") || "canvas";
+}
+
+export async function exportCanvas(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    canvasId = "",
+    title = "",
+    language = "",
+    kind = "",
+    format = "",
+    content = undefined,
+    signal = null,
+  } = {}
+) {
+  // Strict 4-format enum validation BEFORE any upstream call
+  const validFormat = validateCanvasExportFormat(format);
+
+  let resolvedContent = typeof content === "string" ? content : "";
+  let resolvedTitle = String(title || "").trim();
+  let resolvedLanguage = String(language || "").trim().toLowerCase();
+  let resolvedKind = String(kind || "").trim().toLowerCase();
+  let resolvedCanvasId = String(canvasId || "").trim();
+
+  if (!resolvedContent && cid && runtime) {
+    const opened = await openCanvas(runtime, {
+      userId,
+      cid,
+      canvasId: resolvedCanvasId,
+      title: resolvedTitle,
+      kind: resolvedKind,
+      language: resolvedLanguage,
+      signal,
+    });
+    resolvedContent = String(opened?.canvas?.content || opened?.content || "");
+    resolvedTitle = resolvedTitle || String(opened?.canvas?.title || "");
+    resolvedLanguage = resolvedLanguage || String(opened?.canvas?.language || "").toLowerCase();
+    resolvedKind = resolvedKind || String(opened?.canvas?.kind || "").toLowerCase();
+    resolvedCanvasId = resolvedCanvasId || String(opened?.canvas?.canvasId || "");
+  }
+
+  if (!resolvedContent) {
+    throw createRelayError(400, "NOT_FOUND", "缺少可导出的画布内容");
+  }
+
+  const stem = resolveBaseStem(resolvedTitle, resolvedCanvasId);
+  const trimmed = resolvedContent.trim();
+  let filename = "";
+  let mimeType = "";
+  let output = "";
+
+  if (validFormat === "markdown") {
+    filename = sanitizeMediaFilename(`${stem}.md`, "canvas.md");
+    mimeType = "text/markdown; charset=utf-8";
+    const isAlreadyMarkdown =
+      resolvedKind === "document" ||
+      resolvedKind === "markdown" ||
+      resolvedLanguage === "markdown" ||
+      resolvedLanguage === "md";
+    output = isAlreadyMarkdown ? resolvedContent : buildDynamicCodeFence(resolvedContent, resolvedLanguage || resolvedKind);
+  } else if (validFormat === "html") {
+    filename = sanitizeMediaFilename(`${stem}.html`, "canvas.html");
+    mimeType = "text/html; charset=utf-8";
+    if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
+      output = resolvedContent;
+    } else if (resolvedKind === "svg" || /^<svg\b/i.test(trimmed)) {
+      output = [
+        "<!DOCTYPE html>",
+        '<html lang="zh-CN">',
+        "<head>",
+        '  <meta charset="utf-8">',
+        `  <title>${escapeHtml(resolvedTitle || stem)}</title>`,
+        "  <style>body{margin:0;padding:24px;display:flex;justify-content:center;align-items:center;min-height:100vh;background:#fff;}</style>",
+        "</head>",
+        `<body>${resolvedContent}</body>`,
+        "</html>",
+      ].join("\n");
+    } else {
+      output = [
+        "<!DOCTYPE html>",
+        '<html lang="zh-CN">',
+        "<head>",
+        '  <meta charset="utf-8">',
+        `  <title>${escapeHtml(resolvedTitle || stem)}</title>`,
+        "  <style>body{font-family:system-ui,-apple-system,sans-serif;max-width:900px;margin:32px auto;padding:0 20px;line-height:1.65;color:#1f1f1f;}pre{background:#f5f7fa;padding:16px;border-radius:8px;overflow:auto;}</style>",
+        "</head>",
+        `<body><h1>${escapeHtml(resolvedTitle || stem)}</h1><pre><code>${escapeHtml(resolvedContent)}</code></pre></body>`,
+        "</html>",
+      ].join("\n");
+    }
+  } else if (validFormat === "source") {
+    const spec = SOURCE_FORMAT_TABLE[resolvedLanguage] || SOURCE_FORMAT_TABLE[resolvedKind] || {
+      ext: "txt",
+      mime: "text/plain; charset=utf-8",
+    };
+    filename = sanitizeMediaFilename(`${stem}.${spec.ext}`, `canvas.${spec.ext}`);
+    mimeType = spec.mime;
+    output = resolvedContent;
+  } else {
+    // document format: UTF-8 Word-compatible Office HTML document (pure memory, zero disk writes)
+    filename = sanitizeMediaFilename(`${stem}.doc`, "canvas.doc");
+    mimeType = "application/msword; charset=utf-8";
+    const paragraphs = resolvedContent
+      .split(/\r?\n\r?\n/)
+      .map((block) => `<p>${escapeHtml(block).replace(/\r?\n/g, "<br>")}</p>`)
+      .join("\n");
+    output = [
+      '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">',
+      "<head>",
+      '  <meta charset="utf-8">',
+      `  <title>${escapeHtml(resolvedTitle || stem)}</title>`,
+      "  <style>body{font-family:'Segoe UI',Calibri,sans-serif;font-size:11pt;line-height:1.6;color:#202124;}h1{font-size:18pt;margin-bottom:12pt;}</style>",
+      "</head>",
+      `<body><h1>${escapeHtml(resolvedTitle || stem)}</h1>${paragraphs}</body>`,
+      "</html>",
+    ].join("\n");
+  }
+
+  return {
+    ok: true,
+    cid: normalizeCid(cid),
+    canvasId: resolvedCanvasId,
+    format: validFormat,
+    filename,
+    mimeType,
+    content: output,
+    byteLength: Buffer.byteLength(output, "utf8"),
+  };
+}
+
+// ============================================================================
+// 12. approveDeepResearch (start / edit / cancel State Transitions)
+// ============================================================================
+
+function normalizeEditedResearchPlan(editedPlan) {
+  if (typeof editedPlan === "string") {
+    return editedPlan.trim();
+  }
+  if (Array.isArray(editedPlan)) {
+    return editedPlan
+      .map((item) => String(item ?? "").trim())
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (editedPlan && typeof editedPlan === "object") {
+    if (typeof editedPlan.text === "string" && editedPlan.text.trim()) {
+      return editedPlan.text.trim();
+    }
+    if (Array.isArray(editedPlan.steps)) {
+      const stepsText = editedPlan.steps
+        .map((s) => String(s ?? "").trim())
+        .filter(Boolean)
+        .join("\n");
+      if (stepsText) {
+        return editedPlan.title ? `${String(editedPlan.title).trim()}\n${stepsText}` : stepsText;
+      }
+    }
+  }
+  return "";
+}
+
+export async function approveDeepResearch(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    requestId: rawRequestId = "",
+    action = "",
+    editedPlan = undefined,
+    signal = null,
+    timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+  } = {},
+  emit
+) {
+  const validAction = validateResearchAction(action);
+  const cleanCid = assertNonEmptyCid(cid);
+  const formattedEditedPlan = validAction === "edit" ? normalizeEditedResearchPlan(editedPlan) : "";
+  if (validAction === "edit" && !formattedEditedPlan) {
+    throw createRelayError(400, "FORBIDDEN", "调整研究计划时必须提供非空的 editedPlan 内容");
+  }
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  const requestId = String(rawRequestId || "").trim() || generateRequestId("research");
+  const state = getRuntimeState(runtime);
+  const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  const tracker = new TurnDeltaTracker({
+    meta: { cid: cleanCid, action: `research_${validAction}` },
+  });
+
+  const activeRecord = createActiveStreamRecord({
+    requestId,
+    userId,
+    tripletEmitter,
+    controller,
+    tracker,
+    usesPage: true,
+    turnIndex: 0,
+  });
+  state.activeStreams.set(requestId, activeRecord);
+  runtime.registerAbort?.(requestId, controller);
+
+  const heartbeat = startSseHeartbeat(emit, {
+    intervalMs: heartbeatIntervalMs,
+    signal: controller.signal,
+  });
+
+  let observerHandle = null;
+  let wakeup = null;
+
+  try {
+    const result = await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) throw createAbortError("USER_STOP");
+        assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+        await activeRt.ensureReady?.();
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+
+        activeRecord.startedOnPage = true;
+        activeRecord.page = page;
+        try {
+          await navigatePageIfNeeded(page, runtime, {
+            cid: cleanCid,
+            waitSelector: "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], model-response",
+            signal: controller.signal,
+          });
+
+          // Locate the model turn carrying the Deep Research plan card
+          const locateRes = await evaluateWithExtractor(page, (extractor) => {
+            const allTurns = Array.from(
+              document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+            );
+            const planSelector =
+              "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan";
+            let planEl = null;
+            let turnEl = null;
+            let turnIdx = -1;
+
+            for (let i = allTurns.length - 1; i >= 0; i -= 1) {
+              const p = allTurns[i].querySelector(planSelector);
+              if (p) {
+                planEl = p;
+                turnEl = allTurns[i];
+                turnIdx = i;
+                break;
+              }
+            }
+            if (!planEl) {
+              planEl = document.querySelector(planSelector);
+            }
+            if (!planEl) {
+              return { found: false };
+            }
+            const rawTurn = turnEl ? extractor.extractModelTurnElement(turnEl) : null;
+            return {
+              found: true,
+              turnIndex: turnIdx >= 0 ? turnIdx : Math.max(0, allTurns.length - 1),
+              rawTurn,
+            };
+          });
+
+          if (!locateRes?.found) {
+            throw createRelayError(404, "NOT_FOUND", "当前会话中未找到待审批的深度研究计划");
+          }
+
+          const targetTurnIndex = locateRes.turnIndex;
+          activeRecord.turnIndex = targetTurnIndex;
+          const previousPlan = locateRes.rawTurn?.deepResearchPlan || {
+            status: "pending_approval",
+            title: "深度研究计划",
+            steps: [],
+            sourcesCount: 0,
+          };
+          const previousFingerprint = fingerprintRawTurn(locateRes.rawTurn);
+
+          // Action 1: cancel -> sync cancellation to upstream & smoothly fall back to normal chat mode
+          if (validAction === "cancel") {
+            const cancelled = await page.evaluate(() => {
+              const planEl = document.querySelector(
+                "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan"
+              );
+              if (!planEl) return { ok: false, message: "深度研究计划卡片不存在" };
+              const cancelBtn =
+                planEl.querySelector('button[data-action="cancel"]') ||
+                planEl.querySelector('button[data-test-id="research-cancel"]') ||
+                planEl.querySelector('button[aria-label*="Cancel" i]') ||
+                planEl.querySelector('button[aria-label*="取消研究"]') ||
+                planEl.querySelector('button[aria-label*="取消"]') ||
+                Array.from(planEl.querySelectorAll("button")).find((b) =>
+                  /cancel|取消/i.test(String(b.textContent || ""))
+                );
+              if (!cancelBtn || cancelBtn.disabled) {
+                return { ok: false, message: "未找到上游取消研究按钮" };
+              }
+              cancelBtn.click();
+              return { ok: true };
+            });
+
+            if (!cancelled?.ok) {
+              throw createRelayError(404, "NOT_FOUND", cancelled?.message || "取消研究失败");
+            }
+
+            if (typeof page.waitForFunction === "function") {
+              await page
+                .waitForFunction(
+                  () => {
+                    const p = document.querySelector(
+                      "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan"
+                    );
+                    if (!p) return true;
+                    const st = String(p.getAttribute("data-status") || "").toLowerCase();
+                    return st === "cancelled" || String(p.className || "").toLowerCase().includes("cancelled");
+                  },
+                  null,
+                  { timeout: 2500 }
+                )
+                .catch(() => {});
+            }
+
+            const afterSnap = await readModelTurnSnapshotFromPage(page, {
+              targetMode: "byTurnIndex",
+              turnIndex: targetTurnIndex,
+            }).catch(() => null);
+            const normTurn = afterSnap?.found
+              ? await normalizeTurnWithGenUi(page, afterSnap.rawTurn, {
+                  runtime,
+                  userId,
+                  cid: cleanCid,
+                  turnIndex: targetTurnIndex,
+                  resolveFrames: false,
+                })
+              : buildPartialTurnFromTracker(tracker, { turnIndex: targetTurnIndex });
+
+            const cancelledPlan = {
+              title: normTurn?.deepResearchPlan?.title || previousPlan.title || "深度研究计划",
+              steps: normTurn?.deepResearchPlan?.steps?.length ? normTurn.deepResearchPlan.steps : previousPlan.steps || [],
+              sourcesCount: normTurn?.deepResearchPlan?.sourcesCount ?? previousPlan.sourcesCount ?? 0,
+              status: "cancelled",
+            };
+            const finalTurn = {
+              ...normTurn,
+              deepResearchPlan: cancelledPlan,
+            };
+
+            tripletEmitter.emitEvent("research_plan", {
+              deepResearchPlan: cancelledPlan,
+            });
+            safeInvalidateConvCache(runtime, cleanCid);
+
+            const donePayload = activeRecord.emitDoneOnce({
+              stopped: false,
+              turn: finalTurn,
+              extra: {
+                action: "cancel",
+                mode: "chat",
+                deepResearchPlan: cancelledPlan,
+              },
+            });
+
+            return {
+              ok: true,
+              cid: cleanCid,
+              requestId,
+              action: "cancel",
+              mode: "chat",
+              deepResearchPlan: cancelledPlan,
+              stopped: false,
+              turn: donePayload?.turn || finalTurn,
+            };
+          }
+
+          // Action 2 & 3: start / edit -> attach MutationObserver bridge BEFORE triggering upstream action
+          wakeup = createWakeupChannel();
+          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+
+          if (validAction === "edit") {
+            tripletEmitter.emitEvent("status", {
+              stage: "editing_plan",
+              message: "正在同步调整后的研究计划…",
+            });
+
+            const edited = await page.evaluate(async (planText) => {
+              const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+              const planEl = document.querySelector(
+                "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan"
+              );
+              if (!planEl) return { ok: false, message: "深度研究计划卡片不存在" };
+
+              const editBtn =
+                planEl.querySelector('button[data-action="edit"]') ||
+                planEl.querySelector('button[data-test-id="research-edit"]') ||
+                planEl.querySelector('button[aria-label*="Edit" i]') ||
+                planEl.querySelector('button[aria-label*="调整研究计划"]') ||
+                Array.from(planEl.querySelectorAll("button")).find((b) =>
+                  /edit plan|调整研究计划|编辑计划/i.test(String(b.textContent || ""))
+                );
+              if (!editBtn || editBtn.disabled) {
+                return { ok: false, message: "未找到上游调整研究计划按钮" };
+              }
+              editBtn.click();
+              await wait(120);
+
+              const editor =
+                planEl.querySelector('textarea, [contenteditable="true"], input[type="text"]') ||
+                document.querySelector('rich-textarea .ql-editor[contenteditable="true"], textarea[data-test-id="composer-input"]');
+              if (!editor) {
+                return { ok: false, message: "未找到研究计划编辑输入框" };
+              }
+              editor.focus?.();
+              if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
+                editor.value = planText;
+                editor.dispatchEvent(new Event("input", { bubbles: true }));
+                editor.dispatchEvent(new Event("change", { bubbles: true }));
+              } else {
+                editor.textContent = planText;
+                editor.dispatchEvent(new Event("input", { bubbles: true }));
+              }
+
+              const submitBtn =
+                planEl.querySelector('button[data-action="submit-edit"]') ||
+                planEl.querySelector('button[data-test-id="research-save"]') ||
+                planEl.querySelector('button[aria-label*="Save" i], button[aria-label*="Update" i], button[aria-label*="提交"], button[aria-label*="保存"], button[type="submit"]') ||
+                document.querySelector('button[data-test-id="send-button"], button[aria-label="Send message"]');
+              if (!submitBtn || submitBtn.disabled) {
+                return { ok: false, message: "未找到研究计划提交按钮" };
+              }
+              submitBtn.click();
+              return { ok: true };
+            }, formattedEditedPlan);
+
+            if (!edited?.ok) {
+              throw createRelayError(404, "NOT_FOUND", edited?.message || "调整研究计划失败");
+            }
+          } else {
+            // validAction === "start"
+            tripletEmitter.emitEvent("status", {
+              stage: "researching",
+              message: "正在检索相关来源…",
+            });
+
+            const started = await page.evaluate(() => {
+              const planEl = document.querySelector(
+                "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan"
+              );
+              if (!planEl) return { ok: false, message: "深度研究计划卡片不存在" };
+              const startBtn =
+                planEl.querySelector('button[data-action="start"]') ||
+                planEl.querySelector('button[data-test-id="research-start"]') ||
+                planEl.querySelector('button[aria-label*="Start research" i]') ||
+                planEl.querySelector('button[aria-label*="开始研究"]') ||
+                Array.from(planEl.querySelectorAll("button")).find((b) =>
+                  /start research|开始研究/i.test(String(b.textContent || ""))
+                );
+              if (!startBtn || startBtn.disabled) {
+                return { ok: false, message: "未找到上游开始研究按钮" };
+              }
+              startBtn.click();
+              return { ok: true };
+            });
+
+            if (!started?.ok) {
+              throw createRelayError(404, "NOT_FOUND", started?.message || "启动深度研究失败");
+            }
+
+            tripletEmitter.emitEvent("research_plan", {
+              deepResearchPlan: {
+                ...previousPlan,
+                status: "running",
+              },
+            });
+          }
+
+          const loopRes = await runPageStreamingLoop({
+            runtime,
+            page,
+            tripletEmitter,
+            controller,
+            tracker,
+            activeRecord,
+            wakeup,
+            pollIntervalMs,
+            timeoutMs,
+            previousFingerprint,
+            expectChange: true,
+            readSnapshot: () =>
+              readModelTurnSnapshotFromPage(page, {
+                targetMode: "byTurnIndex",
+                turnIndex: targetTurnIndex,
+              }),
+          });
+
+          safeInvalidateConvCache(runtime, cleanCid);
+
+          const donePayload = activeRecord.emitDoneOnce({
+            stopped: loopRes.stopped,
+            turn: loopRes.turn,
+            extra: {
+              action: validAction,
+              mode: "chat",
+              deepResearchPlan: loopRes.turn.deepResearchPlan,
+            },
+          });
+
+          const finalTurn = donePayload?.turn || loopRes.turn;
+          return {
+            ok: true,
+            cid: cleanCid,
+            requestId,
+            action: validAction,
+            mode: "chat",
+            deepResearchPlan: finalTurn.deepResearchPlan,
+            stopped: loopRes.stopped,
+            turn: finalTurn,
+          };
+        } finally {
+          activeRecord.startedOnPage = false;
+        }
+      },
+      {
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: cleanCid,
+        requestId,
+        timeoutMs,
+        onQueuePosition: createQueuePositionHandler(tripletEmitter),
+      }
+    );
+
+    activeRecord.markSettled(result.turn);
+    return result;
+  } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      safeInvalidateConvCache(runtime, cleanCid);
+      const partialTurn = buildPartialTurnFromTracker(tracker, {
+        turnIndex: activeRecord.turnIndex,
+        latestTurn: activeRecord.latestTurn,
+      });
+      const donePayload = activeRecord.emitDoneOnce({
+        stopped: true,
+        turn: partialTurn,
+        extra: { action: validAction, mode: "chat" },
+      });
+      activeRecord.markSettled(donePayload?.turn || partialTurn);
+      return {
+        ok: true,
+        cid: cleanCid,
+        requestId,
+        action: validAction,
+        mode: "chat",
+        deepResearchPlan: partialTurn.deepResearchPlan,
+        stopped: true,
+        turn: donePayload?.turn || partialTurn,
+      };
+    }
+
+    const normalizedErr = normalizeActionError(err);
+    tripletEmitter.emitEvent("error", {
+      code: normalizedErr.code,
+      status: normalizedErr.status,
+      message: normalizedErr.message,
+    });
+    activeRecord.markSettled(null);
+    throw normalizedErr;
+  } finally {
+    wakeup?.dispose();
+    if (observerHandle) await observerHandle.disconnect().catch(() => {});
+    heartbeat.stop();
+    cleanupLink();
+    state.activeStreams.delete(requestId);
+    if (activeRecord.stopRequested || controller.signal.aborted) {
+      markStoppedRequestId(state, requestId);
+    }
+    try {
+      runtime.clearAbort?.(requestId);
+    } catch {}
+  }
+}
+
+
+export const VALID_ACTION_DECISIONS = Object.freeze(["allow", "deny"]);
+
+export function validateActionDecision(rawDecision) {
+  const clean = String(rawDecision ?? "").trim().toLowerCase();
+  if (clean === "allow" || clean === "approve") return "allow";
+  if (clean === "deny" || clean === "reject" || clean === "dont_allow") return "deny";
+  throw createRelayError(400, "FORBIDDEN", "操作审批参数 decision 必须为 allow 或 deny");
+}
+
+export async function confirmTurnAction(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    turnIndex: rawTurnIndex = -1,
+    decision = "",
+    requestId: rawRequestId = "",
+    signal = null,
+    timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+  } = {},
+  emit
+) {
+  const validDecision = validateActionDecision(decision);
+  const cleanCid = assertNonEmptyCid(cid);
+  const requestedTurnIndex = Number.isInteger(Number(rawTurnIndex)) ? Number(rawTurnIndex) : -1;
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  const requestId = String(rawRequestId || "").trim() || generateRequestId("confirm");
+  const state = getRuntimeState(runtime);
+  const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  const tracker = new TurnDeltaTracker({
+    meta: { cid: cleanCid, action: `confirm_${validDecision}` },
+  });
+
+  const activeRecord = createActiveStreamRecord({
+    requestId,
+    userId,
+    tripletEmitter,
+    controller,
+    tracker,
+    usesPage: true,
+    turnIndex: Math.max(0, requestedTurnIndex),
+  });
+  state.activeStreams.set(requestId, activeRecord);
+  runtime.registerAbort?.(requestId, controller);
+
+  const heartbeat = startSseHeartbeat(emit, {
+    intervalMs: heartbeatIntervalMs,
+    signal: controller.signal,
+  });
+
+  let observerHandle = null;
+  let wakeup = null;
+
+  try {
+    const result = await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) throw createAbortError("USER_STOP");
+        assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+        await activeRt.ensureReady?.();
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+
+        activeRecord.startedOnPage = true;
+        activeRecord.page = page;
+        try {
+          await navigatePageIfNeeded(page, runtime, {
+            cid: cleanCid,
+            waitSelector: "remy-confirmation-card-v2, action-card, model-response",
+            signal: controller.signal,
+          });
+
+          wakeup = createWakeupChannel();
+          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+
+          const clickRes = await evaluateWithExtractor(
+            page,
+            (extractor, opts) => {
+              const allTurns = Array.from(
+                document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+              );
+              const modelNodes = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+              const cardSelector =
+                "remy-confirmation-card-v2, remy-confirmation-card, action-card remy-confirmation-card-v2, [data-test-id='action-confirmation-card']";
+
+              const pickDecisionBtn = (cardEl) => {
+                if (!cardEl) return null;
+                const btn =
+                  opts.decision === "allow"
+                    ? cardEl.querySelector(".primary-button button, button[data-action='allow']") ||
+                      Array.from(cardEl.querySelectorAll(".button-group button, .button-row button")).find((b) =>
+                        /^\s*(?:allow|允许)\s*$/i.test(String(b.textContent || ""))
+                      )
+                    : cardEl.querySelector(".secondary-button button, button[data-action='deny']") ||
+                      Array.from(cardEl.querySelectorAll(".button-group button, .button-row button")).find((b) =>
+                        /don't allow|deny|拒绝|不允许/i.test(String(b.textContent || ""))
+                      );
+                if (!btn || btn.disabled || btn.getAttribute("aria-disabled") === "true") return null;
+                return btn;
+              };
+
+              let targetCard = null;
+              let targetTurnEl = null;
+              let resolvedTurnIdx = -1;
+
+              if (opts.turnIndex >= 0 && allTurns[opts.turnIndex]) {
+                const candidate = allTurns[opts.turnIndex].querySelector(cardSelector);
+                if (candidate && pickDecisionBtn(candidate)) {
+                  targetCard = candidate;
+                  targetTurnEl = allTurns[opts.turnIndex];
+                  resolvedTurnIdx = opts.turnIndex;
+                }
+              }
+
+              if (!targetCard) {
+                for (let i = allTurns.length - 1; i >= 0; i -= 1) {
+                  const candidate = allTurns[i].querySelector(cardSelector);
+                  if (candidate && pickDecisionBtn(candidate)) {
+                    targetCard = candidate;
+                    targetTurnEl = allTurns[i];
+                    resolvedTurnIdx = i;
+                    break;
+                  }
+                }
+              }
+
+              if (!targetCard) {
+                return { ok: false, message: "当前操作确认卡片已处理或不存在" };
+              }
+
+              const btn = pickDecisionBtn(targetCard);
+              if (!btn) {
+                return { ok: false, message: "操作确认按钮已不可点击" };
+              }
+
+              const beforeRawTurn = targetTurnEl ? extractor.extractModelTurnElement(targetTurnEl) : null;
+              btn.click();
+
+              return {
+                ok: true,
+                beforeModelCount: modelNodes.length,
+                turnIndex: resolvedTurnIdx >= 0 ? resolvedTurnIdx : Math.max(0, allTurns.length - 1),
+                beforeRawTurn,
+              };
+            },
+            { turnIndex: requestedTurnIndex, decision: validDecision }
+          );
+
+          if (!clickRes?.ok) {
+            throw createRelayError(404, "NOT_FOUND", clickRes?.message || "未找到待确认的操作卡片");
+          }
+
+          const beforeModelCount = Number(clickRes.beforeModelCount) || 0;
+          const baseTurnIndex = Number(clickRes.turnIndex) || 0;
+          activeRecord.turnIndex = baseTurnIndex;
+          const previousFingerprint = fingerprintRawTurn(clickRes.beforeRawTurn);
+
+          tripletEmitter.emitEvent("status", {
+            stage: validDecision === "allow" ? "executing_action" : "cancelling_action",
+            message: validDecision === "allow" ? "已允许执行，正在同步任务输出…" : "已拒绝该操作，正在同步状态…",
+          });
+
+          const loopRes = await runPageStreamingLoop({
+            runtime,
+            page,
+            tripletEmitter,
+            controller,
+            tracker,
+            activeRecord,
+            wakeup,
+            pollIntervalMs,
+            timeoutMs,
+            previousFingerprint,
+            expectChange: true,
+            readSnapshot: async () => {
+              const latestSnap = await readModelTurnSnapshotFromPage(page, {
+                targetMode: "latest",
+                beforeModelCount,
+              });
+              if (latestSnap?.found) return latestSnap;
+              return readModelTurnSnapshotFromPage(page, {
+                targetMode: "byTurnIndex",
+                turnIndex: baseTurnIndex,
+              });
+            },
+          });
+
+          safeInvalidateConvCache(runtime, cleanCid);
+
+          const donePayload = activeRecord.emitDoneOnce({
+            stopped: loopRes.stopped,
+            turn: loopRes.turn,
+            extra: {
+              decision: validDecision,
+              appendedNewTurn: loopRes.turnIndex > baseTurnIndex,
+              sourceTurnIndex: baseTurnIndex,
+            },
+          });
+
+          const finalTurn = donePayload?.turn || loopRes.turn;
+          return {
+            ok: true,
+            cid: cleanCid,
+            requestId,
+            decision: validDecision,
+            stopped: loopRes.stopped,
+            turn: finalTurn,
+          };
+        } finally {
+          activeRecord.startedOnPage = false;
+        }
+      },
+      {
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: cleanCid,
+        requestId,
+        timeoutMs,
+        onQueuePosition: createQueuePositionHandler(tripletEmitter),
+      }
+    );
+
+    activeRecord.markSettled(result.turn);
+    return result;
+  } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      safeInvalidateConvCache(runtime, cleanCid);
+      const partialTurn = buildPartialTurnFromTracker(tracker, {
+        turnIndex: activeRecord.turnIndex,
+        latestTurn: activeRecord.latestTurn,
+      });
+      const donePayload = activeRecord.emitDoneOnce({
+        stopped: true,
+        turn: partialTurn,
+        extra: { decision: validDecision },
+      });
+      activeRecord.markSettled(donePayload?.turn || partialTurn);
+      return {
+        ok: true,
+        cid: cleanCid,
+        requestId,
+        decision: validDecision,
+        stopped: true,
+        turn: donePayload?.turn || partialTurn,
+      };
+    }
+
+    const normalizedErr = normalizeActionError(err);
+    tripletEmitter.emitEvent("error", {
+      code: normalizedErr.code,
+      status: normalizedErr.status,
+      message: normalizedErr.message,
+    });
+    activeRecord.markSettled(null);
+    throw normalizedErr;
+  } finally {
+    wakeup?.dispose();
+    if (observerHandle) await observerHandle.disconnect().catch(() => {});
+    heartbeat.stop();
+    cleanupLink();
+    state.activeStreams.delete(requestId);
+    if (activeRecord.stopRequested || controller.signal.aborted) {
+      markStoppedRequestId(state, requestId);
+    }
+    try {
+      runtime.clearAbort?.(requestId);
+    } catch {}
+  }
+}
+
+/**
+ * 12. Generated File Streaming Download (clicks upstream <generated-file> download button
+ *     inside the slot's Playwright page and pipes Playwright's download readStream directly
+ *     to the caller's HTTP response without buffering the archive in memory).
+ */
+export async function downloadGeneratedFile(
+  runtime,
+  {
+    userId = "",
+    cid,
+    turnIndex = -1,
+    fileIndex = 0,
+    filename = "",
+    signal = null,
+    timeoutMs = 60_000,
+    onStreamReady = null,
+  } = {}
+) {
+  const cleanCid = normalizeCid(cid);
+  if (!cleanCid) {
+    throw createRelayError(400, "NOT_FOUND", "缺少有效的会话 ID");
+  }
+  const reqTurnIdx = Number.isInteger(Number(turnIndex)) ? Number(turnIndex) : -1;
+  const reqFileIdx = Number.isInteger(Number(fileIndex)) && Number(fileIndex) >= 0 ? Number(fileIndex) : 0;
+  const reqName = String(filename || "").trim();
+
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  try {
+    return await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) throw createAbortError(controller.signal.reason);
+        await activeRt.ensureReady?.();
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+        await navigatePageIfNeeded(page, activeRt, {
+          cid: cleanCid,
+          waitSelector: "generated-file, model-response",
+          signal: controller.signal,
+        });
+
+        const tagId = `gem-dl-${crypto.randomBytes(6).toString("hex")}`;
+        const located = await page.evaluate(
+          ({ tIdx, fIdx, fName, tag }) => {
+            const allTurns = Array.from(
+              document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+            );
+            const pickFromScope = (scope) => {
+              if (!scope) return null;
+              const chips = Array.from(scope.querySelectorAll("generated-file"));
+              if (chips.length === 0) return null;
+              if (fName) {
+                const normReq = fName.toLowerCase().replace(/\.[^.]+$/, "");
+                const matched = chips.find((ch) => {
+                  const nameEl = ch.querySelector(".file-name-lr, [class*='file-name']");
+                  const raw = String(nameEl?.getAttribute("title") || nameEl?.textContent || "").trim().toLowerCase();
+                  const stem = raw.replace(/\.[^.]+$/, "");
+                  return raw === fName.toLowerCase() || (normReq && stem === normReq);
+                });
+                if (matched) return matched;
+              }
+              return chips[fIdx] || chips[0] || null;
+            };
+
+            let targetChip = tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx]) : null;
+            if (!targetChip) {
+              targetChip = pickFromScope(document);
+            }
+            if (!targetChip) {
+              return { ok: false, message: "未找到对应的生成文件下载卡片" };
+            }
+            const clickTarget =
+              targetChip.querySelector("button[aria-label*='Download' i], button[aria-label*='下载'], .download-icon-button button, .chip-lr.clickable") ||
+              targetChip;
+            clickTarget.setAttribute("data-gem-dl-target", tag);
+            clickTarget.scrollIntoView?.({ block: "center" });
+            const nameEl = targetChip.querySelector(".file-name-lr, [class*='file-name']");
+            const fallbackName = String(nameEl?.getAttribute("title") || nameEl?.textContent || "").trim();
+            return { ok: true, fallbackName };
+          },
+          { tIdx: reqTurnIdx, fIdx: reqFileIdx, fName: reqName, tag: tagId }
+        );
+
+        if (!located?.ok) {
+          throw createRelayError(404, "NOT_FOUND", located?.message || "未找到生成的文件下载入口");
+        }
+
+        const locator = page.locator(`[data-gem-dl-target="${tagId}"]`).first();
+        let download = null;
+        try {
+          const [dl] = await Promise.all([
+            page.waitForEvent("download", { timeout: Math.min(timeoutMs, 35_000) }),
+            locator.click({ timeout: 10_000 }),
+          ]);
+          download = dl;
+        } finally {
+          await page
+            .evaluate((tag) => {
+              document.querySelectorAll(`[data-gem-dl-target="${tag}"]`).forEach((el) => {
+                el.removeAttribute("data-gem-dl-target");
+              });
+            }, tagId)
+            .catch(() => {});
+        }
+
+        const suggestedFilename = sanitizeMediaFilename(
+          download.suggestedFilename?.() || reqName || located.fallbackName || "gemini-file.zip",
+          "gemini-file.zip"
+        );
+        const lowerName = suggestedFilename.toLowerCase();
+        const mimeType = sanitizeMimeType(
+          lowerName.endsWith(".zip")
+            ? "application/zip"
+            : lowerName.endsWith(".pdf")
+              ? "application/pdf"
+              : lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz")
+                ? "application/gzip"
+                : lowerName.endsWith(".md")
+                  ? "text/markdown; charset=utf-8"
+                  : lowerName.endsWith(".json")
+                    ? "application/json; charset=utf-8"
+                    : "application/octet-stream",
+          "application/octet-stream"
+        );
+
+        // Zero-disk fast path: if Google gave an HTTPS download URL, cancel Playwright's local temp file immediately
+        // and stream directly from Google HTTPS through the configured proxy to the client's HTTPS response!
+        const upstreamDlUrl = String(download.url?.() || "").trim();
+        if (isAllowedGoogleUrl(upstreamDlUrl)) {
+          await download.cancel?.().catch(() => {});
+          await download.delete?.().catch(() => {});
+
+          const cookieHeader = (await runtime.getGoogleCookieHeader?.(upstreamDlUrl).catch(() => "")) || "";
+          const proxyUrl = runtime.getProxyUrl?.() || DEFAULT_LOCAL_PROXY_URL;
+          const upstream = await proxyStreamRequest(
+            upstreamDlUrl,
+            {
+              method: "GET",
+              headers: {
+                ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+                Referer: "https://gemini.google.com/",
+                Accept: "*/*",
+              },
+              timeoutMs: Math.min(timeoutMs, 45_000),
+              maxRedirects: 5,
+              isAllowedRedirectHost: (h) => isAllowedGoogleHost(h),
+              isSameSiteHost: (a, b) => isSameGoogleSite(a, b),
+              signal: controller.signal,
+            },
+            proxyUrl
+          );
+
+          try {
+            if (upstream.status < 200 || upstream.status >= 300) {
+              upstream.abort();
+              if (upstream.status === 401 || upstream.status === 403) {
+                throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+              }
+              throw createRelayError(502, "UPSTREAM_BUSY", `上游文件流返回状态 ${upstream.status}`);
+            }
+            const upCt = Array.isArray(upstream.headers["content-type"])
+              ? upstream.headers["content-type"][0]
+              : upstream.headers["content-type"];
+            const resolvedMime =
+              upCt && !/^application\/octet-stream/i.test(String(upCt))
+                ? sanitizeMimeType(upCt, mimeType)
+                : mimeType;
+            const rawLen = Array.isArray(upstream.headers["content-length"])
+              ? upstream.headers["content-length"][0]
+              : upstream.headers["content-length"];
+            const contentLength = rawLen && /^\d+$/.test(String(rawLen).trim()) ? String(rawLen).trim() : "";
+
+            if (typeof onStreamReady === "function") {
+              await onStreamReady({
+                stream: upstream.stream,
+                filename: suggestedFilename,
+                mimeType: resolvedMime,
+                contentLength,
+                pipeline,
+              });
+            } else {
+              upstream.abort();
+            }
+          } finally {
+            upstream.abort();
+          }
+          return { ok: true, filename: suggestedFilename, mimeType, zeroDiskDirectStream: true };
+        }
+
+        // Fallback path (blob: URLs or local synthetic tests): stream from RAM tmpfs (/dev/shm) and immediately delete
+        const readStream = await download.createReadStream();
+        if (!readStream) {
+          const failure = await download.failure?.().catch(() => null);
+          throw createRelayError(502, "UPSTREAM_BUSY", failure || "上游文件下载流初始化失败");
+        }
+
+        const abortRead = () => {
+          try {
+            readStream.destroy();
+          } catch {}
+        };
+        controller.signal.addEventListener("abort", abortRead, { once: true });
+
+        try {
+          if (typeof onStreamReady === "function") {
+            await onStreamReady({
+              stream: readStream,
+              filename: suggestedFilename,
+              mimeType,
+              pipeline,
+            });
+          } else {
+            readStream.destroy();
+          }
+        } finally {
+          controller.signal.removeEventListener("abort", abortRead);
+          await download.delete?.().catch(() => {});
+        }
+
+        return { ok: true, filename: suggestedFilename, mimeType };
+      },
+      {
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: cleanCid,
+        timeoutMs,
+      }
+    );
+  } catch (err) {
+    throw normalizeActionError(err);
+  } finally {
+    cleanupLink();
+  }
+}
