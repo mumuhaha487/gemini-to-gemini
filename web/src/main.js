@@ -1129,6 +1129,7 @@ function createAppController() {
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (force || dist < 160) {
       el.scrollTop = el.scrollHeight;
+      dom?.scrollBottomBtn?.classList?.remove?.("visible");
     }
   }
 
@@ -1259,6 +1260,12 @@ function createAppController() {
       dom.zeroTitleEl.textContent = mode === "task" ? AUTH_COPY.taskGreeting : AUTH_COPY.chatGreeting;
     }
     dom.threadScrollEl.hidden = !hasMessages;
+    if (!hasMessages) {
+      dom.scrollBottomBtn?.classList?.remove?.("visible");
+      if (dom.threadScrollEl) {
+        dom.threadScrollEl.scrollTop = 0;
+      }
+    }
     dom.convLoadingEl.hidden = !convLoading;
     if (dom.desktopSuggestionsEl) {
       dom.desktopSuggestionsEl.hidden = hasMessages || mode !== "task";
@@ -1524,6 +1531,9 @@ function createAppController() {
       resetToNewChat();
       return;
     }
+    if (cleanCid.startsWith("__pending__")) {
+      return;
+    }
 
     abortActiveChatStreamOnly();
     abortConvLoad();
@@ -1591,6 +1601,12 @@ function createAppController() {
       syncChatEmptyState(turns);
       syncViewVisibility(appStore.getState());
       scrollChatToBottom({ force: true });
+
+      // 若该会话仍在服务端后台运行（例如发布后关闭/刷新浏览器再重新打开），自动重连只读 SSE 续收实时进度！
+      const resumeReqId = String(data?.activeRequestId || "").trim();
+      if (resumeReqId && data?.isUpstreamGenerating && typeof api.resumeChatStream === "function") {
+        attachToBackgroundStream({ cid: cleanCid, requestId: resumeReqId, existingTurns: turns });
+      }
     } catch (err) {
       if (myEpoch !== convLoadEpoch || ctrl.signal.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR" || err?.cancelled) return;
       convLoading = false;
@@ -1668,6 +1684,166 @@ function createAppController() {
     }
 
     syncViewVisibility(appStore.getState());
+  }
+
+  function deriveOptimisticTitle(prompt = "") {
+    const clean = String(prompt ?? "").replace(/\s+/g, " ").trim();
+    if (!clean) return "新对话";
+    return clean.length > 36 ? `${clean.slice(0, 36)}…` : clean;
+  }
+
+  function upsertSidebarOptimisticItem({
+    cid = "",
+    replaceCid = "",
+    title = "",
+    isGenerating = false,
+    activeRequestId = "",
+  } = {}) {
+    const targetCid = String(cid || "").trim();
+    if (!targetCid) return;
+    const st = appStore.getState();
+    const pinned = Array.isArray(st.pinnedConversations) ? [...st.pinnedConversations] : [];
+    const items = Array.isArray(st.conversations) ? [...st.conversations] : [];
+    const oldCid = String(replaceCid || "").trim();
+
+    const pinnedIdx = pinned.findIndex((c) => c?.cid === targetCid || (oldCid && c?.cid === oldCid));
+    if (pinnedIdx >= 0) {
+      const prev = pinned[pinnedIdx];
+      pinned[pinnedIdx] = {
+        ...prev,
+        cid: targetCid,
+        title: title && (!prev.title || /^(untitled chat|未命名对话|新对话)$/i.test(prev.title)) ? title : prev.title,
+        isGenerating: Boolean(isGenerating),
+        activeRequestId: isGenerating ? activeRequestId || prev.activeRequestId || "" : "",
+      };
+      appStore.setConversations({
+        items,
+        pinnedItems: pinned,
+        nextCursor: st.conversationsCursor,
+        hasMore: st.conversationsHasMore,
+        append: false,
+      });
+      return;
+    }
+
+    const existingIdx = items.findIndex((c) => c?.cid === targetCid || (oldCid && c?.cid === oldCid));
+    const prev = existingIdx >= 0 ? items[existingIdx] : null;
+    const nextItem = {
+      ...(prev || {}),
+      cid: targetCid,
+      id: targetCid,
+      title:
+        prev?.title && !/^(untitled chat|未命名对话|新对话)$/i.test(String(prev.title).trim())
+          ? prev.title
+          : title || prev?.title || "新对话",
+      pinned: false,
+      updatedAt: Date.now(),
+      isGenerating: Boolean(isGenerating),
+      activeRequestId: isGenerating ? activeRequestId || prev?.activeRequestId || "" : "",
+    };
+    const filtered = items.filter((c) => c?.cid !== targetCid && (!oldCid || c?.cid !== oldCid));
+    filtered.unshift(nextItem);
+    appStore.setConversations({
+      items: filtered,
+      pinnedItems: pinned,
+      nextCursor: st.conversationsCursor,
+      hasMore: st.conversationsHasMore,
+      append: false,
+    });
+  }
+
+  function attachToBackgroundStream({ cid = "", requestId = "", existingTurns = [] } = {}) {
+    const cleanCid = String(cid || "").trim();
+    const reqId = String(requestId || "").trim();
+    if (!cleanCid || !reqId || !turnRenderer) return;
+    const st = appStore.getState();
+    const userId = String(st.user?.id || "").trim();
+    const prevTurns = Array.isArray(existingTurns) ? [...existingTurns] : turnRenderer.getTurns();
+    let modelTurnIndex = -1;
+    const lastTurn = prevTurns.length > 0 ? prevTurns[prevTurns.length - 1] : null;
+    if (lastTurn && lastTurn.role === "model") {
+      modelTurnIndex = Number(lastTurn.turnIndex);
+      prevTurns[prevTurns.length - 1] = { ...lastTurn, isStreaming: true, stopped: false };
+    } else {
+      modelTurnIndex =
+        prevTurns.length > 0 ? Math.max(...prevTurns.map((t) => Number(t.turnIndex) || 0)) + 1 : 1;
+      prevTurns.push({
+        turnIndex: modelTurnIndex,
+        role: "model",
+        markdown: "",
+        isStreaming: true,
+        stopped: false,
+        thinking: activeConvTaskMeta?.hasComputerUse
+          ? { title: "Thinking it through...", text: "", steps: [], durationSec: 0, isThinking: true }
+          : { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
+        citations: [],
+        richCards: [],
+        media: [],
+        canvases: [],
+        turnActions: { canRedo: true, canModify: true, canShare: true, canListen: true },
+      });
+    }
+    turnRenderer.setTurns(prevTurns, { cid: cleanCid });
+    appStore.setActiveTurns(prevTurns);
+    syncChatEmptyState(prevTurns);
+
+    appStore.beginStream({
+      userId,
+      cid: cleanCid,
+      requestId: reqId,
+      statusText: UI_COPY.streaming.generatingReply,
+    });
+    upsertSidebarOptimisticItem({ cid: cleanCid, isGenerating: true, activeRequestId: reqId });
+
+    const streamHandle = api.resumeChatStream(reqId, {
+      afterSeq: 0,
+      validateEvent: (data) => appStore.isActiveStreamValid(data?.userId, data?.cid, data?.requestId),
+      onEvent: (frame) => {
+        const ev = String(frame?.event || "").toLowerCase();
+        const data = frame?.data && typeof frame.data === "object" ? frame.data : {};
+        if (ev === "status") {
+          appStore.updateStreamPhase(String(data?.phase || "streaming"), String(data?.statusText || data?.message || ""));
+          const nextBadge = String(data?.taskProgressBadge || "").trim();
+          const hasComp = Boolean(data?.hasComputer || data?.remoteBrowserOpen);
+          if (nextBadge || hasComp) {
+            activeConvTaskMeta = {
+              ...(activeConvTaskMeta || {}),
+              hasComputerUse: Boolean(hasComp || activeConvTaskMeta?.hasComputerUse),
+              planStatusText: nextBadge || activeConvTaskMeta?.planStatusText || "",
+            };
+            syncViewVisibility(appStore.getState());
+          }
+        }
+        if (ev === "error") {
+          handleChatStreamFailure(reqId, modelTurnIndex, String(data?.message || data?.error || "生成中断"));
+          return;
+        }
+        turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
+        if (ev === "done") {
+          finishChatStream(reqId, cleanCid, false);
+        } else {
+          scrollChatToBottom({ force: false });
+        }
+      },
+      onError: () => {
+        if (activeChatStream?.requestId === reqId) {
+          finishChatStream(reqId, cleanCid, false);
+        }
+      },
+      onDone: () => {
+        if (activeChatStream?.requestId === reqId) {
+          finishChatStream(reqId, cleanCid, false);
+        }
+      },
+    });
+    activeChatStream = {
+      handle: streamHandle,
+      requestId: reqId,
+      cid: cleanCid,
+      modelTurnIndex,
+      prompt: "",
+      lastPayload: null,
+    };
   }
 
   // ==================== CHAT STREAMING ====================
@@ -1752,6 +1928,17 @@ function createAppController() {
     syncViewVisibility(appStore.getState());
     scrollChatToBottom({ force: true });
 
+    const provisionalTitle = deriveOptimisticTitle(payload.prompt);
+    const pendingSidebarCid = initialCid || `__pending__${requestId}`;
+    if (!isTemporary) {
+      upsertSidebarOptimisticItem({
+        cid: pendingSidebarCid,
+        title: provisionalTitle,
+        isGenerating: true,
+        activeRequestId: requestId,
+      });
+    }
+
     appStore.beginStream({
       userId,
       cid: initialCid,
@@ -1796,6 +1983,13 @@ function createAppController() {
               currentStreamCid = String(data.cid).trim();
               if (!isTemporary) {
                 appStore.recordOwnedCid?.(currentStreamCid);
+                upsertSidebarOptimisticItem({
+                  cid: currentStreamCid,
+                  replaceCid: pendingSidebarCid,
+                  title: provisionalTitle,
+                  isGenerating: true,
+                  activeRequestId: requestId,
+                });
               }
               if (activeChatStream && activeChatStream.requestId === requestId) {
                 activeChatStream.cid = currentStreamCid;
@@ -1963,6 +2157,8 @@ function createAppController() {
   }
 
   function finishChatStream(requestId, cid, isTemporary) {
+    const finishedPrompt = activeChatStream?.requestId === requestId ? activeChatStream.prompt || "" : "";
+    const provisionalTitle = finishedPrompt ? deriveOptimisticTitle(finishedPrompt) : "";
     if (activeChatStream?.requestId === requestId) {
       activeChatStream = null;
     }
@@ -1973,16 +2169,35 @@ function createAppController() {
     syncChatEmptyState(finalTurns);
     scrollChatToBottom({ force: false });
     if (!isTemporary && cid) {
-      void sidebarCtrl?.loadConversations?.({ force: true })?.then?.(() => {
-        // 新建对话刚结束时 Google 异步标题可能仍为 "Untitled Chat"，5 秒后轻量回刷一次自动更新真实标题
+      upsertSidebarOptimisticItem({
+        cid,
+        replaceCid: `__pending__${requestId}`,
+        title: provisionalTitle,
+        isGenerating: false,
+        activeRequestId: "",
+      });
+      const needsTitleRefresh = () => {
         const list = appStore.getState()?.conversations || [];
         const match = list.find((c) => c?.cid === cid);
-        if (!match || !match.title || /^untitled chat$/i.test(String(match.title).trim())) {
+        const t = String(match?.title || "").trim();
+        return !t || /^(untitled chat|未命名对话|新对话)$/i.test(t) || (provisionalTitle && t === provisionalTitle);
+      };
+      void sidebarCtrl?.loadConversations?.({ force: true })?.then?.(() => {
+        // 新建对话刚结束时 Google 异步总结标题可能需要几秒，在 4s 和 12s 轻量回刷自动切换真实标题
+        if (needsTitleRefresh()) {
           setTimeout(() => {
-            if (!appStore.getState()?.activeStream?.active) {
-              void sidebarCtrl?.loadConversations?.({ force: true });
+            if (!appStore.getState()?.activeStream?.active && needsTitleRefresh()) {
+              void sidebarCtrl?.loadConversations?.({ force: true })?.then?.(() => {
+                if (needsTitleRefresh()) {
+                  setTimeout(() => {
+                    if (!appStore.getState()?.activeStream?.active && needsTitleRefresh()) {
+                      void sidebarCtrl?.loadConversations?.({ force: true });
+                    }
+                  }, 8000);
+                }
+              });
             }
-          }, 5000);
+          }, 4500);
         }
       });
     }
@@ -2311,6 +2526,12 @@ function createAppController() {
         syncChatEmptyState();
       }
     }
+
+    if (window.__geminiPendingNativeShare) {
+      const queuedShare = window.__geminiPendingNativeShare;
+      window.__geminiPendingNativeShare = null;
+      void receiveNativeSharePayload(queuedShare);
+    }
   }
 
   async function routeCurrentHash(rawHash = window.location.hash) {
@@ -2331,6 +2552,54 @@ function createAppController() {
       initialCid: parsed.cid,
     });
   }
+
+  async function receiveNativeSharePayload(payload) {
+    if (!payload || typeof payload !== "object") return false;
+    if (!composerCtrl) {
+      window.__geminiPendingNativeShare = payload;
+      return false;
+    }
+    if (appStore.getState().view !== "chat") {
+      activateView("chat");
+    }
+    const rawFiles = Array.isArray(payload.files) ? payload.files : [];
+    const builtFiles = [];
+    for (let i = 0; i < rawFiles.length; i += 1) {
+      const f = rawFiles[i];
+      if (!f || !f.base64) continue;
+      try {
+        const binStr = atob(String(f.base64));
+        const bytes = new Uint8Array(binStr.length);
+        for (let j = 0; j < binStr.length; j += 1) {
+          bytes[j] = binStr.charCodeAt(j);
+        }
+        const mime = String(f.mimeType || "application/octet-stream").trim() || "application/octet-stream";
+        const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "bin";
+        const name = String(f.name || `shared_${i + 1}.${ext}`).trim();
+        builtFiles.push(new File([bytes], name, { type: mime }));
+      } catch {
+        // 忽略单个损坏分享项
+      }
+    }
+    if (builtFiles.length > 0 && typeof composerCtrl.enqueueFiles === "function") {
+      composerCtrl.enqueueFiles(builtFiles);
+    }
+    const sharedText = String(payload.text || "").trim();
+    if (sharedText && typeof composerCtrl.setText === "function") {
+      const prev = String(composerCtrl.getText?.() || "").trim();
+      const merged = prev ? `${prev}\n${sharedText}` : sharedText;
+      composerCtrl.setText(merged, { syncDraft: true });
+    }
+    dom?.composerMountEl?.querySelector?.("textarea")?.focus?.();
+    if (builtFiles.length > 0) {
+      overlayManager.toast(`已导入 ${builtFiles.length} 个分享文件`, { type: "info" });
+    }
+    return true;
+  }
+
+  window.__geminiReceiveNativeShare = (payload) => {
+    void receiveNativeSharePayload(payload);
+  };
 
   async function start() {
     syncViewportHeight();

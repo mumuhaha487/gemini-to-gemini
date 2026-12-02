@@ -36,3 +36,15 @@ tmp/
 *.jpg
 *.jpeg
 *.webp
+!docs/assets/**
+!android/app/src/main/res/**
+
+# Android build outputs & signing secrets (NEVER commit!)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore
+*.apk
+

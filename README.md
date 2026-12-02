@@ -1,7 +1,11 @@
 # Gemini-to-Gemini
 
 > **1:1 复刻 Google Gemini 官方网页版体验的自托管多用户代理与账号管理平台**  
-> 基于真实浏览器自动化操控（支持 **Linux 原生桌面 Google Chrome + X11 真实输入** 与 **Windows / Linux Playwright Chromium**），内置多槽位账号池、跨用户会话强隔离、后台可视化远程登录、零媒体落盘流式中转与可选本地纯文本缓存加速。
+> 基于真实浏览器自动化操控（支持 **Linux 原生桌面 Google Chrome + X11 真实输入** 与 **Windows / Linux Playwright Chromium**），内置多槽位账号池、跨用户会话强隔离、后台可视化远程登录、零媒体落盘流式中转、可选本地纯文本缓存加速，以及支持微信/相册直接分享的原生 Android 客户端。
+
+<p align="center">
+  <img src="./docs/assets/preview-home.jpg" alt="Gemini-to-Gemini 界面预览" width="100%" />
+</p>
 
 ---
 
@@ -13,12 +17,14 @@
 4. [环境要求与前置依赖](#4-环境要求与前置依赖)
 5. [Windows 部署与使用指南（完整命令）](#5-windows-部署与使用指南完整命令)
 6. [Linux（Ubuntu / Debian）部署与使用指南（完整命令）](#6-linuxubuntu--debian部署与使用指南完整命令)
-7. [首次启动与 Web 管理后台使用说明](#7-首次启动与-web-管理后台使用说明)
-8. [环境变量完整参考](#8-环境变量完整参考)
-9. [反向代理与内网穿透建议](#9-反向代理与内网穿透建议)
-10. [自动化测试与本地开发](#10-自动化测试与本地开发)
-11. [常见问题排查（FAQ）](#11-常见问题排查faq)
-12. [安全、隐私与合规声明](#12-安全隐私与合规声明)
+7. [Android 客户端与系统直接分享指南](#7-android-客户端与系统直接分享指南)
+8. [首次启动与 Web 管理后台使用说明](#8-首次启动与-web-管理后台使用说明)
+9. [环境变量完整参考](#9-环境变量完整参考)
+10. [反向代理与内网穿透建议](#10-反向代理与内网穿透建议)
+11. [自动化测试与本地开发](#11-自动化测试与本地开发)
+12. [常见问题排查（FAQ）](#12-常见问题排查faq)
+13. [安全、隐私与合规声明](#13-安全隐私与合规声明)
+14. [友情链接](#14-友情链接)
 
 ---
 
@@ -72,7 +78,8 @@
 ### 2.4 原生浏览器引擎 + 单槽位多标签并发（免排队）
 
 - **真实操控而非脆弱逆向**：通过真实浏览器会话操作官方页面；在 Linux 生产环境下支持 **`CHROME_NATIVE_X11=1`** 模式，直接启动官方桌面版 `google-chrome-stable` 配合 Xvfb 虚拟显示与 `xdotool` / `xclip` 真实键鼠输入，**零 JS 原型篡改**，兼容 `Auto / Hydrogen / Neon / Carbon` 与图像创作全功能一次直出。
-- **多标签页并发免排队**：单槽位默认维护最多 **6 个并发页面（`SLOT_MAX_CONCURRENT_TABS=6`）**，多名用户同时发送消息或生图时并行处理，无需互相排队等待。
+- **原生浏览器引擎 + 单槽位多标签并发（免排队）**：单槽位默认维护最多 **6 个并发页面（`SLOT_MAX_CONCURRENT_TABS=6`）**，多名用户同时发送消息或生图时并行处理，无需互相排队等待。
+- **任务发布即常驻服务端，关闭浏览器绝不中断**：提交 Chat / Task / 图像创作后左侧栏即时显示新会话与实时进度转圈，且任务与客户端连接完全解耦——即使立即关闭或刷新浏览器，服务端仍完整跑完并持久化结果，重新打开页面即可自动重连续收或查看完整答复。
 
 ### 2.5 零业务媒体落盘 + 可选本地纯文本缓存加速
 
@@ -114,6 +121,9 @@ gemini-to-gemini/
 ├── .gitignore                    # 严格忽略 data/、*.db、.env、profile/ 等敏感运行文件
 ├── deploy/
 │   └── systemd/                  # Linux systemd 服务配置模板（Xvfb + 主服务）
+├── docs/
+│   └── assets/                   # README 展示截图资源
+├── android/                      # 原生 Android 客户端源码（支持微信/相册直接分享到 Gemini）
 ├── server/
 │   ├── package.json              # 后端依赖（Express / Playwright / Proxy Agents / Undici）
 │   ├── src/                      # 后端核心源码（SlotPool、流式解析、媒体中转、管理路由等）
@@ -237,7 +247,7 @@ node --max-http-header-size=131072 server/src/server.mjs
    [Server] Gemini Native Relay Platform listening on http://[::]:18848 ...
    ```
 2. 打开浏览器访问：`http://localhost:18848`
-3. 使用管理员账号登录后，进入左侧「管理控制台」完成 Google 槽位远程登录即可开始使用（详见 [第 7 节](#7-首次启动与-web-管理后台使用说明)）。
+3. 使用管理员账号登录后，进入左侧「管理控制台」完成 Google 槽位远程登录即可开始使用（详见 [第 8 节](#8-首次启动与-web-管理后台使用说明)）。
 
 > **Windows 后台常驻运行建议**：可使用 [PM2](https://pm2.keymetrics.io/)（`npm i -g pm2 && pm2 start server/src/server.mjs --name gemini-to-gemini --node-args="--max-http-header-size=131072"`）或使用 NSSM 注册为 Windows 服务。
 
@@ -382,7 +392,23 @@ sudo systemctl restart gemini-platform.service
 
 ---
 
-## 7. 首次启动与 Web 管理后台使用说明
+## 7. Android 客户端与系统直接分享指南
+
+项目在 [`android/`](./android) 目录下提供了原生轻量级 Android 客户端源码（纯 Android SDK，支持 Android 7.0 ~ Android 15）：
+
+- **微信 / 相册 / 任意 App 一键直传**：完整注册了系统 `ACTION_SEND`、`ACTION_SEND_MULTIPLE` 与 `ACTION_VIEW` 入口，在微信看图点击 **「更多打开方式 → 用 Gemini 打开」** 或在系统相册/文件管理器中点击 **「分享 → 发送给 Gemini」**，即可直接把图片、PDF、文档或文字自动附加到 Gemini 输入框，无需手动保存再上传。
+- **自定义服务器地址**：首次打开输入你的自托管部署地址（例如 `https://gemini.example.com` 或内网 IP）并持久化保存；长按桌面 `Gemini` 图标点击 **「切换服务器地址」** 可随时修改。
+- **自行编译 APK**（需 JDK 17 + Android SDK 34 + Gradle）：
+  ```bash
+  cd android
+  gradle assembleRelease
+  # 生成的 APK 位于 android/app/build/outputs/apk/release/app-release.apk
+  ```
+  详细构建与签名说明请见 [`android/README.md`](./android/README.md)。
+
+---
+
+## 8. 首次启动与 Web 管理后台使用说明
 
 ### 7.1 管理员首次登录
 
@@ -410,7 +436,7 @@ sudo systemctl restart gemini-platform.service
 
 ---
 
-## 8. 环境变量完整参考
+## 9. 环境变量完整参考
 
 所有环境变量均为**可选配置**，完整模板见 [`.env.example`](./.env.example)。
 
@@ -437,7 +463,7 @@ sudo systemctl restart gemini-platform.service
 
 ---
 
-## 9. 反向代理与内网穿透建议
+## 10. 反向代理与内网穿透建议
 
 若通过 **Nginx / Caddy / Cloudflare Tunnel / FRP** 等反代或内网穿透工具对外提供 HTTPS 访问，请特别注意以下配置以保证 SSE 流式输出、远程登录画面和大文件传输稳定不中断：
 
@@ -478,7 +504,7 @@ server {
 
 ---
 
-## 10. 自动化测试与本地开发
+## 11. 自动化测试与本地开发
 
 项目自带 **171 项前后端单元测试**（后端 98 项 + 前端 73 项），使用隔离临时目录，不触碰生产数据：
 
@@ -502,7 +528,7 @@ npm run dev:web
 
 ---
 
-## 11. 常见问题排查（FAQ）
+## 12. 常见问题排查（FAQ）
 
 ### Q1：启动时报错 `Cannot find package 'node:sqlite'`？
 - **原因**：当前 Node.js 版本过低。
@@ -526,8 +552,15 @@ npm run dev:web
 
 ---
 
-## 12. 安全、隐私与合规声明
+## 13. 安全、隐私与合规声明
 
 1. **严禁提交运行期敏感目录**：`data/`（含 `control.db` 与各槽位浏览器登录态 `profile/`）、`.env` 等文件均已列入 `.gitignore`，请勿手动强制提交到任何公开代码仓库。
 2. **公网暴露务必启用 HTTPS**：如果在公网部署，请务必在反代层或隧道层启用 HTTPS，并及时修改初始管理员密码。
 3. **合规使用**：本项目仅作为技术架构与自托管界面复刻工具开源提供，使用者应自行遵守所在地区法律法规及 Google Gemini 的服务条款。
+
+---
+
+## 14. 友情链接
+
+- **[LINUX DO](https://linux.do/)** — 真诚、友善、团结、专业的开发者与技术交流社区
+

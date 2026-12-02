@@ -316,14 +316,25 @@ export function createMediaStreamRelay({
         sendJsonError(req, res, 401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
         return;
       }
+      const isEphemeralGoogleMediaUrl = /googleusercontent\.com\/(?:rd-gg(?:-dl)?|gg(?:-dl)?|rd-gg-film)\//i.test(
+        targetUrl
+      );
       if (upStatus === 403) {
         upstream.abort();
-        sendJsonError(req, res, 403, "FORBIDDEN", "上游拒绝访问该媒体资源");
+        if (isEphemeralGoogleMediaUrl) {
+          sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "媒体链接已过期，正在为你重新拉取…");
+        } else {
+          sendJsonError(req, res, 403, "FORBIDDEN", "上游拒绝访问该媒体资源");
+        }
         return;
       }
       if (upStatus === 404) {
         upstream.abort();
-        sendJsonError(req, res, 404, "NOT_FOUND", "媒体资源不存在或已被移除");
+        if (isEphemeralGoogleMediaUrl) {
+          sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "媒体链接已过期，正在为你重新拉取…");
+        } else {
+          sendJsonError(req, res, 404, "NOT_FOUND", "媒体资源不存在或已被移除");
+        }
         return;
       }
       if (upStatus === 410) {

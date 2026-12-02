@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 import express from "express";
 import { createMediaStreamRelay } from "./media-stream-relay.mjs";
 import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
+import { verifyMediaToken } from "./relay-provider.mjs";
+import {
+  isGenericConversationTitle,
+  deriveProvisionalTitleFromPrompt,
+} from "./local-text-cache.mjs";
 import {
   classifySlotError,
   createSlotError,
@@ -537,17 +542,9 @@ export function createWorkspaceRouter({
       clearInterval(heartbeatTimer);
       job.subscribers.delete(subscriber);
       res.off("close", detach);
-      if (!job.done && job.subscribers.size === 0 && !job.orphanTimer) {
-        job.orphanTimer = setTimeout(() => {
-          job.orphanTimer = null;
-          if (!job.done && job.subscribers.size === 0 && !job.controller?.signal?.aborted) {
-            try {
-              job.controller.abort("CLIENT_DISCONNECTED_TIMEOUT");
-            } catch {}
-          }
-        }, 45_000);
-        job.orphanTimer.unref?.();
-      }
+      // NEVER abort job.controller when the browser tab closes or refreshes!
+      // Submitted Chat / Task / Image jobs MUST continue to completion on the server;
+      // only explicit POST /api/gemini/chat/stop aborts generation.
     };
 
     if (job.orphanTimer) {
@@ -571,6 +568,71 @@ export function createWorkspaceRouter({
     job.subscribers.add(subscriber);
     return subscriber;
   };
+
+  const extractMediaUrlMapFromTurn = (turn, runtime, cid) => {
+    const map = new Map();
+    const existing = getConversationMediaUrls(runtime, cid);
+    if (existing instanceof Map) {
+      for (const [k, v] of existing.entries()) map.set(k, v);
+    }
+    const items = [
+      ...(Array.isArray(turn?.media) ? turn.media : []),
+      ...(Array.isArray(turn?.userAttachments) ? turn.userAttachments : []),
+    ];
+    for (const m of items) {
+      const mid = String(m?.mediaId || m?.id || "").trim();
+      if (!mid || map.has(mid)) continue;
+      const rawUrl = String(m?.streamUrl || "").trim();
+      const match = rawUrl.match(/\/api\/gemini\/media\/([^/?#]+)/);
+      if (!match) continue;
+      try {
+        const token = decodeURIComponent(match[1]);
+        const verified = verifyMediaToken(token, { store: slotPool.configStore });
+        if (verified?.url) {
+          map.set(mid, {
+            url: verified.url,
+            kind: verified.k || m?.kind || "image",
+            filename: verified.fn || m?.name || m?.filename || "media",
+            mimeType: verified.ct || m?.mimeType || "image/png",
+          });
+        }
+      } catch {}
+    }
+    return map.size > 0 ? map : null;
+  };
+
+  const scheduleSmartTitleSync = (slotId, cid, provisionalTitle = "") => {
+    const sid = String(slotId || "").trim();
+    const normCid = normalizeCid(cid);
+    if (!sid || !normCid || !slotPool?.localTextCache?.enabled) return;
+    const delays = [4000, 12000, 25000];
+    const runAt = (idx) => {
+      if (idx >= delays.length) return;
+      const delay = idx === 0 ? delays[0] : delays[idx] - delays[idx - 1];
+      setTimeout(async () => {
+        try {
+          if (typeof slotPool.syncSlotLocalTextCache === "function") {
+            await slotPool.syncSlotLocalTextCache(sid, { maxConvs: 0, includeList: true });
+            invalidateSlotListSwr(sid);
+          }
+          const list = slotPool.localTextCache?.getConversationList?.(sid);
+          const item =
+            list?.items?.find((i) => normalizeCid(i?.cid) === normCid) ||
+            list?.pinnedItems?.find((i) => normalizeCid(i?.cid) === normCid);
+          const curTitle = String(item?.title || "").trim();
+          const hasRealTitle =
+            curTitle &&
+            !isGenericConversationTitle(curTitle) &&
+            (!provisionalTitle || curTitle !== provisionalTitle);
+          if (!hasRealTitle) {
+            runAt(idx + 1);
+          }
+        } catch {}
+      }, delay).unref?.();
+    };
+    runAt(0);
+  };
+
   const convApi = {
     listConversations: conversationsMod?.listConversations || listConversations,
     getConversation: conversationsMod?.getConversation || getConversation,
@@ -939,12 +1001,67 @@ export function createWorkspaceRouter({
 
       const rawItems = Array.isArray(result?.items) ? result.items : [];
       const rawPinned = Array.isArray(result?.pinnedItems) ? result.pinnedItems : [];
-      const filteredItems = ownedSet
-        ? rawItems.filter((it) => ownedSet.has(normalizeCid(it?.cid)))
-        : rawItems;
-      const filteredPinned = ownedSet
-        ? rawPinned.filter((it) => ownedSet.has(normalizeCid(it?.cid)))
-        : rawPinned;
+      const healTitle = (it) => {
+        if (!it || typeof it !== "object") return it;
+        const cid = normalizeCid(it.cid || it.id);
+        const curTitle = String(it.title || "").trim();
+        if (isGenericConversationTitle(curTitle) && localCache) {
+          const better = localCache.resolveBetterTitle(slotId, cid, curTitle);
+          if (better && better !== curTitle) {
+            return { ...it, title: better };
+          }
+        }
+        return it;
+      };
+
+      const filteredItems = (
+        ownedSet ? rawItems.filter((it) => ownedSet.has(normalizeCid(it?.cid))) : rawItems
+      ).map(healTitle);
+      const filteredPinned = (
+        ownedSet ? rawPinned.filter((it) => ownedSet.has(normalizeCid(it?.cid))) : rawPinned
+      ).map(healTitle);
+
+      // Merge any currently running background jobs for this user/slot so refreshing or reopening
+      // immediately displays active Chat / Task / Image conversations with a live spinner!
+      if (!cursor && !q) {
+        const activeJobs = Array.from(streamJobs.values())
+          .filter((j) => !j.done && !j.isTemporary && j.userId === userId && j.slotId === slotId)
+          .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+        for (const job of activeJobs) {
+          const jobCid = normalizeCid(job.cid);
+          if (!jobCid) continue;
+          const pinnedMatch = filteredPinned.find((p) => normalizeCid(p?.cid) === jobCid);
+          if (pinnedMatch) {
+            pinnedMatch.isGenerating = true;
+            pinnedMatch.activeRequestId = job.requestId;
+            continue;
+          }
+          const idx = filteredItems.findIndex((i) => normalizeCid(i?.cid) === jobCid);
+          if (idx >= 0) {
+            const existing = filteredItems[idx];
+            filteredItems[idx] = {
+              ...existing,
+              title: isGenericConversationTitle(existing.title)
+                ? job.provisionalTitle || existing.title
+                : existing.title,
+              isGenerating: true,
+              activeRequestId: job.requestId,
+            };
+          } else {
+            filteredItems.unshift({
+              cid: jobCid,
+              id: jobCid,
+              title: job.provisionalTitle || "新对话",
+              pinned: false,
+              updatedAt: job.startedAt || Date.now(),
+              url: `https://gemini.google.com/app/${jobCid}`,
+              isTemp: false,
+              isGenerating: true,
+              activeRequestId: job.requestId,
+            });
+          }
+        }
+      }
 
       res.json({
         ok: true,
@@ -966,40 +1083,57 @@ export function createWorkspaceRouter({
       const { userId, slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       const force = req.query?.force === "1" || req.query?.force === "true";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
+      const activeJob = Array.from(streamJobs.values()).find(
+        (j) => !j.done && j.userId === userId && j.slotId === slotId && normalizeCid(j.cid) === cid
+      ) || null;
 
       if (!force && localCache) {
         const cachedConv = localCache.getConversationForUser(slotId, cid, { userId, runtime });
         if (cachedConv) {
-          // Stale-while-revalidate in background ONLY when slot is idle (>5 min old or untitled)
           const ageMs = Date.now() - Number(cachedConv.syncedAt || 0);
-          if (
-            (ageMs >= 5 * 60_000 || /^untitled chat$/i.test(String(cachedConv.title || "").trim())) &&
+          // Ephemeral Google /rd-gg/ image URLs expire after ~20-30 min; if cached media is >15 min old
+          // and the slot is idle, fall through to live extraction so images load immediately on first paint!
+          const staleCachedMedia =
+            Boolean(cachedConv.hasMedia) &&
+            !activeJob &&
+            ageMs >= 15 * 60_000 &&
             !runtime.busy &&
             runtime.queueDepth === 0 &&
             !runtime.isLoginLocked?.() &&
-            !runtime.getTaskLease?.()
-          ) {
-            void convApi
-              .getConversation(runtime, { userId, cid, force: true })
-              .then((fresh) => {
-                if (fresh && !fresh.isTemporary && Array.isArray(fresh.turns) && fresh.turns.length > 0) {
-                  const mediaUrls = getConversationMediaUrls(runtime, cid);
-                  localCache.saveConversationText(slotId, cid, {
-                    userId,
-                    title: fresh.title || "",
-                    turns: fresh.turns,
-                    taskMeta: fresh.taskMeta || null,
-                    mediaUrlMap: mediaUrls,
-                  });
-                }
-              })
-              .catch(() => {});
+            !runtime.getTaskLease?.();
+
+          if (!staleCachedMedia) {
+            if (
+              !activeJob &&
+              (ageMs >= 5 * 60_000 || isGenericConversationTitle(cachedConv.title)) &&
+              !runtime.busy &&
+              runtime.queueDepth === 0 &&
+              !runtime.isLoginLocked?.() &&
+              !runtime.getTaskLease?.()
+            ) {
+              void convApi
+                .getConversation(runtime, { userId, cid, force: true })
+                .then((fresh) => {
+                  if (fresh && !fresh.isTemporary && Array.isArray(fresh.turns) && fresh.turns.length > 0) {
+                    const mediaUrls = getConversationMediaUrls(runtime, cid);
+                    localCache.saveConversationText(slotId, cid, {
+                      userId,
+                      title: fresh.title || "",
+                      turns: fresh.turns,
+                      taskMeta: fresh.taskMeta || null,
+                      mediaUrlMap: mediaUrls,
+                    });
+                  }
+                })
+                .catch(() => {});
+            }
+            res.json({
+              ok: true,
+              ...cachedConv,
+              ...(activeJob ? { isUpstreamGenerating: true, activeRequestId: activeJob.requestId } : {}),
+            });
+            return;
           }
-          res.json({
-            ok: true,
-            ...cachedConv,
-          });
-          return;
         }
       }
 
@@ -1022,6 +1156,7 @@ export function createWorkspaceRouter({
       res.json({
         ok: true,
         ...result,
+        ...(activeJob ? { isUpstreamGenerating: true, activeRequestId: activeJob.requestId } : {}),
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -1141,6 +1276,12 @@ export function createWorkspaceRouter({
         actorUserId: userId,
         signal: tracker.signal,
       });
+      if (slotPool?.localTextCache?.enabled && result?.items?.length > 0) {
+        const freshUrls = getConversationMediaUrls(runtime, cid);
+        if (freshUrls && freshUrls.size > 0) {
+          slotPool.localTextCache.updateCachedMediaUrls?.(runtime.slotId || req.user?.slotId, cid, freshUrls);
+        }
+      }
       res.json({
         ok: true,
         ...result,
@@ -1194,11 +1335,17 @@ export function createWorkspaceRouter({
 
     pruneStreamJobs();
     const jobController = new AbortController();
+    const provisionalTitle = deriveProvisionalTitleFromPrompt(body.prompt);
     const job = {
       requestId,
       userId: ctx.userId,
       slotId: ctx.slotId,
       cid: normalizeCid(ctx.cid),
+      prompt: String(body.prompt || "").trim(),
+      provisionalTitle,
+      mode: String(body.mode || "chat"),
+      isTemporary,
+      startedAt: Date.now(),
       seq: 0,
       events: [],
       done: false,
@@ -1231,6 +1378,14 @@ export function createWorkspaceRouter({
               userId: ctx.userId,
               isTemp: isTemporary,
             });
+          }
+          if (!isTemporary && slotPool?.localTextCache?.enabled) {
+            slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
+              userId: ctx.userId,
+              prompt: body.prompt,
+              mode: body.mode || "chat",
+            });
+            invalidateSlotListSwr(ctx.slotId);
           }
         }
       }
@@ -1322,16 +1477,14 @@ export function createWorkspaceRouter({
             (Array.isArray(result.turn.canvases) && result.turn.canvases.length > 0))
       );
       if (!isTemporary && finalCid && slotPool?.localTextCache?.enabled && result?.turn && (!result?.stopped || hasTurnContent)) {
+        const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, ctx.runtime, finalCid);
         slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
           userId: ctx.userId,
           prompt: body.prompt,
           modelTurn: result.turn,
+          mediaUrlMap,
         });
-        // Refresh ONLY the lightweight sidebar list 5s later (maxConvs: 0) so we NEVER navigate the
-        // active browser tab away from the user's conversation before they send Turn 2!
-        setTimeout(() => {
-          void slotPool.syncSlotLocalTextCache?.(ctx.slotId, { maxConvs: 0, includeList: true })?.catch?.(() => {});
-        }, 5000).unref?.();
+        scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
       }
     } catch (err) {
       if (!job.terminalEmitted) {
@@ -2050,21 +2203,94 @@ export function createWorkspaceRouter({
       slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
     }
 
-    const sse = createSseSession(req, res, {
-      userId: ctx.userId,
-      cid: ctx.cid,
+    pruneStreamJobs();
+    const jobController = new AbortController();
+    const provisionalTitle = deriveProvisionalTitleFromPrompt(body.prompt);
+    const job = {
       requestId,
-      heartbeatIntervalMs: sseHeartbeatIntervalMs,
-      onCidResolved: (resolvedCid) => {
-        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
-          slotPool.registerConversationOwner(resolvedCid, {
-            slotId: ctx.slotId,
-            userId: ctx.userId,
-            isTemp: false,
-          });
+      userId: ctx.userId,
+      slotId: ctx.slotId,
+      cid: normalizeCid(ctx.cid),
+      prompt: String(body.prompt || "").trim(),
+      provisionalTitle,
+      mode: "chat",
+      isTemporary: false,
+      startedAt: Date.now(),
+      seq: 0,
+      events: [],
+      done: false,
+      doneAt: 0,
+      terminalEmitted: false,
+      subscribers: new Set(),
+      controller: jobController,
+    };
+    streamJobs.set(requestId, job);
+    ctx.runtime?.registerAbort?.(requestId, jobController);
+
+    let lastNotifiedCid = job.cid;
+    const broadcastEvent = (eventName, data = {}) => {
+      const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
+      if (safeEvent === "heartbeat") {
+        for (const sub of Array.from(job.subscribers)) {
+          sub.sendComment(": keep-alive\n\n");
         }
-      },
-    });
+        return true;
+      }
+      const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
+      const nextCid = normalizeCid(payloadObj.cid || job.cid);
+      if (nextCid) {
+        job.cid = nextCid;
+        if (nextCid !== lastNotifiedCid) {
+          lastNotifiedCid = nextCid;
+          if (typeof slotPool.registerConversationOwner === "function") {
+            slotPool.registerConversationOwner(nextCid, {
+              slotId: ctx.slotId,
+              userId: ctx.userId,
+              isTemp: false,
+            });
+          }
+          if (slotPool?.localTextCache?.enabled) {
+            slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
+              userId: ctx.userId,
+              prompt: body.prompt,
+              mode: "chat",
+            });
+            invalidateSlotListSwr(ctx.slotId);
+          }
+        }
+      }
+      job.seq += 1;
+      const enriched = {
+        ...payloadObj,
+        seq: job.seq,
+        userId: ctx.userId,
+        cid: nextCid,
+        requestId,
+      };
+      const frame = { seq: job.seq, event: safeEvent, data: enriched };
+      job.events.push(frame);
+      if (job.events.length > MAX_JOB_EVENTS) {
+        job.events.splice(0, job.events.length - MAX_JOB_EVENTS);
+      }
+      if (safeEvent === "done" || safeEvent === "error") {
+        job.terminalEmitted = true;
+      }
+      for (const sub of Array.from(job.subscribers)) {
+        sub.send(frame);
+      }
+      return true;
+    };
+    broadcastEvent.emit = broadcastEvent;
+    broadcastEvent.writeComment = (comment = ": keep-alive\n\n") => {
+      for (const sub of Array.from(job.subscribers)) {
+        sub.sendComment(comment);
+      }
+    };
+    broadcastEvent.heartbeat = broadcastEvent.writeComment;
+    broadcastEvent.write = broadcastEvent.writeComment;
+
+    // Attach initial HTTP POST response as subscriber #1 (closing browser detaches without killing generation!)
+    attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
 
     try {
       const stagedFiles = [];
@@ -2091,16 +2317,16 @@ export function createWorkspaceRouter({
           userId: ctx.userId,
           cid: ctx.cid,
           requestId,
-          signal: sse.signal,
+          signal: jobController.signal,
         },
-        sse.emit,
+        broadcastEvent,
         {
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
           store: slotPool.configStore,
         }
       );
 
-      const finalCid = normalizeCid(result?.cid || sse.getCid());
+      const finalCid = normalizeCid(result?.cid || job.cid);
       if (finalCid && typeof slotPool.registerConversationOwner === "function") {
         slotPool.registerConversationOwner(finalCid, {
           slotId: ctx.slotId,
@@ -2108,11 +2334,35 @@ export function createWorkspaceRouter({
           isTemp: false,
         });
       }
+      invalidateSlotListSwr(ctx.slotId);
+      if (finalCid && slotPool?.localTextCache?.enabled && result?.turn) {
+        const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, ctx.runtime, finalCid);
+        slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
+          userId: ctx.userId,
+          prompt: body.prompt,
+          modelTurn: result.turn,
+          mediaUrlMap,
+        });
+        scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
+      }
     } catch (err) {
-      sse.emitErrorOnce(err);
+      if (!job.terminalEmitted) {
+        const mapped = classifySlotError(err);
+        broadcastEvent("error", {
+          code: mapped.code,
+          status: mapped.status,
+          message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+          error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+        });
+      }
     } finally {
+      job.done = true;
+      job.doneAt = Date.now();
+      for (const sub of Array.from(job.subscribers)) {
+        sub.close();
+      }
       slotPool.clearRequestOwner?.(requestId);
-      sse.close();
+      ctx.runtime?.clearAbort?.(requestId);
     }
   });
 

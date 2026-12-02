@@ -19,6 +19,18 @@ function normalizeCid(raw) {
   return String(raw ?? "").trim().replace(/^c_/, "").trim();
 }
 
+export function isGenericConversationTitle(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return true;
+  return /^(untitled chat|gemini|未命名对话|新对话)$/i.test(s);
+}
+
+export function deriveProvisionalTitleFromPrompt(prompt = "") {
+  const clean = String(prompt ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "新对话";
+  return clean.length > 42 ? `${clean.slice(0, 42)}…` : clean;
+}
+
 function stripDataUrl(val) {
   const s = String(val ?? "").trim();
   if (!s || /^data:/i.test(s) || /^blob:/i.test(s)) return "";
@@ -229,16 +241,103 @@ export class LocalTextCacheStore {
     }
   }
 
+  _buildTitleFallbackMap(slotId) {
+    const map = new Map();
+    if (!this.enabled) return map;
+    const sid = String(slotId ?? "").trim();
+    if (!sid) return map;
+    try {
+      const rows = this.db
+        .prepare("SELECT cid, title, turns_json FROM cached_conversation_texts WHERE slot_id = ?")
+        .all(sid);
+      for (const r of rows) {
+        const cid = normalizeCid(r?.cid);
+        if (!cid) continue;
+        const storedTitle = String(r?.title || "").trim();
+        if (!isGenericConversationTitle(storedTitle)) {
+          map.set(cid, storedTitle);
+          continue;
+        }
+        try {
+          const turns = JSON.parse(r?.turns_json || "[]");
+          const firstUser = Array.isArray(turns) ? turns.find((t) => t?.role === "user" && String(t?.markdown || "").trim()) : null;
+          if (firstUser) {
+            map.set(cid, deriveProvisionalTitleFromPrompt(firstUser.markdown));
+          }
+        } catch {}
+      }
+    } catch {}
+    return map;
+  }
+
+  resolveBetterTitle(slotId, cid, candidateTitle = "") {
+    const clean = String(candidateTitle ?? "").trim();
+    if (!isGenericConversationTitle(clean)) return clean;
+    const sid = String(slotId ?? "").trim();
+    const normCid = normalizeCid(cid);
+    if (!this.enabled || !sid || !normCid) return clean || "新对话";
+    try {
+      const row = this.db
+        .prepare("SELECT title, turns_json FROM cached_conversation_texts WHERE slot_id = ? AND cid = ?")
+        .get(sid, normCid);
+      if (row) {
+        const storedTitle = String(row.title || "").trim();
+        if (!isGenericConversationTitle(storedTitle)) return storedTitle;
+        try {
+          const turns = JSON.parse(row.turns_json || "[]");
+          const firstUser = Array.isArray(turns) ? turns.find((t) => t?.role === "user" && String(t?.markdown || "").trim()) : null;
+          if (firstUser) return deriveProvisionalTitleFromPrompt(firstUser.markdown);
+        } catch {}
+      }
+    } catch {}
+    return clean || "新对话";
+  }
+
   saveConversationList(slotId, { items = [], pinnedItems = [] } = {}) {
     if (!this.enabled) return false;
     const sid = String(slotId ?? "").trim();
     if (!sid) return false;
     try {
       const now = this.nowFn();
+      const titleFallbacks = this._buildTitleFallbackMap(sid);
+      // Also preserve any existing non-generic title in previous cached list
+      const prevRow = this.db
+        .prepare("SELECT items_json, pinned_json FROM cached_conversation_lists WHERE slot_id = ?")
+        .get(sid);
+      if (prevRow) {
+        try {
+          for (const prev of [...JSON.parse(prevRow.items_json || "[]"), ...JSON.parse(prevRow.pinned_json || "[]")]) {
+            const pcid = normalizeCid(prev?.cid || prev?.id);
+            const ptitle = String(prev?.title || "").trim();
+            if (pcid && !isGenericConversationTitle(ptitle) && !titleFallbacks.has(pcid)) {
+              titleFallbacks.set(pcid, ptitle);
+            }
+          }
+        } catch {}
+      }
+
+      const resolveItemTitle = (it) => {
+        const cid = normalizeCid(it?.cid || it?.id);
+        const incoming = String(it?.title || "").trim();
+        if (!isGenericConversationTitle(incoming)) {
+          // Real upstream title arrived from Google: also upgrade cached_conversation_texts title!
+          try {
+            this.db
+              .prepare(
+                `UPDATE cached_conversation_texts SET title = ?
+                 WHERE slot_id = ? AND cid = ?`
+              )
+              .run(incoming.slice(0, 200), sid, cid);
+          } catch {}
+          return incoming.slice(0, 200);
+        }
+        return String(titleFallbacks.get(cid) || incoming || "新对话").slice(0, 200);
+      };
+
       const safeItems = (Array.isArray(items) ? items : []).slice(0, 200).map((it) => ({
         cid: normalizeCid(it?.cid || it?.id),
         id: normalizeCid(it?.cid || it?.id),
-        title: String(it?.title || "Untitled Chat").slice(0, 200),
+        title: resolveItemTitle(it),
         pinned: Boolean(it?.pinned),
         updatedAt: it?.updatedAt ?? null,
         url: String(it?.url || ""),
@@ -247,7 +346,7 @@ export class LocalTextCacheStore {
       const safePinned = (Array.isArray(pinnedItems) ? pinnedItems : []).slice(0, 100).map((it) => ({
         cid: normalizeCid(it?.cid || it?.id),
         id: normalizeCid(it?.cid || it?.id),
-        title: String(it?.title || "Untitled Chat").slice(0, 200),
+        title: resolveItemTitle(it),
         pinned: true,
         updatedAt: it?.updatedAt ?? null,
         url: String(it?.url || ""),
@@ -270,6 +369,74 @@ export class LocalTextCacheStore {
     }
   }
 
+  upsertPendingConversation(slotId, cid, { userId = "", prompt = "", title = "", mode = "chat" } = {}) {
+    if (!this.enabled) return false;
+    const sid = String(slotId ?? "").trim();
+    const normCid = normalizeCid(cid);
+    if (!sid || !normCid) return false;
+    try {
+      const now = this.nowFn();
+      const provisional = !isGenericConversationTitle(title)
+        ? String(title).trim().slice(0, 200)
+        : deriveProvisionalTitleFromPrompt(prompt);
+
+      const list = this.getConversationList(sid) || { items: [], pinnedItems: [] };
+      const existingPinned = list.pinnedItems.find((i) => normalizeCid(i?.cid) === normCid);
+      const existingItem = list.items.find((i) => normalizeCid(i?.cid) === normCid);
+      const bestTitle =
+        !isGenericConversationTitle(existingPinned?.title)
+          ? existingPinned.title
+          : !isGenericConversationTitle(existingItem?.title)
+            ? existingItem.title
+            : provisional;
+
+      if (!existingPinned) {
+        const rest = list.items.filter((i) => normalizeCid(i?.cid) !== normCid);
+        rest.unshift({
+          cid: normCid,
+          id: normCid,
+          title: bestTitle,
+          pinned: false,
+          updatedAt: now,
+          url: `https://gemini.google.com/app/${normCid}`,
+          isTemp: false,
+        });
+        this.saveConversationList(sid, { items: rest, pinnedItems: list.pinnedItems });
+      }
+
+      const existingText = this.getRawConversationRecord(sid, normCid);
+      if (!existingText || !Array.isArray(existingText.turns) || existingText.turns.length === 0) {
+        const userTurn = {
+          turnIndex: 0,
+          role: "user",
+          markdown: String(prompt ?? ""),
+          thinking: { title: "", text: "", steps: [], durationSec: null, isThinking: false },
+          citations: [],
+          richCards: [],
+          media: [],
+          generatedFiles: [],
+          canvases: [],
+          userAttachments: [],
+          drafts: { activeIndex: 0, totalCount: 1, canSwitch: false },
+          feedbackState: "none",
+          deepResearchPlan: null,
+          actionConfirmation: null,
+          goalStatus: null,
+          turnActions: { canEdit: true, canRedo: false, canModify: false, canShare: false, canListen: false },
+        };
+        this.saveConversationText(sid, normCid, {
+          userId,
+          title: bestTitle,
+          turns: [userTurn],
+          taskMeta: mode === "task" ? { hasComputerUse: true, planStatusText: "Getting started", pendingConfirmation: false } : {},
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   getConversationList(slotId) {
     if (!this.enabled) return null;
     const sid = String(slotId ?? "").trim();
@@ -279,11 +446,22 @@ export class LocalTextCacheStore {
         .prepare("SELECT items_json, pinned_json, synced_at FROM cached_conversation_lists WHERE slot_id = ?")
         .get(sid);
       if (!row) return null;
-      const items = JSON.parse(row.items_json || "[]");
-      const pinnedItems = JSON.parse(row.pinned_json || "[]");
+      const rawItems = JSON.parse(row.items_json || "[]");
+      const rawPinned = JSON.parse(row.pinned_json || "[]");
+      const hasGeneric = [...(Array.isArray(rawItems) ? rawItems : []), ...(Array.isArray(rawPinned) ? rawPinned : [])]
+        .some((it) => isGenericConversationTitle(it?.title));
+      const fallbacks = hasGeneric ? this._buildTitleFallbackMap(sid) : null;
+      const heal = (arr) =>
+        (Array.isArray(arr) ? arr : []).map((it) => {
+          const cid = normalizeCid(it?.cid || it?.id);
+          if (fallbacks && isGenericConversationTitle(it?.title) && fallbacks.has(cid)) {
+            return { ...it, title: fallbacks.get(cid) };
+          }
+          return it;
+        });
       return {
-        items: Array.isArray(items) ? items : [],
-        pinnedItems: Array.isArray(pinnedItems) ? pinnedItems : [],
+        items: heal(rawItems),
+        pinnedItems: heal(rawPinned),
         nextCursor: null,
         hasMore: false,
         syncedAt: Number(row.synced_at || 0),
@@ -341,14 +519,19 @@ export class LocalTextCacheStore {
     }
   }
 
-  appendChatTurnText(slotId, cid, { userId = "", prompt = "", modelTurn = null, title = "" } = {}) {
+  appendChatTurnText(slotId, cid, { userId = "", prompt = "", modelTurn = null, title = "", mediaUrlMap = null } = {}) {
     if (!this.enabled) return false;
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid || !modelTurn) return false;
     try {
       const existing = this.getRawConversationRecord(sid, normCid);
-      const prevTurns = existing?.turns || [];
+      let prevTurns = Array.isArray(existing?.turns) ? [...existing.turns] : [];
+      // If upsertPendingConversation already saved the pending user prompt turn at the tail, avoid duplicating it
+      const lastPrev = prevTurns.length > 0 ? prevTurns[prevTurns.length - 1] : null;
+      if (lastPrev && lastPrev.role === "user" && String(lastPrev.markdown || "").trim() === String(prompt ?? "").trim()) {
+        prevTurns.pop();
+      }
       const nextUserIdx = prevTurns.length;
       const userTurn = {
         turnIndex: nextUserIdx,
@@ -375,13 +558,44 @@ export class LocalTextCacheStore {
       };
       const merged = [...prevTurns, userTurn, normalizedModel];
       const hasTaskSteps = Array.isArray(normalizedModel?.thinking?.steps) && normalizedModel.thinking.steps.length > 0;
-      const nextTaskMeta = existing?.taskMeta || (hasTaskSteps ? { hasComputerUse: true, planStatusText: "Complete", pendingConfirmation: false } : {});
-      return this.saveConversationText(sid, normCid, {
+      const nextTaskMeta = existing?.taskMeta?.hasComputerUse
+        ? { ...existing.taskMeta, planStatusText: normalizedModel?.goalStatus?.label || "Complete" }
+        : hasTaskSteps
+          ? { hasComputerUse: true, planStatusText: normalizedModel?.goalStatus?.label || "Complete", pendingConfirmation: false }
+          : {};
+      const resolvedTitle = !isGenericConversationTitle(title)
+        ? String(title).trim().slice(0, 200)
+        : !isGenericConversationTitle(existing?.title)
+          ? existing.title
+          : deriveProvisionalTitleFromPrompt(prompt);
+      const saved = this.saveConversationText(sid, normCid, {
         userId: userId || existing?.userId || "",
-        title: title || existing?.title || String(prompt || "").trim().slice(0, 48) || "Untitled Chat",
+        title: resolvedTitle,
         turns: merged,
         taskMeta: nextTaskMeta,
+        mediaUrlMap,
       });
+      // Ensure the conversation immediately exists at the top of cached_conversation_lists with a non-Untitled title
+      if (saved) {
+        const list = this.getConversationList(sid) || { items: [], pinnedItems: [] };
+        const inPinned = list.pinnedItems.find((i) => normalizeCid(i?.cid) === normCid);
+        if (!inPinned) {
+          const existingListItem = list.items.find((i) => normalizeCid(i?.cid) === normCid);
+          const listTitle = !isGenericConversationTitle(existingListItem?.title) ? existingListItem.title : resolvedTitle;
+          const rest = list.items.filter((i) => normalizeCid(i?.cid) !== normCid);
+          rest.unshift({
+            cid: normCid,
+            id: normCid,
+            title: listTitle,
+            pinned: false,
+            updatedAt: this.nowFn(),
+            url: `https://gemini.google.com/app/${normCid}`,
+            isTemp: false,
+          });
+          this.saveConversationList(sid, { items: rest, pinnedItems: list.pinnedItems });
+        }
+      }
+      return saved;
     } catch {
       return false;
     }
@@ -455,9 +669,23 @@ export class LocalTextCacheStore {
         pendingConfirmation: Boolean(rec.taskMeta?.pendingConfirmation),
       },
       turns,
+      hasMedia: Boolean(rec.hasMedia),
       syncedAt: rec.syncedAt,
       fromLocalTextCache: true,
     };
+  }
+
+  updateCachedMediaUrls(slotId, cid, mediaUrlMap) {
+    if (!this.enabled || !(mediaUrlMap instanceof Map) || mediaUrlMap.size === 0) return false;
+    const rec = this.getRawConversationRecord(slotId, cid);
+    if (!rec || !Array.isArray(rec.turns) || rec.turns.length === 0) return false;
+    return this.saveConversationText(slotId, cid, {
+      userId: rec.userId,
+      title: rec.title,
+      turns: rec.turns,
+      taskMeta: rec.taskMeta,
+      mediaUrlMap,
+    });
   }
 
   updateTitle(slotId, cid, title) {

@@ -1590,7 +1590,7 @@ export function createApiClient({
         if (headRes.ok) {
           return { ok: true, streamUrl: currentUrl, refreshed: false };
         }
-        if (headRes.status !== 410 && headRes.status !== 403) {
+        if (headRes.status !== 410 && headRes.status !== 403 && headRes.status !== 404 && headRes.status !== 502) {
           return {
             ok: false,
             refreshed: false,
@@ -1755,6 +1755,23 @@ export function createApiClient({
     });
   };
 
+  const resumeChatStream = (requestId, { afterSeq = 0, ...streamOpts } = {}) => {
+    const resolvedReqId = String(requestId ?? "").trim();
+    if (!resolvedReqId) {
+      throw new ApiError("缺少续流任务编号", { status: 400, code: "FORBIDDEN" });
+    }
+    return openSseStream(
+      `/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}?afterSeq=${Math.max(0, Number(afterSeq) || 0)}`,
+      {
+        ...streamOpts,
+        method: "GET",
+        allowReconnect: true,
+        resumeGetUrlBuilder: (nextSeq) =>
+          `/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}?afterSeq=${Math.max(0, Number(nextSeq) || 0)}`,
+      },
+    );
+  };
+
   const stopGeneration = ({ requestId = "", cid = "" } = {}) =>
     requestJson("/api/gemini/chat/stop", {
       method: "POST",
@@ -1898,16 +1915,20 @@ export function createApiClient({
   const getLibrary = ({ filter = "all" } = {}) =>
     requestJson(`/api/gemini/nav/library${buildQuery({ filter })}`);
   const getImagesStudio = () => requestJson("/api/gemini/nav/images");
-  const generateStudioImage = (payload = {}, streamOpts = {}) =>
-    openSseStream("/api/gemini/images/generate", {
+  const generateStudioImage = (payload = {}, streamOpts = {}) => {
+    const resolvedReqId = String(payload?.requestId || generateRequestId());
+    return openSseStream("/api/gemini/images/generate", {
       ...streamOpts,
       method: "POST",
       allowReconnect: false,
+      resumeGetUrlBuilder: (afterSeq) =>
+        `/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}?afterSeq=${Math.max(0, Number(afterSeq) || 0)}`,
       body: {
-        requestId: generateRequestId(),
         ...payload,
+        requestId: resolvedReqId,
       },
     });
+  };
 
   const listScheduledTasks = ({ status = "" } = {}) =>
     requestJson(`/api/gemini/scheduled${buildQuery({ status })}`);
@@ -2134,6 +2155,7 @@ export function createApiClient({
     disposeTempChat,
     refreshMediaTokens,
     streamChat,
+    resumeChatStream,
     stopGeneration,
     editTurn,
     regenerateTurn,

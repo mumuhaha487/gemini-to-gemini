@@ -899,6 +899,12 @@ html.dark .chat-pane.has-messages .composer-dock::before {
   transition: background 0.15s, transform 0.15s;
 }
 .scroll-bottom-btn.visible { display: inline-flex; }
+.chat-pane.is-empty .scroll-bottom-btn,
+.chat-pane.is-empty .scroll-bottom-btn.visible {
+  display: none !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
 .scroll-bottom-btn:hover { background: var(--surface-dim); color: var(--on-surface); }
 
 .composer-disclaimer {

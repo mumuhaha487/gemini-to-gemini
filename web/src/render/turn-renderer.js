@@ -124,19 +124,11 @@ function isArchiveAttachment(file = {}) {
 
 function formatThinkingHeaderText(thinking = {}) {
   const title = String(thinking?.title ?? "").trim();
-  const sec = Number(thinking?.durationSec) || 0;
   if (title) {
-    return thinking?.isThinking && sec > 0
-      ? `${title} · ${formatThinkingDuration(sec)}`
-      : title;
+    return title;
   }
   if (thinking?.isThinking) {
-    return sec > 0
-      ? `${UI_COPY.streaming.thinking} · ${formatThinkingDuration(sec)}`
-      : UI_COPY.streaming.thinking;
-  }
-  if (sec > 0) {
-    return formatThinkingDuration(sec);
+    return UI_COPY.streaming.thinking;
   }
   return UI_COPY.streaming.expandThinking;
 }

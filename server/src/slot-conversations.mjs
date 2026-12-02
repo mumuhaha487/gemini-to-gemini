@@ -2799,8 +2799,10 @@ export async function refreshMediaTokens(
   const items = [];
   const refreshed = {};
   const missingIds = [];
+  const usedFreshCandidates = new Set();
 
-  for (const reqId of targetIds) {
+  for (let reqIdx = 0; reqIdx < targetIds.length; reqIdx += 1) {
+    const reqId = targetIds[reqIdx];
     const prevEntry = activeRegistry.get(reqId) || null;
     let candidate = freshById.get(reqId) || null;
 
@@ -2826,6 +2828,13 @@ export async function refreshMediaTokens(
       }
     }
 
+    // Post-restart / local-cache recovery: when RAM mediaRegistry was cleared on restart and Google rotated
+    // ephemeral /rd-gg/ signed URLs (changing the URL-hashed mediaId), match cleanly by position in freshList.
+    if (!candidate && !prevEntry && freshList.length > 0 && disallowedBySlot.size === 0) {
+      const positional = freshList[reqIdx] && !usedFreshCandidates.has(freshList[reqIdx]) ? freshList[reqIdx] : null;
+      candidate = positional || freshList.find((c) => !usedFreshCandidates.has(c)) || null;
+    }
+
     if (!candidate) {
       if (freshList.length === 0 && disallowedBySlot.size > 0) {
         throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上游媒体地址不在受信任 Google HTTPS 白名单内");
@@ -2833,6 +2842,7 @@ export async function refreshMediaTokens(
       missingIds.push(reqId);
       continue;
     }
+    usedFreshCandidates.add(candidate);
 
     if (!isAllowedGoogleUrl(candidate.upstreamUrl)) {
       throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上游媒体地址不在受信任 Google HTTPS 白名单内");
