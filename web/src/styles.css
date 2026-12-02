@@ -623,7 +623,12 @@ html.dark .conv-item.active {
   white-space: nowrap;
 }
 @keyframes gemSpin {
+  from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+.gem-spin-svg {
+  animation: gemSpin 0.85s linear infinite;
+  transform-origin: center;
 }
 .conv-running-spin {
   display: inline-flex;
@@ -4237,9 +4242,21 @@ html.dark .gem-ws-conv-item.is-active {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--on-surface-muted);
-  margin-right: 6px;
+  width: 24px;
+  height: 24px;
+  color: var(--on-surface-variant);
+  margin-right: 4px;
   flex-shrink: 0;
+}
+
+.gem-ws-conv-spin-badge svg {
+  animation: gemSpin 0.85s linear infinite;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.gem-ws-conv-item:has(.gem-ws-conv-spin-badge):not(:hover):not(:focus-within) .gem-ws-conv-menu-btn {
+  display: none;
 }
 
 .gem-ws-conv-item:hover .gem-ws-conv-flag-badge,
