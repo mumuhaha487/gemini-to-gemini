@@ -3,14 +3,12 @@
 > [!WARNING]
 > **免责声明**：本项目仅供个人学习、技术研究与自托管折腾交流使用。**不能保证项目在实际使用中不出问题，也不能保证所登录的 Google 账号不会因为违反 Google 使用条例而导致 AI 功能受限或被封禁。** 请谨慎评估风险后再使用，因使用本项目引发的任何账号封禁、数据异常或其他后果均由使用者自行承担。
 
-<p align="center">
-  <img src="./docs/assets/security-warning.svg" alt="严重安全提醒：请一定一定要修改默认用户名 user 和默认密码 password！" width="100%" />
-</p>
+---
 
 > [!CAUTION]
-> $$\color{#d93025}\Large\text{⚠️ 严重安全提醒：默认管理员账号为 user，默认密码为 password！}$$
+> $$\color{#d93025}\LARGE\text{严重安全提醒：默认管理员账号为 user，默认密码为 password！}$$
 >
-> $$\color{#d93025}\Large\text{部署完成后，一定、一定要第一时间修改默认用户名和密码！}$$
+> $$\color{#d93025}\LARGE\text{部署完成后，一定、一定要第一时间修改默认用户名和密码！}$$
 >
 > 首次启动未自定义环境变量时，系统默认初始化管理员为 **`user` / `password`**。**请务必在首次登录后立即进入「管理控制台 → 用户管理」修改管理员用户名与强密码**（或在启动前通过 `-e ADMIN_INIT_USER=... -e ADMIN_INIT_PASSWORD=...` 覆盖），严禁在公网保留默认账密！
 
@@ -175,7 +173,7 @@ gemini-to-gemini/
 ### 4.1 Docker 单机快速部署（方式 A：`docker run`）
 
 > [!CAUTION]
-> $$\color{#d93025}\Large\text{⚠️ 一定一定要修改默认用户名（user）和密码（password）！}$$
+> $$\color{#d93025}\LARGE\text{一定、一定要修改默认用户名（user）和密码（password）！}$$
 >
 > 下方命令中的 `ADMIN_INIT_USER=user` 与 `ADMIN_INIT_PASSWORD=password` 为镜像默认值（即使省略这两个 `-e` 参数也会使用该默认账密）。**部署到公网或局域网前请务必替换为你的专属用户名与强密码，或首次登录后立即在管理后台修改！**
 
@@ -291,7 +289,7 @@ docker run -d \
 ```
 
 > [!CAUTION]
-> $$\color{#d93025}\Large\text{⚠️ 主节点与从节点的默认账密均为 user / password，上线后一定一定要分别修改！}$$
+> $$\color{#d93025}\LARGE\text{主节点与从节点的默认账密均为 user / password，上线后一定一定要分别修改！}$$
 
 #### 第 4 步：在主节点后台接入从节点并测试连通性
 
