@@ -725,8 +725,9 @@ export function createWorkspaceRouter({
       throw createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录");
     }
 
+    const fromCluster = Boolean(req.user?.fromCluster);
     let boundSlotId = String(req.user?.slotId ?? "").trim();
-    if (dbHandle) {
+    if (dbHandle && !fromCluster) {
       try {
         const userRow = dbHandle.prepare("SELECT id, role, enabled, slot_id FROM users WHERE id = ?").get(userId);
         if (userRow) {
@@ -757,6 +758,16 @@ export function createWorkspaceRouter({
       throw createSlotError(403, "FORBIDDEN", "当前账号未绑定可用槽位，请联系管理员配置");
     }
 
+    if (fromCluster && dbHandle) {
+      const slotRow = dbHandle.prepare("SELECT id, enabled FROM gemini_slots WHERE id = ?").get(boundSlotId);
+      if (!slotRow) {
+        throw createSlotError(404, "NOT_FOUND", "从节点上指定的 Gemini 槽位不存在");
+      }
+      if (!slotRow.enabled) {
+        throw createSlotError(403, "FORBIDDEN", "从节点上指定的 Gemini 槽位已被停用");
+      }
+    }
+
     const cleanCid = normalizeCid(cid);
     if (cleanCid && typeof slotPool.assertConversationAccess === "function") {
       slotPool.assertConversationAccess({ userId, slotId: boundSlotId, cid: cleanCid, allowUnownedTemp });
@@ -782,7 +793,8 @@ export function createWorkspaceRouter({
         sendWorkspaceError(req, res, createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录"));
         return;
       }
-      if (dbHandle) {
+      const fromCluster = Boolean(req.user?.fromCluster);
+      if (dbHandle && !fromCluster) {
         const userRow = dbHandle.prepare("SELECT enabled, slot_id FROM users WHERE id = ?").get(userId);
         if (userRow) {
           if (!userRow.enabled) {

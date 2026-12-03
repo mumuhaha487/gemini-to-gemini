@@ -1135,3 +1135,129 @@ html.dark .gem-admin-security-notice {
     animation: none;
   }
 }
+
+/* ===== 多机集群与从节点后台专用样式 ===== */
+.gem-slave-admin-root {
+  min-height: 100vh;
+  min-height: var(--vvh, 100vh);
+  width: 100%;
+  background: var(--surface-base);
+  display: flex;
+  flex-direction: column;
+}
+
+.gem-admin-inline-create-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-inline-create-row .gem-admin-input {
+  flex: 1 1 260px;
+}
+
+.gem-admin-inline-grid-3 {
+  display: grid;
+  grid-template-columns: 110px 1fr 110px;
+  gap: 10px;
+}
+
+.gem-admin-key-reveal-box {
+  margin-top: 10px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(24, 128, 56, 0.1);
+  border: 1px solid rgba(24, 128, 56, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13.5px;
+}
+
+.gem-admin-key-reveal-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-cluster-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.gem-admin-cluster-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gem-admin-remote-slots-box {
+  margin-top: 4px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface-container);
+  border: 1px solid var(--outline-low);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gem-admin-remote-slots-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--on-surface-variant);
+}
+
+.gem-admin-remote-slot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
+}
+
+.gem-admin-remote-slot-info,
+.gem-admin-remote-slot-ops {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gem-admin-remote-slot-label {
+  font-size: 13px;
+  color: var(--on-surface);
+  margin-left: 4px;
+}
+
+.gem-admin-node-test-banner {
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.gem-admin-node-test-banner.is-ok {
+  background: rgba(24, 128, 56, 0.12);
+  color: var(--green);
+  border: 1px solid rgba(24, 128, 56, 0.3);
+}
+
+.gem-admin-node-test-banner.is-error {
+  background: var(--red-bg);
+  color: var(--red);
+  border: 1px solid rgba(217, 48, 37, 0.3);
+}
+
+@media (max-width: 640px) {
+  .gem-admin-inline-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}

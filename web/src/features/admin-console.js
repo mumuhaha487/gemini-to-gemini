@@ -20,11 +20,18 @@ import { Icons } from "../icons.js";
 
 export const ADMIN_TABS = Object.freeze(["overview", "slots", "users", "relay"]);
 
+const ALL_ADMIN_TABS = Object.freeze(["overview", "slots", "cluster", "users", "relay"]);
+
 export const ADMIN_TAB_LABELS = Object.freeze({
   overview: UI_COPY.admin.overview,
   slots: UI_COPY.admin.slots,
   users: UI_COPY.admin.users,
   relay: UI_COPY.admin.proxyRelay,
+});
+
+const EXTENDED_TAB_LABELS = Object.freeze({
+  ...ADMIN_TAB_LABELS,
+  cluster: "多机集群",
 });
 
 export const ADMIN_EXTENDED_COPY = Object.freeze({
@@ -39,6 +46,7 @@ export const ADMIN_EXTENDED_COPY = Object.freeze({
 
 export const ADMIN_SLOT_MODAL_OVERLAY_ID = "gem-admin-slot-modal";
 export const ADMIN_USER_MODAL_OVERLAY_ID = "gem-admin-user-modal";
+export const ADMIN_NODE_MODAL_OVERLAY_ID = "gem-admin-cluster-node-modal";
 export const ADMIN_LOGIN_BROADCAST_CHANNEL = "gemini_slot_login";
 export const LOCKED_RELAY_PROVIDER = "local-10808";
 export const LOCKED_RELAY_MODE = "local-10808-stream";
@@ -508,6 +516,13 @@ function normalizeUserItem(raw) {
   if (!id) return null;
   const slotId = raw.slotId ?? raw.slot_id ?? null;
   const slotName = raw.slotName ?? raw.slot_name ?? null;
+  const remoteNodeId = String(raw.remoteNodeId ?? raw.remote_node_id ?? "").trim();
+  const remoteSlotId = String(raw.remoteSlotId ?? raw.remote_slot_id ?? "").trim();
+  const isRemoteSlot = Boolean(raw.isRemoteSlot || (remoteNodeId && remoteSlotId));
+  const nodeName = raw.nodeName ?? raw.node_name ?? null;
+  const effectiveSlotTarget =
+    raw.effectiveSlotTarget ||
+    (isRemoteSlot ? `node:${remoteNodeId}:${remoteSlotId}` : slotId ? String(slotId) : null);
   return {
     id,
     username: String(raw.username ?? ""),
@@ -515,15 +530,24 @@ function normalizeUserItem(raw) {
     enabled: raw.enabled === undefined ? true : Boolean(raw.enabled),
     slotId: slotId ? String(slotId) : null,
     slotName: slotName ? String(slotName) : null,
+    remoteNodeId,
+    remoteSlotId,
+    nodeName: nodeName ? String(nodeName) : null,
+    isRemoteSlot,
+    effectiveSlotTarget,
     createdAt: String(raw.createdAt ?? raw.created_at ?? ""),
     updatedAt: String(raw.updatedAt ?? raw.updated_at ?? ""),
   };
 }
 
-function buildRemoteLoginHashForSlot(slotId, slotName = "") {
+function buildRemoteLoginHashForSlot(slotId, slotName = "", nodeId = "") {
   const base = `#remote-login/${encodeURIComponent(String(slotId ?? "").trim())}`;
   const cleanName = String(slotName ?? "").trim();
-  return cleanName ? `${base}?name=${encodeURIComponent(cleanName)}` : base;
+  const cleanNode = String(nodeId ?? "").trim();
+  const parts = [];
+  if (cleanName) parts.push(`name=${encodeURIComponent(cleanName)}`);
+  if (cleanNode) parts.push(`nodeId=${encodeURIComponent(cleanNode)}`);
+  return parts.length > 0 ? `${base}?${parts.join("&")}` : base;
 }
 
 function formatDateTimeShort(iso) {
@@ -549,11 +573,13 @@ export function createAdminConsole({
   doc = globalThis.document ?? null,
   win = globalThis.window ?? null,
   initialTab = "overview",
+  nodeType = "master",
   broadcastChannelFactory = null,
   openWindowImpl = null,
   onOpenRemoteLogin = null,
   onUnauthorized = null,
   onBack = null,
+  onLogout = null,
   onStateChange = null,
 } = {}) {
   let mountContainer = container;
@@ -561,22 +587,28 @@ export function createAdminConsole({
   let destroyed = false;
   let authorized = false;
 
-  let activeTab = ADMIN_TABS.includes(initialTab) ? initialTab : "overview";
+  let currentNodeType = String(nodeType || "master").trim().toLowerCase() === "slave" ? "slave" : "master";
+  let activeTab = ALL_ADMIN_TABS.includes(initialTab) ? initialTab : "overview";
   let overview = null;
   let slots = [];
   let users = [];
   let relay = null;
+  let clusterKeys = [];
+  let clusterNodes = [];
+  let remoteSlots = [];
+  let newlyCreatedPlainKey = null;
   let proxyProbe = null;
   let proxyProbeInFlight = false;
   let relaySaving = false;
   let relayRotating = false;
 
-  const loadingTabs = { overview: false, slots: false, users: false, relay: false };
-  const tabErrors = { overview: null, slots: null, users: null, relay: null };
-  const loadEpochs = { overview: 0, slots: 0, users: 0, relay: 0 };
+  const loadingTabs = { overview: false, slots: false, cluster: false, users: false, relay: false };
+  const tabErrors = { overview: null, slots: null, cluster: null, users: null, relay: null };
+  const loadEpochs = { overview: 0, slots: 0, cluster: 0, users: 0, relay: 0 };
 
   const busySlotIds = new Set();
   const busyUserIds = new Set();
+  const busyClusterIds = new Set();
 
   let activeSlotModalEl = null;
   let editingSlot = null;
@@ -587,6 +619,13 @@ export function createAdminConsole({
   let editingUser = null;
   let userModalError = "";
   let userFormSubmitting = false;
+
+  let activeNodeModalEl = null;
+  let editingNode = null;
+  let nodeModalError = "";
+  let nodeFormSubmitting = false;
+  let nodeFormTesting = false;
+  let nodeTestResult = null;
 
   let relayFormDraft = null;
   let relayFormError = "";
@@ -621,19 +660,26 @@ export function createAdminConsole({
     slots = [];
     users = [];
     relay = null;
+    clusterKeys = [];
+    clusterNodes = [];
+    remoteSlots = [];
+    newlyCreatedPlainKey = null;
     proxyProbe = null;
     relayFormDraft = null;
     relayFormError = "";
     tabErrors.overview = null;
     tabErrors.slots = null;
+    tabErrors.cluster = null;
     tabErrors.users = null;
     tabErrors.relay = null;
     loadingTabs.overview = false;
     loadingTabs.slots = false;
+    loadingTabs.cluster = false;
     loadingTabs.users = false;
     loadingTabs.relay = false;
     loadEpochs.overview += 1;
     loadEpochs.slots += 1;
+    loadEpochs.cluster += 1;
     loadEpochs.users += 1;
     loadEpochs.relay += 1;
   }
@@ -701,6 +747,7 @@ export function createAdminConsole({
     authorized = false;
     closeSlotModal();
     closeUserModal();
+    closeNodeModal();
     clearAllInMemoryAdminData();
     render();
     notifyStateChange();
@@ -750,8 +797,17 @@ export function createAdminConsole({
         ? res.slots.map(normalizeSlotItem).filter(Boolean)
         : slots;
 
+      if (res?.nodeType) {
+        currentNodeType = String(res.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+      }
+      if (Array.isArray(res?.cluster?.nodes)) {
+        clusterNodes = res.cluster.nodes;
+      }
+
       overview = {
         service: String(res?.service ?? "gemini-native-relay-platform"),
+        nodeType: currentNodeType,
+        cluster: res?.cluster && typeof res.cluster === "object" ? res.cluster : null,
         storagePolicy: String(res?.storagePolicy ?? DEFAULT_STORAGE_POLICY),
         relayMode: LOCKED_RELAY_MODE,
         proxy: res?.proxy ? formatProxyProbeResult(res.proxy, { role: "admin" }) : null,
@@ -914,6 +970,49 @@ export function createAdminConsole({
     }
   }
 
+  async function loadCluster() {
+    if (destroyed || !assertAdminOrRevoke()) return null;
+    const epoch = (loadEpochs.cluster += 1);
+    loadingTabs.cluster = true;
+    tabErrors.cluster = null;
+    render();
+    notifyStateChange();
+
+    try {
+      if (currentNodeType === "slave") {
+        if (typeof api.listClusterKeys !== "function") return [];
+        const res = await api.listClusterKeys();
+        if (destroyed || epoch !== loadEpochs.cluster || !isCurrentUserAdmin()) return null;
+        if (res?.nodeType) {
+          currentNodeType = String(res.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+        }
+        clusterKeys = Array.isArray(res?.keys) ? res.keys : [];
+        tabErrors.cluster = null;
+        return clusterKeys;
+      }
+      if (typeof api.listClusterNodes !== "function") return [];
+      const res = await api.listClusterNodes();
+      if (destroyed || epoch !== loadEpochs.cluster || !isCurrentUserAdmin()) return null;
+      if (res?.nodeType) {
+        currentNodeType = String(res.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+      }
+      clusterNodes = Array.isArray(res?.nodes) ? res.nodes : [];
+      remoteSlots = Array.isArray(res?.remoteSlots) ? res.remoteSlots : [];
+      tabErrors.cluster = null;
+      return clusterNodes;
+    } catch (err) {
+      if (destroyed || epoch !== loadEpochs.cluster) return null;
+      tabErrors.cluster = formatErrorState(err, "cluster");
+      return null;
+    } finally {
+      if (epoch === loadEpochs.cluster) {
+        loadingTabs.cluster = false;
+        render();
+        notifyStateChange();
+      }
+    }
+  }
+
   async function refreshActiveTab() {
     if (destroyed || !assertAdminOrRevoke()) return false;
     if (activeTab === "overview") {
@@ -924,8 +1023,16 @@ export function createAdminConsole({
       const [slotList] = await Promise.all([loadSlots(), loadUsers()]);
       return Boolean(slotList);
     }
+    if (activeTab === "cluster") {
+      const data = await loadCluster();
+      return Boolean(data);
+    }
     if (activeTab === "users") {
-      const [userList] = await Promise.all([loadUsers(), slots.length === 0 ? loadSlots() : null]);
+      const [userList] = await Promise.all([
+        loadUsers(),
+        slots.length === 0 ? loadSlots() : null,
+        currentNodeType === "master" && typeof api.listClusterNodes === "function" ? loadCluster() : null,
+      ]);
       return Boolean(userList);
     }
     if (activeTab === "relay") {
@@ -940,6 +1047,7 @@ export function createAdminConsole({
     const results = await Promise.all([
       loadOverview(),
       loadSlots(),
+      loadCluster(),
       loadUsers(),
       loadRelayConfig(),
     ]);
@@ -948,7 +1056,7 @@ export function createAdminConsole({
 
   async function setTab(tab) {
     if (destroyed || !assertAdminOrRevoke()) return false;
-    const nextTab = ADMIN_TABS.includes(tab) ? tab : "overview";
+    const nextTab = ALL_ADMIN_TABS.includes(tab) ? tab : "overview";
     activeTab = nextTab;
     render();
     notifyStateChange();
@@ -1171,27 +1279,37 @@ export function createAdminConsole({
     }
   }
 
-  async function startRemoteLogin(slotId, { slotName = "", email = "" } = {}) {
+  async function startRemoteLogin(slotId, { slotName = "", email = "", nodeId = "" } = {}) {
     if (destroyed || !assertAdminOrRevoke()) {
       return { ok: false, started: false, popupOpened: false, hash: "" };
     }
     const id = String(slotId ?? "").trim();
-    if (!id || busySlotIds.has(id)) {
+    const cleanNodeId = String(nodeId ?? "").trim();
+    const busyKey = cleanNodeId ? `${cleanNodeId}:${id}` : id;
+    if (!id || busySlotIds.has(busyKey)) {
       return { ok: false, started: false, popupOpened: false, hash: "" };
     }
 
-    const slotMeta = slots.find((s) => s.id === id);
+    const slotMeta = cleanNodeId ? null : slots.find((s) => s.id === id);
     const resolvedName = String(slotName || slotMeta?.name || id);
-    const hash = buildRemoteLoginHashForSlot(id, resolvedName);
-    busySlotIds.add(id);
+    const hash = buildRemoteLoginHashForSlot(id, resolvedName, cleanNodeId);
+    busySlotIds.add(busyKey);
     render();
     notifyStateChange();
 
     try {
-      await api.startSlotLogin(id, {
-        openRemoteBrowser: true,
-        email: String(email ?? "").trim(),
-      });
+      if (cleanNodeId) {
+        await api.startSlotLogin(
+          id,
+          { openRemoteBrowser: true, email: String(email ?? "").trim() },
+          { nodeId: cleanNodeId },
+        );
+      } else {
+        await api.startSlotLogin(id, {
+          openRemoteBrowser: true,
+          email: String(email ?? "").trim(),
+        });
+      }
       if (destroyed || !isCurrentUserAdmin()) {
         return { ok: false, started: false, popupOpened: false, hash };
       }
@@ -1204,7 +1322,13 @@ export function createAdminConsole({
       const popupUrl = `${baseOrigin}${hash}`;
 
       if (typeof onOpenRemoteLogin === "function") {
-        onOpenRemoteLogin({ slotId: id, slotName: resolvedName, hash, url: popupUrl });
+        onOpenRemoteLogin({
+          slotId: id,
+          slotName: resolvedName,
+          ...(cleanNodeId ? { nodeId: cleanNodeId } : {}),
+          hash,
+          url: popupUrl,
+        });
         popupOpened = true;
       } else {
         const opener =
@@ -1216,13 +1340,17 @@ export function createAdminConsole({
         if (opener) {
           const openedWin = opener(
             popupUrl,
-            `gemini_remote_login_${id}`,
+            `gemini_remote_login_${cleanNodeId ? `${cleanNodeId}_` : ""}${id}`,
             "width=1140,height=840,noopener=no",
           );
           popupOpened = Boolean(openedWin);
         }
         if (!popupOpened && typeof store?.setView === "function") {
-          store.setView("remote-login", { slotId: id, slotName: resolvedName });
+          store.setView("remote-login", {
+            slotId: id,
+            slotName: resolvedName,
+            ...(cleanNodeId ? { nodeId: cleanNodeId } : {}),
+          });
         }
       }
 
@@ -1230,14 +1358,18 @@ export function createAdminConsole({
         type: "info",
         durationMs: 3600,
       });
-      await Promise.all([loadSlots(), loadOverview()]);
+      if (cleanNodeId) {
+        await loadCluster();
+      } else {
+        await Promise.all([loadSlots(), loadOverview()]);
+      }
       return { ok: true, started: true, popupOpened, hash };
     } catch (err) {
       const errState = formatErrorState(err, "mutation");
       overlays?.toast?.(errState.message || UI_COPY.feedback.actionRollback, { type: "error" });
       return { ok: false, started: false, popupOpened: false, hash, error: errState };
     } finally {
-      busySlotIds.delete(id);
+      busySlotIds.delete(busyKey);
       render();
       notifyStateChange();
     }
@@ -1633,12 +1765,465 @@ export function createAdminConsole({
     }
   }
 
+  // ================= MULTI-NODE CLUSTER ACTIONS & MODAL =================
+
+  function closeNodeModal() {
+    if (activeNodeModalEl) {
+      const keyInput = activeNodeModalEl.querySelector?.("input[name='apiKey']");
+      if (keyInput) keyInput.value = "";
+      removeElementSafe(activeNodeModalEl);
+      activeNodeModalEl = null;
+    }
+    editingNode = null;
+    nodeModalError = "";
+    nodeFormSubmitting = false;
+    nodeFormTesting = false;
+    nodeTestResult = null;
+    if (overlays?.has?.(ADMIN_NODE_MODAL_OVERLAY_ID)) {
+      overlays.unregister(ADMIN_NODE_MODAL_OVERLAY_ID);
+    }
+    notifyStateChange();
+  }
+
+  function updateNodeModalStateDom() {
+    if (!activeNodeModalEl) return;
+    const errEl = activeNodeModalEl.querySelector?.("[data-modal-error]");
+    if (errEl) {
+      errEl.textContent = nodeModalError;
+      errEl.style.display = nodeModalError ? "block" : "none";
+    }
+    const testEl = activeNodeModalEl.querySelector?.("[data-node-test-result]");
+    if (testEl) {
+      if (nodeTestResult) {
+        testEl.textContent = nodeTestResult.text;
+        testEl.className = `gem-admin-node-test-banner ${nodeTestResult.ok ? "is-ok" : "is-error"}`;
+        testEl.style.display = "block";
+      } else {
+        testEl.style.display = "none";
+      }
+    }
+    const submitBtn = activeNodeModalEl.querySelector?.("button[type='submit']");
+    if (submitBtn) submitBtn.disabled = nodeFormSubmitting || nodeFormTesting;
+    const testBtn = activeNodeModalEl.querySelector?.("[data-node-test-btn]");
+    if (testBtn) testBtn.disabled = nodeFormSubmitting || nodeFormTesting;
+  }
+
+  function openNodeModal(nodeOrNull = null) {
+    if (destroyed || !assertAdminOrRevoke()) return;
+    closeNodeModal();
+    editingNode = nodeOrNull ? { ...nodeOrNull } : null;
+    nodeModalError = "";
+    nodeFormSubmitting = false;
+    nodeFormTesting = false;
+    nodeTestResult = null;
+
+    let backdropEl = null;
+    if (doc && typeof doc.createElement === "function") {
+      backdropEl = buildNodeModalDom();
+      activeNodeModalEl = backdropEl;
+      appendModalToHost(backdropEl);
+    }
+
+    overlays?.register?.({
+      id: ADMIN_NODE_MODAL_OVERLAY_ID,
+      type: OVERLAY_TYPES.MODAL,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      meta: { kind: "admin_node_modal", nodeId: editingNode?.id || null },
+      onClose: () => {
+        if (activeNodeModalEl) {
+          removeElementSafe(activeNodeModalEl);
+          activeNodeModalEl = null;
+        }
+        editingNode = null;
+        nodeModalError = "";
+        nodeFormSubmitting = false;
+        nodeFormTesting = false;
+        nodeTestResult = null;
+        notifyStateChange();
+      },
+    });
+    notifyStateChange();
+  }
+
+  function buildNodeModalDom() {
+    const isEdit = Boolean(editingNode);
+    const backdrop = createEl("div", {
+      className: "gem-admin-modal-backdrop",
+      attrs: { role: "presentation", "data-overlay-backdrop": ADMIN_NODE_MODAL_OVERLAY_ID },
+    });
+    const card = createEl("div", {
+      className: "gem-admin-modal-card",
+      attrs: { role: "dialog", "aria-modal": "true" },
+    });
+
+    const head = createEl("div", { className: "gem-admin-modal-head" });
+    head.appendChild(
+      createEl("h3", {
+        className: "gem-admin-modal-title",
+        text: isEdit ? `编辑从节点：${editingNode.name}` : "添加从节点（Slave）",
+      }),
+    );
+    const closeBtn = createEl("button", {
+      className: "gem-admin-icon-btn",
+      attrs: { type: "button", "aria-label": UI_COPY.workspace.close },
+    });
+    closeBtn.appendChild(createIconSpan("close"));
+    closeBtn.addEventListener("click", () => {
+      void overlays?.close?.(ADMIN_NODE_MODAL_OVERLAY_ID, "button");
+    });
+    head.appendChild(closeBtn);
+    card.appendChild(head);
+
+    const form = createEl("form", { className: "gem-admin-form" });
+
+    const nameField = createEl("label", { className: "gem-admin-field" });
+    nameField.appendChild(createEl("span", { className: "gem-admin-label", text: "从节点名称" }));
+    const nameInput = createEl("input", {
+      className: "gem-admin-input",
+      attrs: { type: "text", name: "name", maxlength: "64", required: true, placeholder: "例如：美国节点-01 或 东京节点" },
+    });
+    nameInput.value = editingNode?.name || "";
+    nameField.appendChild(nameInput);
+    form.appendChild(nameField);
+
+    const endpointRow = createEl("div", { className: "gem-admin-inline-grid-3" });
+    const protoField = createEl("label", { className: "gem-admin-field" });
+    protoField.appendChild(createEl("span", { className: "gem-admin-label", text: "协议" }));
+    const protoSelect = createEl("select", { className: "gem-admin-select", attrs: { name: "protocol" } });
+    protoSelect.appendChild(createEl("option", { text: "HTTP", attrs: { value: "http" } }));
+    protoSelect.appendChild(createEl("option", { text: "HTTPS", attrs: { value: "https" } }));
+    protoSelect.value = editingNode?.protocol || "http";
+    protoField.appendChild(protoSelect);
+    endpointRow.appendChild(protoField);
+
+    const hostField = createEl("label", { className: "gem-admin-field" });
+    hostField.appendChild(createEl("span", { className: "gem-admin-label", text: "从节点 IP / 域名" }));
+    const hostInput = createEl("input", {
+      className: "gem-admin-input",
+      attrs: { type: "text", name: "host", required: true, placeholder: "例如：10.0.0.8 或 slave.example.com" },
+    });
+    hostInput.value = editingNode?.host || "";
+    hostField.appendChild(hostInput);
+    endpointRow.appendChild(hostField);
+
+    const portField = createEl("label", { className: "gem-admin-field" });
+    portField.appendChild(createEl("span", { className: "gem-admin-label", text: "端口" }));
+    const portInput = createEl("input", {
+      className: "gem-admin-input",
+      attrs: { type: "number", name: "port", min: "1", max: "65535", required: true, placeholder: "18848" },
+    });
+    portInput.value = String(editingNode?.port || 18848);
+    portField.appendChild(portInput);
+    endpointRow.appendChild(portField);
+    form.appendChild(endpointRow);
+
+    const keyField = createEl("label", { className: "gem-admin-field" });
+    keyField.appendChild(
+      createEl("span", {
+        className: "gem-admin-label",
+        text: isEdit ? "连接密钥（留空保持原密钥不变）" : "从节点连接密钥（在从节点后台「多机集群」生成）",
+      }),
+    );
+    const keyInput = createEl("input", {
+      className: "gem-admin-input",
+      attrs: {
+        type: "password",
+        name: "apiKey",
+        autocomplete: "off",
+        placeholder: isEdit ? `${editingNode?.apiKeyMasked || "••••••••"}（留空不修改）` : "g2g_sk_...",
+      },
+    });
+    keyField.appendChild(keyInput);
+    form.appendChild(keyField);
+
+    const checkWrap = createEl("label", { className: "gem-admin-checkbox-row" });
+    const enabledCheck = createEl("input", { attrs: { type: "checkbox", name: "enabled" } });
+    enabledCheck.checked = editingNode ? Boolean(editingNode.enabled) : true;
+    checkWrap.appendChild(enabledCheck);
+    checkWrap.appendChild(createEl("span", { text: "启用该从节点并自动同步槽位" }));
+    form.appendChild(checkWrap);
+
+    const testBanner = createEl("div", {
+      className: "gem-admin-node-test-banner",
+      attrs: { "data-node-test-result": "true", role: "status" },
+    });
+    testBanner.style.display = "none";
+    form.appendChild(testBanner);
+
+    const errBox = createEl("div", {
+      className: "gem-admin-form-error",
+      attrs: { "data-modal-error": "true", role: "alert" },
+    });
+    errBox.style.display = "none";
+    form.appendChild(errBox);
+
+    const actions = createEl("div", { className: "gem-admin-modal-actions" });
+    const testBtn = createEl("button", {
+      className: "gem-admin-btn is-secondary",
+      text: "测试连接",
+      attrs: { type: "button", "data-node-test-btn": "true" },
+    });
+    testBtn.addEventListener("click", async () => {
+      nodeFormTesting = true;
+      nodeModalError = "";
+      nodeTestResult = null;
+      updateNodeModalStateDom();
+      try {
+        const res = await api.testClusterNode({
+          ...(isEdit ? { nodeId: editingNode.id } : {}),
+          protocol: protoSelect.value,
+          host: hostInput.value.trim(),
+          port: Number(portInput.value) || 18848,
+          apiKey: keyInput.value.trim(),
+        });
+        if (res?.ok) {
+          const slotCount = Array.isArray(res.slots) ? res.slots.length : 0;
+          nodeTestResult = {
+            ok: true,
+            text: `连接成功（延迟 ${res.latencyMs ?? 0}ms），发现 ${slotCount} 个从节点账号槽位`,
+          };
+        } else {
+          nodeTestResult = { ok: false, text: res?.error || "连接失败，请检查地址、端口和密钥" };
+        }
+      } catch (err) {
+        nodeTestResult = { ok: false, text: formatErrorState(err, "cluster").message };
+      } finally {
+        nodeFormTesting = false;
+        updateNodeModalStateDom();
+      }
+    });
+
+    const cancelBtn = createEl("button", {
+      className: "gem-admin-btn is-secondary",
+      text: UI_COPY.confirmToast.cancel,
+      attrs: { type: "button" },
+    });
+    cancelBtn.addEventListener("click", () => {
+      void overlays?.close?.(ADMIN_NODE_MODAL_OVERLAY_ID, "button");
+    });
+
+    const saveBtn = createEl("button", {
+      className: "gem-admin-btn is-primary",
+      text: isEdit ? UI_COPY.workspace.save : "验证并添加从节点",
+      attrs: { type: "submit" },
+    });
+
+    actions.appendChild(testBtn);
+    actions.appendChild(cancelBtn);
+    actions.appendChild(saveBtn);
+    form.appendChild(actions);
+
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault?.();
+      if (nodeFormSubmitting) return;
+      const name = nameInput.value.trim();
+      const host = hostInput.value.trim();
+      const port = Number(portInput.value) || 18848;
+      const apiKey = keyInput.value.trim();
+      if (!name) {
+        nodeModalError = "请填写从节点名称";
+        updateNodeModalStateDom();
+        return;
+      }
+      if (!host) {
+        nodeModalError = "请填写从节点 IP 或域名";
+        updateNodeModalStateDom();
+        return;
+      }
+      if (!isEdit && !apiKey) {
+        nodeModalError = "请填写从节点连接密钥";
+        updateNodeModalStateDom();
+        return;
+      }
+      nodeFormSubmitting = true;
+      nodeModalError = "";
+      updateNodeModalStateDom();
+      try {
+        const payload = {
+          name,
+          protocol: protoSelect.value,
+          host,
+          port,
+          enabled: Boolean(enabledCheck.checked),
+          ...(apiKey ? { apiKey } : {}),
+        };
+        if (isEdit) {
+          await api.updateClusterNode(editingNode.id, payload);
+        } else {
+          await api.createClusterNode(payload);
+        }
+        closeNodeModal();
+        overlays?.toast?.(isEdit ? "从节点配置已更新" : "从节点已连接并同步槽位", { type: "info" });
+        await Promise.all([loadCluster(), loadOverview()]);
+      } catch (err) {
+        nodeFormSubmitting = false;
+        const errState = formatErrorState(err, "mutation");
+        nodeModalError = errState.detail || errState.message;
+        updateNodeModalStateDom();
+      }
+    });
+
+    card.appendChild(form);
+    backdrop.appendChild(card);
+    return backdrop;
+  }
+
+  async function createSlaveClusterKey(name = "") {
+    if (destroyed || !assertAdminOrRevoke() || typeof api.createClusterKey !== "function") return;
+    try {
+      const res = await api.createClusterKey({ name });
+      if (res?.plainKey) {
+        newlyCreatedPlainKey = {
+          id: res.key?.id || "",
+          name: res.key?.name || name || "主节点连接密钥",
+          plainKey: res.plainKey,
+        };
+      }
+      overlays?.toast?.("连接密钥已生成，请立即复制保存", { type: "info" });
+      await Promise.all([loadCluster(), loadOverview()]);
+    } catch (err) {
+      overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
+    }
+  }
+
+  async function toggleSlaveClusterKey(keyItem) {
+    if (!keyItem?.id || busyClusterIds.has(keyItem.id)) return;
+    busyClusterIds.add(keyItem.id);
+    render();
+    try {
+      await api.updateClusterKey(keyItem.id, { enabled: !keyItem.enabled });
+      overlays?.toast?.(keyItem.enabled ? "密钥已停用" : "密钥已启用", { type: "info" });
+      await Promise.all([loadCluster(), loadOverview()]);
+    } catch (err) {
+      overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
+    } finally {
+      busyClusterIds.delete(keyItem.id);
+      render();
+    }
+  }
+
+  async function deleteSlaveClusterKey(keyItem) {
+    if (!keyItem?.id || busyClusterIds.has(keyItem.id)) return;
+    busyClusterIds.add(keyItem.id);
+    render();
+    try {
+      await api.deleteClusterKey(keyItem.id);
+      if (newlyCreatedPlainKey?.id === keyItem.id) newlyCreatedPlainKey = null;
+      overlays?.toast?.("连接密钥已删除", { type: "info" });
+      await Promise.all([loadCluster(), loadOverview()]);
+    } catch (err) {
+      overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
+    } finally {
+      busyClusterIds.delete(keyItem.id);
+      render();
+    }
+  }
+
+  async function syncSingleClusterNode(nodeId) {
+    if (!nodeId || busyClusterIds.has(nodeId)) return;
+    busyClusterIds.add(nodeId);
+    render();
+    try {
+      const res = await api.syncClusterNode(nodeId);
+      overlays?.toast?.(res?.syncOk ? "从节点槽位已同步" : res?.error || "从节点离线", {
+        type: res?.syncOk ? "info" : "error",
+      });
+      await Promise.all([loadCluster(), loadOverview()]);
+    } catch (err) {
+      overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
+    } finally {
+      busyClusterIds.delete(nodeId);
+      render();
+    }
+  }
+
+  async function toggleClusterNodeEnabled(node) {
+    if (!node?.id || busyClusterIds.has(node.id)) return;
+    busyClusterIds.add(node.id);
+    render();
+    try {
+      await api.updateClusterNode(node.id, { enabled: !node.enabled });
+      overlays?.toast?.(node.enabled ? "从节点已停用" : "从节点已启用", { type: "info" });
+      await Promise.all([loadCluster(), loadOverview()]);
+    } catch (err) {
+      overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
+    } finally {
+      busyClusterIds.delete(node.id);
+      render();
+    }
+  }
+
+  async function deleteClusterNodeById(node) {
+    if (!node?.id || busyClusterIds.has(node.id)) return;
+    busyClusterIds.add(node.id);
+    render();
+    try {
+      await api.deleteClusterNode(node.id);
+      overlays?.toast?.(`已移除从节点「${node.name}」`, { type: "info" });
+      await Promise.all([loadCluster(), loadOverview(), loadUsers()]);
+    } catch (err) {
+      overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
+    } finally {
+      busyClusterIds.delete(node.id);
+      render();
+    }
+  }
+
+  async function createSlotOnSlaveNode(node) {
+    if (!node?.id || busyClusterIds.has(node.id)) return;
+    const nextIdx = (node.remoteSlots?.length || 0) + 1;
+    busyClusterIds.add(node.id);
+    render();
+    try {
+      await api.createRemoteNodeSlot(node.id, {
+        name: `${node.name}-Slot-${nextIdx}`,
+        description: "由主节点远程创建",
+        enabled: true,
+      });
+      await api.syncClusterNode(node.id);
+      overlays?.toast?.(`已在从节点「${node.name}」新增账号槽位`, { type: "info" });
+      await Promise.all([loadCluster(), loadOverview()]);
+    } catch (err) {
+      overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
+    } finally {
+      busyClusterIds.delete(node.id);
+      render();
+    }
+  }
+
+  async function resetSlotOnSlaveNode(node, remoteSlot) {
+    const busyKey = `${node.id}:${remoteSlot.slotId}`;
+    if (busyClusterIds.has(busyKey)) return;
+    busyClusterIds.add(busyKey);
+    render();
+    try {
+      await api.resetRemoteNodeSlot(node.id, remoteSlot.slotId);
+      await api.syncClusterNode(node.id);
+      overlays?.toast?.(`已重置从节点槽位「${remoteSlot.name}」登录状态`, { type: "info" });
+      await loadCluster();
+    } catch (err) {
+      overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
+    } finally {
+      busyClusterIds.delete(busyKey);
+      render();
+    }
+  }
+
   async function handleLoginCompleteEvent(payload = {}) {
     if (destroyed || !isCurrentUserAdmin()) return;
     overlays?.toast?.(ADMIN_EXTENDED_COPY.loginVerifiedSynced, {
       type: "info",
       durationMs: 3600,
     });
+    if (payload?.nodeId && typeof api.syncClusterNode === "function") {
+      try {
+        await api.syncClusterNode(payload.nodeId);
+      } catch {}
+      await Promise.all([loadCluster(), loadOverview()]);
+      return;
+    }
     await Promise.all([loadSlots(), loadOverview()]);
     if (payload?.slotId && typeof store?.setSlotStatus === "function") {
       const updated = slots.find((s) => s.id === payload.slotId);
@@ -1962,21 +2547,54 @@ export function createAdminConsole({
     form.appendChild(roleField);
 
     const slotField = createEl("label", { className: "gem-admin-field" });
-    slotField.appendChild(createEl("span", { className: "gem-admin-label", text: "绑定账号槽位" }));
+    slotField.appendChild(createEl("span", { className: "gem-admin-label", text: "绑定账号槽位（支持本机与从节点槽位）" }));
     const slotSelect = createEl("select", {
       className: "gem-admin-select",
       attrs: { name: "slotId" },
     });
     slotSelect.appendChild(createEl("option", { text: "未绑定槽位", attrs: { value: "" } }));
-    for (const s of slots) {
-      slotSelect.appendChild(
-        createEl("option", {
-          text: `${s.name}（${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn}）`,
-          attrs: { value: s.id },
-        }),
-      );
+    const enabledClusterNodes =
+      currentNodeType === "master"
+        ? clusterNodes.filter((n) => n.enabled && Array.isArray(n.remoteSlots) && n.remoteSlots.length > 0)
+        : [];
+    if (enabledClusterNodes.length > 0) {
+      if (slots.length > 0) {
+        const localGroup = createEl("optgroup", { attrs: { label: "本机槽位（Master）" } });
+        for (const s of slots) {
+          localGroup.appendChild(
+            createEl("option", {
+              text: `${s.name}（${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn}）`,
+              attrs: { value: s.id },
+            }),
+          );
+        }
+        slotSelect.appendChild(localGroup);
+      }
+      for (const node of enabledClusterNodes) {
+        const remoteGroup = createEl("optgroup", {
+          attrs: { label: `从节点：${node.name}（${node.host}:${node.port}）` },
+        });
+        for (const rs of node.remoteSlots) {
+          remoteGroup.appendChild(
+            createEl("option", {
+              text: `[${node.name}] ${rs.name}（${rs.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn}）`,
+              attrs: { value: `node:${node.id}:${rs.slotId}` },
+            }),
+          );
+        }
+        slotSelect.appendChild(remoteGroup);
+      }
+    } else {
+      for (const s of slots) {
+        slotSelect.appendChild(
+          createEl("option", {
+            text: `${s.name}（${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn}）`,
+            attrs: { value: s.id },
+          }),
+        );
+      }
     }
-    slotSelect.value = editingUser?.slotId || "";
+    slotSelect.value = editingUser?.effectiveSlotTarget || editingUser?.slotId || "";
     slotField.appendChild(slotSelect);
     form.appendChild(slotField);
 
@@ -2190,6 +2808,19 @@ export function createAdminConsole({
         sub: `已启用用户 ${overview?.enabledUsersCount ?? users.filter((u) => u.enabled).length} / ${overview?.usersCount ?? users.length}`,
         tone: (overview?.queueDepth ?? 0) > 0 ? "amber" : "neutral",
       },
+      currentNodeType === "slave"
+        ? {
+            label: "多机集群（从节点）",
+            value: `${overview?.cluster?.activeKeysCount ?? clusterKeys.filter((k) => k.enabled).length} 把密钥`,
+            sub: "仅开放后台管理端 · 等待主节点通过密钥接入",
+            tone: "amber",
+          }
+        : {
+            label: "多机集群（从节点）",
+            value: `${overview?.cluster?.onlineNodesCount ?? clusterNodes.filter((n) => n.enabled && n.status === "online").length} / ${overview?.cluster?.nodesCount ?? clusterNodes.length} 在线`,
+            sub: `远程可用槽位 ${overview?.cluster?.remoteSlotsCount ?? remoteSlots.length} 个`,
+            tone: (overview?.cluster?.onlineNodesCount ?? 0) > 0 ? "green" : "neutral",
+          },
     ];
 
     for (const kpi of kpis) {
@@ -2531,9 +3162,24 @@ export function createAdminConsole({
       tr.appendChild(tdRole);
 
       const tdSlot = createEl("td", {
-        text: user.slotName || user.slotId || "未绑定",
         attrs: { "data-label": "绑定槽位" },
       });
+      if (user.isRemoteSlot) {
+        tdSlot.appendChild(
+          createEl("span", {
+            className: "gem-admin-badge is-amber",
+            text: `从节点 · ${user.nodeName || user.remoteNodeId}`,
+          }),
+        );
+        tdSlot.appendChild(
+          createEl("span", {
+            className: "gem-admin-remote-slot-label",
+            text: ` ${user.slotName || user.remoteSlotId}`,
+          }),
+        );
+      } else {
+        tdSlot.textContent = user.slotName || user.slotId || "未绑定";
+      }
       tr.appendChild(tdSlot);
 
       const tdStatus = createEl("td", { attrs: { "data-label": "状态" } });
@@ -2959,6 +3605,373 @@ export function createAdminConsole({
     return panel;
   }
 
+  function renderClusterTab() {
+    const panel = createEl("div", {
+      className: "gem-admin-panel",
+      attrs: { "data-admin-panel": "cluster" },
+    });
+
+    if (tabErrors.cluster) {
+      panel.appendChild(renderErrorStrip(tabErrors.cluster, loadCluster));
+    }
+
+    if (currentNodeType === "slave") {
+      // ===== SLAVE MODE: CONNECTION KEY MANAGEMENT =====
+      const introCard = createEl("section", { className: "gem-admin-card" });
+      const introHead = createEl("div", { className: "gem-admin-card-head" });
+      introHead.appendChild(createEl("h3", { className: "gem-admin-card-title", text: "从节点连接密钥（NODE_TYPE=slave）" }));
+      introHead.appendChild(createEl("span", { className: "gem-admin-badge is-amber", text: "从节点模式 · 仅后台管理端" }));
+      introCard.appendChild(introHead);
+      introCard.appendChild(
+        createEl("p", {
+          className: "gem-admin-muted",
+          text: "当前节点运行在从节点模式（不开放直接对话前端）。在此生成连接密钥后，请前往主节点后台「多机集群 → 添加从节点」，填入本机 IP / 端口 与下方密钥即可把本机的 Google 账号槽位接入主节点集群。",
+        }),
+      );
+
+      const createForm = createEl("form", { className: "gem-admin-inline-create-row" });
+      const nameInput = createEl("input", {
+        className: "gem-admin-input",
+        attrs: { type: "text", name: "keyName", maxlength: "64", placeholder: "备注名称，例如：北京主节点-01（可留空）" },
+      });
+      const createBtn = createEl("button", {
+        className: "gem-admin-btn is-primary",
+        attrs: { type: "submit", "data-admin-action": "create-cluster-key" },
+      });
+      createBtn.appendChild(createIconSpan("plus"));
+      createBtn.appendChild(createEl("span", { text: "生成新连接密钥" }));
+      createForm.appendChild(nameInput);
+      createForm.appendChild(createBtn);
+      createForm.addEventListener("submit", (ev) => {
+        ev.preventDefault?.();
+        const keyName = nameInput.value.trim();
+        nameInput.value = "";
+        void createSlaveClusterKey(keyName);
+      });
+      introCard.appendChild(createForm);
+
+      if (newlyCreatedPlainKey?.plainKey) {
+        const revealBox = createEl("div", {
+          className: "gem-admin-key-reveal-box",
+          attrs: { "data-cluster-key-reveal": "true", role: "status" },
+        });
+        revealBox.appendChild(
+          createEl("strong", {
+            text: `密钥「${newlyCreatedPlainKey.name}」已生成（明文仅展示这一次，请立即复制）：`,
+          }),
+        );
+        const keyLine = createEl("div", { className: "gem-admin-key-reveal-row" });
+        keyLine.appendChild(createEl("code", { className: "gem-admin-secret-code", text: newlyCreatedPlainKey.plainKey }));
+        const copyBtn = createEl("button", {
+          className: "gem-admin-btn is-primary is-sm",
+          text: "一键复制密钥",
+          attrs: { type: "button" },
+        });
+        copyBtn.addEventListener("click", () => {
+          const raw = newlyCreatedPlainKey?.plainKey || "";
+          if (win?.navigator?.clipboard?.writeText) {
+            void win.navigator.clipboard.writeText(raw).then(() => {
+              overlays?.toast?.("已复制到剪贴板", { type: "info" });
+            });
+          } else {
+            overlays?.toast?.("请手动选中上方密钥复制", { type: "info" });
+          }
+        });
+        const dismissBtn = createEl("button", {
+          className: "gem-admin-btn is-secondary is-sm",
+          text: "我已保存",
+          attrs: { type: "button" },
+        });
+        dismissBtn.addEventListener("click", () => {
+          newlyCreatedPlainKey = null;
+          render();
+        });
+        keyLine.appendChild(copyBtn);
+        keyLine.appendChild(dismissBtn);
+        revealBox.appendChild(keyLine);
+        introCard.appendChild(revealBox);
+      }
+
+      panel.appendChild(introCard);
+
+      const tableWrap = createEl("div", { className: "gem-admin-table-wrap" });
+      const table = createEl("table", { className: "gem-admin-table" });
+      const thead = createEl("thead");
+      const hRow = createEl("tr");
+      for (const col of ["密钥名称", "密钥前缀", "状态", "最近使用", "创建时间", "操作"]) {
+        hRow.appendChild(createEl("th", { text: col }));
+      }
+      thead.appendChild(hRow);
+      table.appendChild(thead);
+
+      const tbody = createEl("tbody");
+      if (clusterKeys.length === 0) {
+        const emptyTr = createEl("tr");
+        emptyTr.appendChild(
+          createEl("td", {
+            className: "gem-admin-table-empty",
+            text: loadingTabs.cluster ? "正在加载连接密钥…" : "尚未生成连接密钥，点击上方“生成新连接密钥”创建。",
+            attrs: { colspan: "6" },
+          }),
+        );
+        tbody.appendChild(emptyTr);
+      }
+      for (const k of clusterKeys) {
+        const isBusy = busyClusterIds.has(k.id);
+        const tr = createEl("tr", { attrs: { "data-cluster-key-id": k.id } });
+        tr.appendChild(createEl("td", { text: k.name, attrs: { "data-label": "密钥名称" } }));
+        const tdPrefix = createEl("td", { attrs: { "data-label": "密钥前缀" } });
+        tdPrefix.appendChild(createEl("code", { className: "gem-admin-code-chip", text: k.keyPrefix }));
+        tr.appendChild(tdPrefix);
+
+        const tdState = createEl("td", { attrs: { "data-label": "状态" } });
+        tdState.appendChild(
+          createEl("span", {
+            className: `gem-admin-badge ${k.enabled ? "is-green" : "is-red"}`,
+            text: k.enabled ? UI_COPY.workspace.enabled : UI_COPY.workspace.disabled,
+          }),
+        );
+        tr.appendChild(tdState);
+        tr.appendChild(createEl("td", { text: formatDateTimeShort(k.lastUsedAt), attrs: { "data-label": "最近使用" } }));
+        tr.appendChild(createEl("td", { text: formatDateTimeShort(k.createdAt), attrs: { "data-label": "创建时间" } }));
+
+        const tdOps = createEl("td", { className: "gem-admin-table-actions", attrs: { "data-label": "操作" } });
+        const toggleBtn = createEl("button", {
+          className: "gem-admin-btn is-secondary is-sm",
+          text: k.enabled ? "停用" : "启用",
+          attrs: { type: "button", disabled: isBusy },
+        });
+        toggleBtn.addEventListener("click", () => void toggleSlaveClusterKey(k));
+        tdOps.appendChild(toggleBtn);
+
+        const delBtn = createEl("button", {
+          className: "gem-admin-btn is-danger is-sm",
+          text: "吊销删除",
+          attrs: { type: "button", disabled: isBusy },
+        });
+        delBtn.addEventListener("click", () => void deleteSlaveClusterKey(k));
+        tdOps.appendChild(delBtn);
+
+        tr.appendChild(tdOps);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      tableWrap.appendChild(table);
+      panel.appendChild(tableWrap);
+      return panel;
+    }
+
+    // ===== MASTER MODE: SLAVE NODE REGISTRY & REMOTE SLOTS =====
+    const toolbar = createEl("div", { className: "gem-admin-toolbar" });
+    toolbar.appendChild(
+      createEl("div", {
+        className: "gem-admin-section-title",
+        text: `多机集群 · 从节点管理（${clusterNodes.length} 个节点 · ${remoteSlots.length} 个远程槽位）`,
+      }),
+    );
+    const barActions = createEl("div", { className: "gem-admin-toolbar-actions" });
+    const refreshBtn = createEl("button", {
+      className: "gem-admin-btn is-secondary is-sm",
+      attrs: { type: "button", disabled: loadingTabs.cluster },
+    });
+    refreshBtn.appendChild(createIconSpan("refresh"));
+    refreshBtn.appendChild(createEl("span", { text: "刷新节点列表" }));
+    refreshBtn.addEventListener("click", () => void loadCluster());
+
+    const addNodeBtn = createEl("button", {
+      className: "gem-admin-btn is-primary is-sm",
+      attrs: { type: "button", "data-admin-action": "add-cluster-node" },
+    });
+    addNodeBtn.appendChild(createIconSpan("plus"));
+    addNodeBtn.appendChild(createEl("span", { text: "添加从节点" }));
+    addNodeBtn.addEventListener("click", () => openNodeModal(null));
+    barActions.appendChild(refreshBtn);
+    barActions.appendChild(addNodeBtn);
+    toolbar.appendChild(barActions);
+    panel.appendChild(toolbar);
+
+    if (clusterNodes.length === 0) {
+      const emptyBox = createEl("div", { className: "gem-admin-empty-box" });
+      emptyBox.appendChild(
+        createEl("div", {
+          text: loadingTabs.cluster
+            ? "正在加载从节点列表…"
+            : "尚未接入任何从节点。在其他服务器以 NODE_TYPE=slave 启动容器后，进入从节点后台生成连接密钥，点击右上角「添加从节点」填入从节点 IP + 端口 + 密钥即可统一管理与分配从节点账号槽位。",
+        }),
+      );
+      panel.appendChild(emptyBox);
+      return panel;
+    }
+
+    const nodeList = createEl("div", { className: "gem-admin-cluster-list" });
+    for (const node of clusterNodes) {
+      const isBusy = busyClusterIds.has(node.id);
+      const isOnline = Boolean(node.enabled && node.status === "online");
+      const card = createEl("article", {
+        className: "gem-admin-card gem-admin-cluster-card",
+        attrs: { "data-cluster-node-id": node.id },
+      });
+
+      const head = createEl("div", { className: "gem-admin-slot-head" });
+      const titleWrap = createEl("div", { className: "gem-admin-slot-title-wrap" });
+      titleWrap.appendChild(createEl("h3", { className: "gem-admin-slot-name", text: node.name }));
+      titleWrap.appendChild(createEl("code", { className: "gem-admin-code-chip", text: node.baseUrl }));
+      head.appendChild(titleWrap);
+
+      const badges = createEl("div", { className: "gem-admin-badge-group" });
+      const statusBadge = createEl("span", {
+        className: `gem-admin-badge ${!node.enabled ? "is-neutral" : isOnline ? "is-green" : "is-red"}`,
+      });
+      statusBadge.appendChild(createEl("span", { className: "gem-admin-dot" }));
+      statusBadge.appendChild(
+        createEl("span", {
+          text: !node.enabled
+            ? "已停用"
+            : isOnline
+              ? `在线${node.latencyMs !== null ? ` · ${node.latencyMs}ms` : ""}`
+              : "离线 / 连接异常",
+        }),
+      );
+      badges.appendChild(statusBadge);
+      badges.appendChild(
+        createEl("span", {
+          className: "gem-admin-badge is-neutral",
+          text: `槽位 ${node.onlineSlotCount}/${node.slotCount}`,
+        }),
+      );
+      head.appendChild(badges);
+      card.appendChild(head);
+
+      const meta = createEl("div", { className: "gem-admin-slot-meta" });
+      meta.appendChild(
+        createEl("div", {
+          className: "gem-admin-meta-item",
+          text: `连接密钥：${node.apiKeyMasked || "****"} · 最近同步：${formatDateTimeShort(node.lastSeenAt)}`,
+        }),
+      );
+      if (node.lastError) {
+        meta.appendChild(
+          createEl("div", {
+            className: "gem-admin-meta-item is-error",
+            text: `连接诊断：${node.lastError}`,
+          }),
+        );
+      }
+      card.appendChild(meta);
+
+      const nodeActions = createEl("div", { className: "gem-admin-slot-actions" });
+      const syncBtn = createEl("button", {
+        className: "gem-admin-btn is-primary is-sm",
+        attrs: { type: "button", disabled: isBusy },
+      });
+      syncBtn.appendChild(createIconSpan("refresh"));
+      syncBtn.appendChild(createEl("span", { text: "同步槽位" }));
+      syncBtn.addEventListener("click", () => void syncSingleClusterNode(node.id));
+      nodeActions.appendChild(syncBtn);
+
+      const addRemoteSlotBtn = createEl("button", {
+        className: "gem-admin-btn is-secondary is-sm",
+        attrs: { type: "button", disabled: isBusy || !node.enabled },
+      });
+      addRemoteSlotBtn.appendChild(createIconSpan("plus"));
+      addRemoteSlotBtn.appendChild(createEl("span", { text: "在从节点新增槽位" }));
+      addRemoteSlotBtn.addEventListener("click", () => void createSlotOnSlaveNode(node));
+      nodeActions.appendChild(addRemoteSlotBtn);
+
+      const editBtn = createEl("button", {
+        className: "gem-admin-btn is-secondary is-sm",
+        text: "编辑",
+        attrs: { type: "button", disabled: isBusy },
+      });
+      editBtn.addEventListener("click", () => openNodeModal(node));
+      nodeActions.appendChild(editBtn);
+
+      const toggleBtn = createEl("button", {
+        className: "gem-admin-btn is-secondary is-sm",
+        text: node.enabled ? "停用" : "启用",
+        attrs: { type: "button", disabled: isBusy },
+      });
+      toggleBtn.addEventListener("click", () => void toggleClusterNodeEnabled(node));
+      nodeActions.appendChild(toggleBtn);
+
+      const delBtn = createEl("button", {
+        className: "gem-admin-btn is-danger is-sm",
+        text: "移除节点",
+        attrs: { type: "button", disabled: isBusy },
+      });
+      delBtn.addEventListener("click", () => void deleteClusterNodeById(node));
+      nodeActions.appendChild(delBtn);
+
+      card.appendChild(nodeActions);
+
+      // Remote Slots sub-list
+      const remoteList = Array.isArray(node.remoteSlots) ? node.remoteSlots : [];
+      const slotsBox = createEl("div", { className: "gem-admin-remote-slots-box" });
+      slotsBox.appendChild(
+        createEl("div", {
+          className: "gem-admin-remote-slots-title",
+          text: `该从节点下的 Google 账号槽位（${remoteList.length} 个 — 可在「用户管理」中直接分配给平台用户）`,
+        }),
+      );
+      if (remoteList.length === 0) {
+        slotsBox.appendChild(
+          createEl("div", { className: "gem-admin-muted", text: "暂未发现槽位，请点击“同步槽位”或“在从节点新增槽位”。" }),
+        );
+      } else {
+        for (const rs of remoteList) {
+          const rsBusy = busyClusterIds.has(`${node.id}:${rs.slotId}`) || busySlotIds.has(`${node.id}:${rs.slotId}`);
+          const row = createEl("div", { className: "gem-admin-remote-slot-row" });
+          const left = createEl("div", { className: "gem-admin-remote-slot-info" });
+          left.appendChild(createEl("strong", { text: rs.name }));
+          left.appendChild(createEl("code", { className: "gem-admin-code-chip", text: rs.slotId }));
+          left.appendChild(
+            createEl("span", {
+              className: `gem-admin-badge ${rs.googleSignedIn ? "is-green" : "is-red"}`,
+              text: rs.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn,
+            }),
+          );
+          if (rs.googleEmail) {
+            left.appendChild(createEl("span", { className: "gem-admin-muted", text: rs.googleEmail }));
+          }
+          left.appendChild(
+            createEl("span", { className: "gem-admin-muted", text: `出口：${rs.effectiveProxy || "direct"}` }),
+          );
+          row.appendChild(left);
+
+          const right = createEl("div", { className: "gem-admin-remote-slot-ops" });
+          const loginBtn = createEl("button", {
+            className: "gem-admin-btn is-primary is-sm",
+            attrs: { type: "button", disabled: rsBusy || !node.enabled },
+          });
+          loginBtn.appendChild(createIconSpan("monitor"));
+          loginBtn.appendChild(createEl("span", { text: rs.googleSignedIn ? "重新登录" : "远程登录" }));
+          loginBtn.addEventListener("click", () => {
+            void startRemoteLogin(rs.slotId, {
+              slotName: `[${node.name}] ${rs.name}`,
+              nodeId: node.id,
+            });
+          });
+          right.appendChild(loginBtn);
+
+          const resetBtn = createEl("button", {
+            className: "gem-admin-btn is-danger is-sm",
+            text: "重置登录",
+            attrs: { type: "button", disabled: rsBusy || !node.enabled },
+          });
+          resetBtn.addEventListener("click", () => void resetSlotOnSlaveNode(node, rs));
+          right.appendChild(resetBtn);
+
+          row.appendChild(right);
+          slotsBox.appendChild(row);
+        }
+      }
+      card.appendChild(slotsBox);
+      nodeList.appendChild(card);
+    }
+    panel.appendChild(nodeList);
+    return panel;
+  }
+
   function render() {
     if (!mountContainer || !doc || typeof doc.createElement !== "function") return;
     clearNode(mountContainer);
@@ -2969,28 +3982,40 @@ export function createAdminConsole({
     }
 
     const shell = createEl("div", {
-      className: "gem-admin-shell",
-      attrs: { "data-admin-console": "true" },
+      className: `gem-admin-shell ${currentNodeType === "slave" ? "is-slave-mode" : ""}`,
+      attrs: { "data-admin-console": "true", "data-node-type": currentNodeType },
     });
 
     const header = createEl("header", { className: "gem-admin-header" });
     const titleGroup = createEl("div", { className: "gem-admin-title-group" });
-    const backBtn = createEl("button", {
-      className: "gem-admin-btn is-secondary is-sm",
-      text: UI_COPY.workspace.back,
-      attrs: { type: "button", "data-admin-action": "back" },
-    });
-    backBtn.addEventListener("click", handleBackClick);
-    titleGroup.appendChild(backBtn);
+    if (currentNodeType !== "slave") {
+      const backBtn = createEl("button", {
+        className: "gem-admin-btn is-secondary is-sm",
+        text: UI_COPY.workspace.back,
+        attrs: { type: "button", "data-admin-action": "back" },
+      });
+      backBtn.addEventListener("click", handleBackClick);
+      titleGroup.appendChild(backBtn);
+    }
 
     const heading = createEl("div", { className: "gem-admin-heading" });
     heading.appendChild(createIconSpan("shield", "gem-admin-heading-icon"));
     heading.appendChild(
-      createEl("h1", { className: "gem-admin-title", text: UI_COPY.nav.adminConsole }),
+      createEl("h1", {
+        className: "gem-admin-title",
+        text: currentNodeType === "slave" ? "从节点后台管理端" : UI_COPY.nav.adminConsole,
+      }),
+    );
+    heading.appendChild(
+      createEl("span", {
+        className: `gem-admin-badge ${currentNodeType === "slave" ? "is-amber" : "is-green"}`,
+        text: currentNodeType === "slave" ? "SLAVE · 仅后台" : "MASTER · 主节点",
+      }),
     );
     titleGroup.appendChild(heading);
     header.appendChild(titleGroup);
 
+    const headerActions = createEl("div", { className: "gem-admin-toolbar-actions" });
     const refreshAllBtn = createEl("button", {
       className: "gem-admin-btn is-secondary is-sm",
       attrs: { type: "button", "data-admin-action": "refresh-all" },
@@ -3000,18 +4025,37 @@ export function createAdminConsole({
     refreshAllBtn.addEventListener("click", () => {
       void refreshActiveTab();
     });
-    header.appendChild(refreshAllBtn);
+    headerActions.appendChild(refreshAllBtn);
+
+    if (currentNodeType === "slave" && typeof onLogout === "function") {
+      const logoutBtn = createEl("button", {
+        className: "gem-admin-btn is-danger is-sm",
+        text: "退出登录",
+        attrs: { type: "button", "data-admin-action": "slave-logout" },
+      });
+      logoutBtn.addEventListener("click", () => {
+        onLogout();
+      });
+      headerActions.appendChild(logoutBtn);
+    }
+
+    header.appendChild(headerActions);
     shell.appendChild(header);
 
     const tabsNav = createEl("nav", {
       className: "gem-admin-tabs",
       attrs: { role: "tablist", "aria-label": UI_COPY.nav.adminConsole },
     });
-    for (const tabKey of ADMIN_TABS) {
+    for (const tabKey of ALL_ADMIN_TABS) {
       const isActive = tabKey === activeTab;
       const tabBtn = createEl("button", {
         className: `gem-admin-tab ${isActive ? "is-active" : ""}`,
-        text: ADMIN_TAB_LABELS[tabKey],
+        text:
+          tabKey === "cluster"
+            ? currentNodeType === "slave"
+              ? "连接密钥"
+              : "多机集群"
+            : EXTENDED_TAB_LABELS[tabKey],
         attrs: {
           type: "button",
           role: "tab",
@@ -3031,6 +4075,8 @@ export function createAdminConsole({
       body.appendChild(renderOverviewTab());
     } else if (activeTab === "slots") {
       body.appendChild(renderSlotsTab());
+    } else if (activeTab === "cluster") {
+      body.appendChild(renderClusterTab());
     } else if (activeTab === "users") {
       body.appendChild(renderUsersTab());
     } else if (activeTab === "relay") {
@@ -3073,10 +4119,13 @@ export function createAdminConsole({
       mounted,
       destroyed,
       authorized,
+      nodeType: currentNodeType,
       activeTab,
       overview: overview ? { ...overview } : null,
       slots: slots.map((s) => ({ ...s })),
       users: users.map((u) => ({ ...u })),
+      clusterKeys: clusterKeys.map((k) => ({ ...k })),
+      clusterNodes: clusterNodes.map((n) => ({ ...n })),
       relay: relay ? { ...relay } : null,
       proxyProbe: proxyProbe ? { ...proxyProbe } : null,
       proxyProbeInFlight,
@@ -3086,6 +4135,7 @@ export function createAdminConsole({
       tabErrors: { ...tabErrors },
       slotModalOpen: Boolean(activeSlotModalEl || overlays?.has?.(ADMIN_SLOT_MODAL_OVERLAY_ID)),
       userModalOpen: Boolean(activeUserModalEl || overlays?.has?.(ADMIN_USER_MODAL_OVERLAY_ID)),
+      nodeModalOpen: Boolean(activeNodeModalEl || overlays?.has?.(ADMIN_NODE_MODAL_OVERLAY_ID)),
     });
   }
 
@@ -3095,6 +4145,7 @@ export function createAdminConsole({
     mounted = false;
     closeSlotModal();
     closeUserModal();
+    closeNodeModal();
     detachCrossWindowSync();
     if (typeof unsubscribeStore === "function") {
       unsubscribeStore();
@@ -3114,12 +4165,15 @@ export function createAdminConsole({
     refreshActiveTab,
     loadOverview,
     loadSlots,
+    loadCluster,
     loadUsers,
     loadRelayConfig,
     testProxy10808,
     openSlotModal,
     closeSlotModal,
     submitSlotForm,
+    openNodeModal,
+    closeNodeModal,
     startRemoteLogin,
     stopRemoteLogin,
     resetSlotLogin,

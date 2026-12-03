@@ -1,0 +1,26 @@
+services:
+  gemini-to-gemini:
+    image: mumuemhaha/gemini-to-gemini:latest
+    container_name: gemini-to-gemini
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "18848:18848"
+    volumes:
+      - ./data:/app/data
+    environment:
+      # 节点类型：master（默认，主节点，含用户前端+后台管理） | slave（从节点，仅保留后台管理端）
+      NODE_TYPE: "master"
+      PORT: "18848"
+      # 留空表示直连本机原始网络；如需代理可填 http://host.docker.internal:7890 或 socks5h://...
+      DEFAULT_PROXY: ""
+      # 首次初始化管理员账号密码（仅首次创建数据库时生效，留空将自动生成高强度随机密码并打印在 docker logs）
+      ADMIN_INIT_USER: "admin"
+      ADMIN_INIT_PASSWORD: ""
+      # 原生桌面 Chrome + X11 引擎（默认开启，完整支持所有模型与图片上传/Nano Banana）
+      CHROME_NATIVE_X11: "1"
+      LOCAL_TEXT_CACHE: "1"
+      SLOT_MAX_CONCURRENT_TABS: "6"
+    # Linux 宿主机如需访问宿主机本地代理，可取消下行注释：
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"

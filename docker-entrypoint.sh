@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PORT="${PORT:-18848}"
+export HOST="${HOST:-::}"
+export DATA_DIR="${DATA_DIR:-/app/data}"
+export NODE_TYPE="${NODE_TYPE:-master}"
+export DISPLAY="${DISPLAY:-:77}"
+export CHROME_NATIVE_X11="${CHROME_NATIVE_X11:-1}"
+
+mkdir -p "$DATA_DIR" /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+
+# Clean up any stale X11 lock left over from an abrupt container stop
+DISPLAY_NUM="${DISPLAY#:}"
+DISPLAY_NUM="${DISPLAY_NUM%%.*}"
+if [ -n "$DISPLAY_NUM" ]; then
+  rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}" 2>/dev/null || true
+fi
+
+# Clean up stale Chrome /dev/shm caches from previous container runs
+rm -rf /dev/shm/gemini-chrome-cache-* /dev/shm/gemini-slot-cache-* /dev/shm/gemini-dl-tmp /dev/shm/gem-x11-clip-* 2>/dev/null || true
+
+start_xvfb() {
+  if [ "$CHROME_NATIVE_X11" = "1" ] && command -v Xvfb >/dev/null 2>&1; then
+    echo "[Entrypoint] Starting Xvfb on ${DISPLAY} (1280x800x24)..."
+    if [ "$(id -u)" = "0" ]; then
+      gosu node Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -ac >/tmp/xvfb.log 2>&1 &
+    else
+      Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -ac >/tmp/xvfb.log 2>&1 &
+    fi
+    XVFB_PID=$!
+    # Wait briefly for X11 Unix socket to appear
+    for _ in $(seq 1 20); do
+      if [ -S "/tmp/.X11-unix/X${DISPLAY_NUM}" ]; then
+        echo "[Entrypoint] Xvfb ready on ${DISPLAY} (pid=${XVFB_PID})"
+        break
+      fi
+      sleep 0.2
+    done
+  fi
+}
+
+if [ "$(id -u)" = "0" ]; then
+  chown -R node:node "$DATA_DIR" 2>/dev/null || true
+  start_xvfb
+  echo "[Entrypoint] Launching gemini-to-gemini (NODE_TYPE=${NODE_TYPE}, PORT=${PORT}, CHROME_NATIVE_X11=${CHROME_NATIVE_X11})..."
+  exec gosu node "$@"
+else
+  start_xvfb
+  echo "[Entrypoint] Launching gemini-to-gemini as uid=$(id -u) (NODE_TYPE=${NODE_TYPE}, PORT=${PORT})..."
+  exec "$@"
+fi

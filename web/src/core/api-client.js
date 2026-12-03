@@ -2064,15 +2064,27 @@ export function createApiClient({
       context: "mutation",
     });
 
-  const startSlotLogin = (slotId, payload = {}) =>
-    requestJson(`/api/admin/slots/${encodeURIComponent(String(slotId ?? ""))}/login/start`, {
+  const buildSlotLoginBasePath = (slotId, nodeId = "") => {
+    const cleanSlot = encodeURIComponent(String(slotId ?? ""));
+    const cleanNode = String(nodeId ?? "").trim();
+    return cleanNode
+      ? `/api/admin/cluster/nodes/${encodeURIComponent(cleanNode)}/slots/${cleanSlot}/login`
+      : `/api/admin/slots/${cleanSlot}/login`;
+  };
+
+  const startSlotLogin = (slotId, payload = {}, opts = {}) => {
+    const nodeId = String(opts?.nodeId ?? payload?.nodeId ?? "").trim();
+    const cleanPayload = payload && typeof payload === "object" ? { ...payload } : {};
+    delete cleanPayload.nodeId;
+    return requestJson(`${buildSlotLoginBasePath(slotId, nodeId)}/start`, {
       method: "POST",
-      body: payload,
+      body: cleanPayload,
       context: "mutation",
     });
+  };
 
-  const stopSlotLogin = (slotId, { useBeacon = false } = {}) => {
-    const path = `/api/admin/slots/${encodeURIComponent(String(slotId ?? ""))}/login/stop`;
+  const stopSlotLogin = (slotId, { useBeacon = false, nodeId = "" } = {}) => {
+    const path = `${buildSlotLoginBasePath(slotId, nodeId)}/stop`;
     if (useBeacon) {
       const beaconFn = resolveSendBeacon();
       if (beaconFn) {
@@ -2088,19 +2100,81 @@ export function createApiClient({
     return requestJson(path, { method: "POST", body: {}, timeoutMs: 10000 });
   };
 
-  const sendSlotLoginInput = (slotId, payload = {}) =>
-    requestJson(`/api/admin/slots/${encodeURIComponent(String(slotId ?? ""))}/login/input`, {
+  const sendSlotLoginInput = (slotId, payload = {}, opts = {}) => {
+    const nodeId = String(opts?.nodeId ?? "").trim();
+    return requestJson(`${buildSlotLoginBasePath(slotId, nodeId)}/input`, {
       method: "POST",
       body: payload,
       context: "mutation",
     });
+  };
 
-  const openSlotLoginStream = (slotId, streamOpts = {}) =>
-    openSseStream(`/api/admin/slots/${encodeURIComponent(String(slotId ?? ""))}/login/stream`, {
+  const getSlotLoginStatus = (slotId, { nodeId = "" } = {}) =>
+    requestJson(`${buildSlotLoginBasePath(slotId, nodeId)}/status`);
+
+  const openSlotLoginStream = (slotId, streamOpts = {}) => {
+    const { nodeId = "", ...restOpts } = streamOpts || {};
+    return openSseStream(`${buildSlotLoginBasePath(slotId, nodeId)}/stream`, {
       allowReconnect: true,
-      ...streamOpts,
+      ...restOpts,
       method: "GET",
     });
+  };
+
+  // ===== 多机集群管理接口（Master 从节点管理 + Slave 连接密钥管理） =====
+  const listClusterKeys = () => requestJson("/api/admin/cluster/keys");
+  const createClusterKey = (payload = {}) =>
+    requestJson("/api/admin/cluster/keys", { method: "POST", body: payload, context: "mutation" });
+  const updateClusterKey = (id, patch = {}) =>
+    requestJson(`/api/admin/cluster/keys/${encodeURIComponent(String(id ?? ""))}`, {
+      method: "PATCH",
+      body: patch,
+      context: "mutation",
+    });
+  const deleteClusterKey = (id) =>
+    requestJson(`/api/admin/cluster/keys/${encodeURIComponent(String(id ?? ""))}`, {
+      method: "DELETE",
+      context: "mutation",
+    });
+
+  const listClusterNodes = () => requestJson("/api/admin/cluster/nodes");
+  const testClusterNode = (payload = {}) =>
+    requestJson("/api/admin/cluster/nodes/test", { method: "POST", body: payload });
+  const createClusterNode = (payload = {}) =>
+    requestJson("/api/admin/cluster/nodes", { method: "POST", body: payload, context: "mutation" });
+  const updateClusterNode = (id, patch = {}) =>
+    requestJson(`/api/admin/cluster/nodes/${encodeURIComponent(String(id ?? ""))}`, {
+      method: "PATCH",
+      body: patch,
+      context: "mutation",
+    });
+  const deleteClusterNode = (id) =>
+    requestJson(`/api/admin/cluster/nodes/${encodeURIComponent(String(id ?? ""))}`, {
+      method: "DELETE",
+      context: "mutation",
+    });
+  const syncClusterNode = (id) =>
+    requestJson(`/api/admin/cluster/nodes/${encodeURIComponent(String(id ?? ""))}/sync`, {
+      method: "POST",
+      body: {},
+      context: "mutation",
+    });
+  const createRemoteNodeSlot = (nodeId, payload = {}) =>
+    requestJson(`/api/admin/cluster/nodes/${encodeURIComponent(String(nodeId ?? ""))}/slots`, {
+      method: "POST",
+      body: payload,
+      context: "mutation",
+    });
+  const resetRemoteNodeSlot = (nodeId, slotId) =>
+    requestJson(
+      `/api/admin/cluster/nodes/${encodeURIComponent(String(nodeId ?? ""))}/slots/${encodeURIComponent(String(slotId ?? ""))}/reset`,
+      { method: "POST", body: {}, context: "mutation" },
+    );
+  const deleteRemoteNodeSlot = (nodeId, slotId) =>
+    requestJson(
+      `/api/admin/cluster/nodes/${encodeURIComponent(String(nodeId ?? ""))}/slots/${encodeURIComponent(String(slotId ?? ""))}`,
+      { method: "DELETE", context: "mutation" },
+    );
 
   const getAdminRelayConfig = () => requestJson("/api/admin/relay/config");
 
@@ -2208,7 +2282,21 @@ export function createApiClient({
     startSlotLogin,
     stopSlotLogin,
     sendSlotLoginInput,
+    getSlotLoginStatus,
     openSlotLoginStream,
+    listClusterKeys,
+    createClusterKey,
+    updateClusterKey,
+    deleteClusterKey,
+    listClusterNodes,
+    testClusterNode,
+    createClusterNode,
+    updateClusterNode,
+    deleteClusterNode,
+    syncClusterNode,
+    createRemoteNodeSlot,
+    resetRemoteNodeSlot,
+    deleteRemoteNodeSlot,
     getAdminRelayConfig,
     updateAdminRelayConfig,
     rotateAdminRelaySecret,

@@ -26,9 +26,9 @@ import {
 
 export const DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const MAX_UPLOAD_RESPONSE_BYTES = 64 * 1024; // 64 KiB cap for tiny Google uploadPath response
-export const MAX_STAGED_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB per-file in-memory staging cap (zero disk writes)
-export const MAX_STAGED_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB total in-memory staging cap across all users
-export const STAGED_FILE_TTL_MS = 10 * 60 * 1000; // 10 min ephemeral RAM TTL
+export const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024; // 50 MiB per-file in-memory staging cap (zero disk writes)
+export const MAX_STAGED_TOTAL_BYTES = 160 * 1024 * 1024; // 160 MiB total in-memory staging cap across all users
+export const STAGED_FILE_TTL_MS = 20 * 60 * 1000; // 20 min ephemeral RAM TTL
 
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -730,6 +730,79 @@ export function createUploadStreamRelay({
 
       if (controller.signal.aborted) {
         throw createAbortError(controller.signal.reason);
+      }
+
+      // Native Desktop Chrome + X11 mode: stage directly in RAM (zero disk writes, zero old Google resumable upload RPC!)
+      // so the real Chrome browser uploads the file authentically via OS X11 clipboard/filechooser with zero BotGuard risk.
+      const preferDirectBrowserStaging =
+        process.env.CHROME_NATIVE_X11 === "1" &&
+        initUpload === initGoogleResumableUpload &&
+        streamPut === pipeStreamToGoogleResumablePut &&
+        size > 0 &&
+        size <= MAX_STAGED_FILE_BYTES;
+
+      if (preferDirectBrowserStaging) {
+        const chunks = [];
+        let received = 0;
+        await new Promise((resolve, reject) => {
+          const onAbort = () => reject(createAbortError(controller.signal.reason || "UPLOAD_CANCELLED"));
+          if (controller.signal.aborted) {
+            onAbort();
+            return;
+          }
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+          const cleanup = () => {
+            controller.signal.removeEventListener("abort", onAbort);
+            req.off("data", onData);
+            req.off("end", onEnd);
+            req.off("error", onErr);
+          };
+          const onData = (chunk) => {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            received += buf.length;
+            if (received > MAX_STAGED_FILE_BYTES) {
+              cleanup();
+              reject(createRelayError(400, "UNSUPPORTED_FILE", "上传文件体积超出限制"));
+              return;
+            }
+            chunks.push(buf);
+          };
+          const onEnd = () => {
+            cleanup();
+            resolve();
+          };
+          const onErr = (err) => {
+            cleanup();
+            reject(err);
+          };
+          req.on("data", onData);
+          req.once("end", onEnd);
+          req.once("error", onErr);
+        });
+
+        if (controller.signal.aborted) {
+          throw createAbortError(controller.signal.reason);
+        }
+        const finalBuf = Buffer.concat(chunks, received);
+        if (finalBuf.length === 0) {
+          throw createRelayError(400, "UNSUPPORTED_FILE", "上传文件内容为空");
+        }
+        storeStagedFile({
+          uploadId,
+          userId,
+          name: filename,
+          mimeType,
+          buffer: finalBuf,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          uploadId,
+          uploadPath: `staged://${uploadId}`,
+          name: filename,
+          mimeType,
+          size: finalBuf.length,
+        });
+        return;
       }
 
       const initResult = await initUpload({

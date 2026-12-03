@@ -26,7 +26,7 @@ import {
   normalizeRpcTools,
   normalizeThinkingLevel,
 } from "./stream-rpc-parser.mjs";
-import { x11SubmitPromptOnPage } from "./x11-native-input.mjs";
+import { x11SubmitPromptOnPage, x11AttachFilesOnPage } from "./x11-native-input.mjs";
 
 /**
  * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
@@ -2635,6 +2635,10 @@ export async function streamChatMessage(runtime, params = {}, emit) {
   const initialCid = normalizeCid(cid);
   const cleanGemId = gemId ? String(gemId).trim() : "";
   const isTemporary = Boolean(temporary) || Boolean(initialCid && runtime?.isTempSession?.(initialCid));
+  const hasStagedOnlyUploads = normalizedUploads.some((u) => String(u.uploadPath || "").startsWith("staged://"));
+  if (hasStagedOnlyUploads && validStagedFiles.length < normalizedUploads.length) {
+    throw createRelayError(400, "UNSUPPORTED_FILE", "附件临时缓存已失效，请重新添加附件后再发送");
+  }
   const canUsePageNativeAttach =
     normalizedUploads.length > 0 &&
     validStagedFiles.length === normalizedUploads.length &&
@@ -2906,7 +2910,15 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               stage: "streaming",
               message: "正在上传附件至 Gemini…",
             });
-            await attachFilesOnPage(page, validStagedFiles, controller.signal);
+            if (nativeX11Display) {
+              await x11AttachFilesOnPage(page, validStagedFiles, {
+                display: nativeX11Display,
+                withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
+                signal: controller.signal,
+              });
+            } else {
+              await attachFilesOnPage(page, validStagedFiles, controller.signal);
+            }
           }
 
           // When continuing an existing conversation (initialCid), guarantee existing <model-response> turns

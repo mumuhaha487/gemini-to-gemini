@@ -1849,9 +1849,13 @@ export class GeminiSlotRuntime {
           });
 
           const nativeProxyArg = !direct && proxy?.server ? proxy.server : "";
+          const needNoSandbox =
+            process.env.CHROME_NO_SANDBOX === "1" ||
+            (process.env.CHROME_NO_SANDBOX !== "0" && fs.existsSync("/.dockerenv"));
 
           const chromeArgs = [
             `--user-data-dir=${this.profileDir}`,
+            ...(needNoSandbox ? ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"] : []),
             ...(nativeProxyArg ? [`--proxy-server=${nativeProxyArg}`] : []),
             ...(nativeProxyArg && resolverRule ? [resolverRule] : []),
             "--no-first-run",

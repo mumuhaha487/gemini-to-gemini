@@ -85,25 +85,32 @@ export function parseRemoteLoginHash(hash = "") {
   if (!VALID_SLOT_ID_RE.test(slotId)) return null;
 
   let slotName = "";
+  let nodeId = "";
   if (match[2]) {
     try {
       const params = new URLSearchParams(match[2]);
       slotName = String(params.get("name") || "").trim();
+      nodeId = String(params.get("nodeId") || "").trim();
     } catch {
       slotName = "";
+      nodeId = "";
     }
   }
-  return { slotId, slotName };
+  return nodeId ? { slotId, slotName, nodeId } : { slotId, slotName };
 }
 
-export function buildRemoteLoginHash(slotId, slotName = "") {
+export function buildRemoteLoginHash(slotId, slotName = "", nodeId = "") {
   const id = String(slotId ?? "").trim();
   if (!VALID_SLOT_ID_RE.test(id)) {
     throw new RangeError("无效的槽位标识");
   }
   const base = `${REMOTE_LOGIN_HASH_PREFIX}${encodeURIComponent(id)}`;
   const cleanName = String(slotName ?? "").trim();
-  return cleanName ? `${base}?name=${encodeURIComponent(cleanName)}` : base;
+  const cleanNode = String(nodeId ?? "").trim();
+  const parts = [];
+  if (cleanName) parts.push(`name=${encodeURIComponent(cleanName)}`);
+  if (cleanNode) parts.push(`nodeId=${encodeURIComponent(cleanNode)}`);
+  return parts.length > 0 ? `${base}?${parts.join("&")}` : base;
 }
 
 export function computeLoginContainedRect(rect, viewport = REMOTE_LOGIN_VIEWPORT) {
@@ -243,6 +250,7 @@ export function createRemoteLoginView({
   container = null,
   slotId = "",
   slotName = "",
+  nodeId = "",
   baseUrl = "",
   store = appStore,
   overlays = overlayManager,
@@ -265,6 +273,7 @@ export function createRemoteLoginView({
   let mountContainer = container;
   let activeSlotId = String(slotId ?? "").trim();
   let activeSlotName = String(slotName ?? "").trim();
+  let activeNodeId = String(nodeId ?? "").trim();
   let mounted = false;
   let destroyed = false;
   let authorized = false;
@@ -377,6 +386,9 @@ export function createRemoteLoginView({
 
   function resolveStopUrl() {
     const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
+    if (activeNodeId) {
+      return `${cleanBase}/api/admin/cluster/nodes/${encodeURIComponent(activeNodeId)}/slots/${encodeURIComponent(activeSlotId)}/login/stop`;
+    }
     return `${cleanBase}/api/admin/slots/${encodeURIComponent(activeSlotId)}/login/stop`;
   }
 
@@ -423,6 +435,7 @@ export function createRemoteLoginView({
       type: "slot_login_complete",
       slotId: activeSlotId,
       slotName: activeSlotName,
+      ...(activeNodeId ? { nodeId: activeNodeId } : {}),
       sessionId: payload?.sessionId ?? sessionId,
       health: payload?.health ?? null,
     };
@@ -595,6 +608,7 @@ export function createRemoteLoginView({
     notifyStateChange();
 
     streamHandle = api.openSlotLoginStream(activeSlotId, {
+      ...(activeNodeId ? { nodeId: activeNodeId } : {}),
       allowReconnect: true,
       maxReconnectAttempts,
       reconnectBaseDelayMs,
@@ -678,7 +692,9 @@ export function createRemoteLoginView({
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        const res = await api.startSlotLogin(activeSlotId, { openRemoteBrowser: true });
+        const res = activeNodeId
+          ? await api.startSlotLogin(activeSlotId, { openRemoteBrowser: true }, { nodeId: activeNodeId })
+          : await api.startSlotLogin(activeSlotId, { openRemoteBrowser: true });
         if (destroyed || !authorized) {
           startInFlight = false;
           return { ok: false };
@@ -755,7 +771,9 @@ export function createRemoteLoginView({
     }
 
     try {
-      const res = await api.stopSlotLogin(activeSlotId, { useBeacon: false });
+      const res = activeNodeId
+        ? await api.stopSlotLogin(activeSlotId, { useBeacon: false, nodeId: activeNodeId })
+        : await api.stopSlotLogin(activeSlotId, { useBeacon: false });
       render();
       notifyStateChange();
       if (typeof onStop === "function") {
@@ -780,12 +798,15 @@ export function createRemoteLoginView({
       return { ok: false };
     }
     try {
+      const statusUrl = activeNodeId
+        ? `/api/admin/cluster/nodes/${encodeURIComponent(activeNodeId)}/slots/${encodeURIComponent(activeSlotId)}/login/status`
+        : `/api/admin/slots/${encodeURIComponent(activeSlotId)}/login/status`;
       const res =
         typeof api.getSlotLoginStatus === "function"
-          ? await api.getSlotLoginStatus(activeSlotId)
-          : await api.requestJson(
-              `/api/admin/slots/${encodeURIComponent(activeSlotId)}/login/status`,
-            );
+          ? activeNodeId
+            ? await api.getSlotLoginStatus(activeSlotId, { nodeId: activeNodeId })
+            : await api.getSlotLoginStatus(activeSlotId)
+          : await api.requestJson(statusUrl);
       if (destroyed || !authorized) return { ok: false };
       if (res?.state === "signed_in") {
         handleSignedIn(res);
@@ -813,7 +834,11 @@ export function createRemoteLoginView({
         }
         const entry = inputQueue.shift();
         try {
-          await api.sendSlotLoginInput(activeSlotId, entry.payload);
+          if (activeNodeId) {
+            await api.sendSlotLoginInput(activeSlotId, entry.payload, { nodeId: activeNodeId });
+          } else {
+            await api.sendSlotLoginInput(activeSlotId, entry.payload);
+          }
           entry.resolve({ sent: true });
         } catch (err) {
           const isNotFound =

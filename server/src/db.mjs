@@ -13,13 +13,17 @@ const SLOTS_DIR = path.join(DATA_DIR, "slots");
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(SLOTS_DIR, { recursive: true });
 
+export const NODE_TYPE = String(process.env.NODE_TYPE || "master").trim().toLowerCase() === "slave"
+  ? "slave"
+  : "master";
+
 export const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA journal_mode = WAL;");
 db.exec("PRAGMA foreign_keys = ON;");
 
 // STRICT ZERO-BUSINESS-DATA SCHEMA (Red Line 3):
-// Only accounts, system/proxy/relay config, Gemini slot metadata, web-user <-> slot bindings,
-// and lightweight per-user conversation ID ownership (slot_id + cid + user_id ONLY; ZERO chat text/markdown/files).
+// Only accounts, system/proxy/relay config, Gemini slot metadata, cluster keys/nodes,
+// web-user <-> slot bindings, and lightweight per-user conversation ID ownership.
 db.exec(`
   CREATE TABLE IF NOT EXISTS system_config (
     key TEXT PRIMARY KEY,
@@ -44,6 +48,8 @@ db.exec(`
     role TEXT NOT NULL DEFAULT 'user',
     enabled INTEGER NOT NULL DEFAULT 1,
     slot_id TEXT NULL REFERENCES gemini_slots(id) ON DELETE SET NULL,
+    remote_node_id TEXT NOT NULL DEFAULT '',
+    remote_slot_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -57,7 +63,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS user_conversations (
     slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
     cid TEXT NOT NULL,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (slot_id, cid)
@@ -65,7 +71,74 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_user_conversations_user_slot
     ON user_conversations(user_id, slot_id, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS cluster_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_prefix TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS cluster_nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    protocol TEXT NOT NULL DEFAULT 'http',
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 18848,
+    base_url TEXT NOT NULL,
+    api_key TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    latency_ms INTEGER NULL,
+    last_seen_at TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    remote_slots_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
+
+// Safe additive migration for existing control.db databases
+{
+  const userCols = new Set(db.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
+  if (!userCols.has("remote_node_id")) {
+    db.exec("ALTER TABLE users ADD COLUMN remote_node_id TEXT NOT NULL DEFAULT '';");
+  }
+  if (!userCols.has("remote_slot_id")) {
+    db.exec("ALTER TABLE users ADD COLUMN remote_slot_id TEXT NOT NULL DEFAULT '';");
+  }
+  // On slave nodes, user_conversations stores Master userIds (which don't exist in Slave's local users table).
+  // Rebuild user_conversations without FOREIGN KEY(user_id) if an existing Slave DB had the old FK constraint.
+  try {
+    const fks = db.prepare("PRAGMA foreign_key_list(user_conversations)").all();
+    const hasUserFk = fks.some((fk) => String(fk?.table || "").toLowerCase() === "users");
+    if (hasUserFk) {
+      db.exec(`
+        PRAGMA foreign_keys = OFF;
+        CREATE TABLE IF NOT EXISTS user_conversations_new (
+          slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
+          cid TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (slot_id, cid)
+        );
+        INSERT OR IGNORE INTO user_conversations_new(slot_id, cid, user_id, created_at, updated_at)
+          SELECT slot_id, cid, user_id, created_at, updated_at FROM user_conversations;
+        DROP TABLE user_conversations;
+        ALTER TABLE user_conversations_new RENAME TO user_conversations;
+        CREATE INDEX IF NOT EXISTS idx_user_conversations_user_slot
+          ON user_conversations(user_id, slot_id, updated_at DESC);
+        PRAGMA foreign_keys = ON;
+      `);
+    }
+  } catch {
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+}
 
 export function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -143,6 +216,20 @@ function seedDefaults() {
       "INSERT INTO gemini_slots(id, name, description, enabled, proxy_override, profile_dir, created_at, updated_at) VALUES (?, ?, ?, 1, '', ?, ?, ?)"
     ).run(slotId, "Gemini-Slot-1", "默认 Gemini 浏览器会话槽位 #1", profileDir, now, now);
     db.prepare("UPDATE users SET slot_id = ? WHERE role = 'admin' AND slot_id IS NULL").run(slotId);
+  }
+
+  // Optional Slave node pre-seeded connection key for zero-click Docker Compose cluster deployments
+  const envSlaveKey = String(process.env.SLAVE_INIT_KEY || "").trim();
+  if (NODE_TYPE === "slave" && envSlaveKey && envSlaveKey.length >= 12) {
+    const keyCount = db.prepare("SELECT COUNT(*) as c FROM cluster_keys").get().c;
+    if (keyCount === 0) {
+      const keyHash = crypto.createHash("sha256").update(envSlaveKey).digest("hex");
+      const prefix = envSlaveKey.length > 12 ? `${envSlaveKey.slice(0, 10)}...` : `${envSlaveKey.slice(0, 4)}...`;
+      db.prepare(
+        "INSERT INTO cluster_keys(id, name, key_hash, key_prefix, enabled, created_at, last_used_at) VALUES (?, ?, ?, ?, 1, ?, '')"
+      ).run("ck-" + crypto.randomBytes(4).toString("hex"), "环境变量初始化密钥", keyHash, prefix, now);
+      console.log(`[DB Bootstrap] Seeded initial Slave cluster connection key from SLAVE_INIT_KEY (${prefix}).`);
+    }
   }
 }
 

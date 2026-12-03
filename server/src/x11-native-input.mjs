@@ -131,6 +131,230 @@ async function writeX11Clipboard(display, text) {
   }
 }
 
+async function writeX11ClipboardBinary(display, buffer, mimeType = "image/png") {
+  const safeMime = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i.test(String(mimeType || "").trim())
+    ? String(mimeType).trim().toLowerCase()
+    : "image/png";
+  const ext = safeMime.includes("jpeg") || safeMime.includes("jpg")
+    ? "jpg"
+    : safeMime.includes("webp")
+      ? "webp"
+      : safeMime.includes("gif")
+        ? "gif"
+        : "png";
+  const tmpFile = path.join(resolveClipTmpDir(), `gem-x11-bin-${crypto.randomBytes(6).toString("hex")}.${ext}`);
+  fs.writeFileSync(tmpFile, buffer);
+  try {
+    await runExecFile(
+      "sh",
+      ["-c", 'DISPLAY="$1" xclip -selection clipboard -t "$2" -i "$3" >/dev/null 2>&1', "--", display, safeMime, tmpFile],
+      { timeout: 6000 }
+    );
+  } finally {
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch {}
+  }
+}
+
+const PASTEABLE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
+
+/**
+ * Attaches files to Gemini's composer using 100% genuine OS X11 input (zero JS .click() / CDP click):
+ * - Images (PNG/JPEG/WebP/GIF): genuine OS clipboard image paste (xclip -t image/* + xdotool ctrl+v)
+ * - Other files (PDF/DOCX/ZIP/code/audio/video): genuine OS X11 click on '+' -> 'Upload files' + filechooser
+ * Waits until Gemini's upload progress spinners completely settle (spinners === 0) before returning!
+ */
+export async function x11AttachFilesOnPage(
+  page,
+  stagedFiles = [],
+  { display = ":77", withLock = null, signal = null } = {}
+) {
+  if (!page || !display || !Array.isArray(stagedFiles) || stagedFiles.length === 0) {
+    return { ok: true, count: 0 };
+  }
+  const filePayloads = stagedFiles
+    .filter((f) => f && Buffer.isBuffer(f.buffer) && f.buffer.length > 0)
+    .map((f) => ({
+      name: String(f.name || "upload.bin"),
+      mimeType: String(f.mimeType || "application/octet-stream").trim().toLowerCase(),
+      buffer: f.buffer,
+    }));
+  if (filePayloads.length === 0) {
+    return { ok: true, count: 0 };
+  }
+
+  const readUploadState = () =>
+    page
+      .evaluate(() => {
+        const area =
+          document.querySelector("input-area-v2, .input-area-container, form") ||
+          document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
+          document;
+        const previews = area.querySelectorAll(
+          'uploader-file-preview, xap-deferred-image-loader, .file-preview, .file-preview-container, [data-test-id*="file-preview"], button[aria-label*="Remove file" i], button[aria-label*="Remove image" i], button[aria-label*="移除"]'
+        ).length;
+        const previewImgs = Array.from(
+          area.querySelectorAll(
+            'uploader-file-preview img, .file-preview img, .file-preview-container img, [data-test-id*="file-preview"] img, input-area-v2 img[src^="blob:"], input-area-v2 img[src^="data:"], input-area-v2 img[src^="https://"]'
+          )
+        );
+        const readyImgs = previewImgs.filter((im) => im.complete && (im.naturalWidth || 0) > 0).length;
+        const spinners = Array.from(
+          area.querySelectorAll(
+            'mat-progress-spinner, mat-spinner, [role="progressbar"], .loading-indicator, .uploading'
+          )
+        ).filter((el) => {
+          const st = window.getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          return st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
+        }).length;
+        return {
+          previewCount: previews + previewImgs.length,
+          readyImgs,
+          spinners,
+        };
+      })
+      .catch(() => ({ previewCount: 0, readyImgs: 0, spinners: 0 }));
+
+  const waitForAttachmentSettle = async (beforeCount, expectImg = false) => {
+    // Allow Gemini Angular UI time to mount upload spinner before checking spinners === 0
+    await sleep(900, signal);
+    const deadline = Date.now() + 28_000;
+    let seenPreview = false;
+    let stableTicks = 0;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        const err = new Error(String(signal.reason || "ABORTED"));
+        err.name = "AbortError";
+        throw err;
+      }
+      const st = await readUploadState();
+      if (st.previewCount > beforeCount) {
+        seenPreview = true;
+      }
+      const imgOk = !expectImg || st.readyImgs > 0;
+      if (seenPreview && st.spinners === 0 && imgOk) {
+        stableTicks += 1;
+        if (stableTicks >= 3) {
+          await sleep(400, signal);
+          return true;
+        }
+      } else {
+        stableTicks = 0;
+      }
+      await sleep(250, signal);
+    }
+    return seenPreview;
+  };
+
+  const imageFiles = filePayloads.filter((f) => PASTEABLE_IMAGE_MIMES.has(f.mimeType));
+  const otherFiles = filePayloads.filter((f) => !PASTEABLE_IMAGE_MIMES.has(f.mimeType));
+
+  const run = async () => {
+    if (typeof page.bringToFront === "function") {
+      await page.bringToFront().catch(() => {});
+      await sleep(220, signal);
+    }
+    await dismissOverlayIfOpen(page, display, signal);
+
+    let cursor = { x: 240, y: 260 };
+    const editorSel =
+      'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea';
+
+    // 1. Attach images via 100% genuine OS X11 clipboard Ctrl+V (zero JS/CDP clicks -> BotGuard-clean!)
+    for (const img of imageFiles) {
+      const before = await readUploadState();
+      const edPt = await queryScreenPoint(page, editorSel);
+      if (!edPt) {
+        throw new Error("未找到 Gemini 文本输入区域以粘贴图片");
+      }
+      await smoothMouseMove(display, cursor.x, cursor.y, edPt.x, edPt.y, { steps: 5, signal });
+      cursor = { x: edPt.x, y: edPt.y };
+      await sleep(100, signal);
+      await xdo(display, ["click", "1"], signal);
+      await sleep(140, signal);
+
+      const clipMime = img.mimeType === "image/jpg" ? "image/jpeg" : img.mimeType;
+      await writeX11ClipboardBinary(display, img.buffer, clipMime);
+      await sleep(120, signal);
+      await xdo(display, ["key", "--clearmodifiers", "ctrl+v"], signal);
+
+      const ok = await waitForAttachmentSettle(before.previewCount, true);
+      if (!ok) {
+        // Fallback: route this image through OS X11 '+' -> 'Upload files' filechooser below
+        otherFiles.push(img);
+      }
+    }
+
+    // 2. Attach non-image files (or fallback images) via genuine OS X11 '+' -> 'Upload files' click + filechooser
+    if (otherFiles.length > 0) {
+      const before = await readUploadState();
+      let attachedOther = false;
+      const plusPt = await queryScreenPoint(
+        page,
+        'button[aria-label="Upload & tools"], button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], button[aria-label*="添加"], button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
+      );
+      if (plusPt && typeof page.waitForEvent === "function") {
+        await smoothMouseMove(display, cursor.x, cursor.y, plusPt.x, plusPt.y, { steps: 5, signal });
+        cursor = { x: plusPt.x, y: plusPt.y };
+        await sleep(100, signal);
+        await xdo(display, ["click", "1"], signal);
+        await sleep(450, signal);
+
+        const overlaySel =
+          '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container .mat-mdc-menu-item, .cdk-overlay-container button';
+        let uploadPt = null;
+        for (let i = 0; i < 6; i += 1) {
+          uploadPt = await queryScreenPointByRegex(
+            page,
+            overlaySel,
+            "(?:upload\\s+files?|upload\\s+image|from\\s+device|上传文件|上传图片)"
+          );
+          if (uploadPt) break;
+          await sleep(120, signal);
+        }
+
+        if (uploadPt) {
+          await smoothMouseMove(display, cursor.x, cursor.y, uploadPt.x, uploadPt.y, { steps: 5, signal });
+          cursor = { x: uploadPt.x, y: uploadPt.y };
+          await sleep(90, signal);
+          try {
+            const chooserPromise = page.waitForEvent("filechooser", { timeout: 6000 });
+            await xdo(display, ["click", "1"], signal);
+            const chooser = await chooserPromise;
+            await chooser.setFiles(otherFiles);
+            attachedOther = true;
+          } catch {}
+        }
+      }
+
+      if (!attachedOther && typeof page.locator === "function") {
+        const inputLoc = page.locator('input[type="file"]').first();
+        if ((await inputLoc.count().catch(() => 0)) > 0) {
+          await inputLoc.setInputFiles(otherFiles);
+          attachedOther = true;
+        }
+      }
+
+      await dismissOverlayIfOpen(page, display, signal);
+
+      if (!attachedOther) {
+        throw new Error("未能通过原生 X11 触发上游文件上传选择器");
+      }
+
+      await waitForAttachmentSettle(
+        before.previewCount,
+        otherFiles.some((f) => /^image\//i.test(f.mimeType))
+      );
+    }
+
+    return { ok: true, count: filePayloads.length };
+  };
+
+  return typeof withLock === "function" ? await withLock(run, { signal }) : await run();
+}
+
 async function queryScreenPoint(page, selector, { textFilter = "", index = 0 } = {}) {
   return await page
     .evaluate(

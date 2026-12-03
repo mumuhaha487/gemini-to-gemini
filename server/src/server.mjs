@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import express from "express";
-import { db, getConfig, setConfig, verifyPassword } from "./db.mjs";
+import { db, NODE_TYPE, getConfig, setConfig, verifyPassword } from "./db.mjs";
 import { waitForProxyReady, testProxyUpstream, normalizeProxyUrl, maskProxyUrl } from "./proxy-net.mjs";
 import {
   DEFAULT_LOCAL_PROXY_URL,
@@ -17,6 +17,15 @@ import { slotPool } from "./slot-pool.mjs";
 import { SlotLoginManager } from "./slot-login-wizard.mjs";
 import { createWorkspaceRouter } from "./workspace-routes.mjs";
 import { createAdminRouter } from "./admin-routes.mjs";
+import {
+  CLUSTER_KEY_HEADER,
+  CLUSTER_SLOT_ID_HEADER,
+  CLUSTER_USER_ID_HEADER,
+  CLUSTER_USER_ROLE_HEADER,
+  createClusterManager,
+  formatCompositeSlotTarget,
+  normalizeNodeType,
+} from "./cluster-manager.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -94,8 +103,23 @@ export function migrateRelayConfigToLocal10808() {
 
 export function createServerRuntime({
   webDistDir = process.env.WEB_DIST_DIR || path.resolve(__dirname, "../../web/dist"),
+  nodeType = NODE_TYPE,
+  dbInstance = db,
+  slotPoolInstance = slotPool,
+  loginManagerInstance = null,
+  workspaceRouterOverrides = null,
+  startClusterSync = true,
 } = {}) {
-  migrateRelayConfigToLocal10808();
+  const resolvedNodeType = normalizeNodeType(nodeType);
+  if (dbInstance === db) {
+    migrateRelayConfigToLocal10808();
+  }
+
+  const getCfg = (key, fallback = "") => {
+    if (dbInstance === db) return getConfig(key, fallback);
+    const row = dbInstance.prepare("SELECT value FROM system_config WHERE key = ?").get(String(key));
+    return row ? row.value : fallback;
+  };
 
   const loginFailures = new Map(); // key -> { count, resetAt }
 
@@ -104,7 +128,7 @@ export function createServerRuntime({
   let proxyProbeInFlight = null;
 
   function resolveDefaultProxy() {
-    return normalizeProxyUrl(getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL));
+    return normalizeProxyUrl(getCfg("default_proxy", DEFAULT_LOCAL_PROXY_URL));
   }
 
   async function refreshProxyHealth({ force = false } = {}) {
@@ -142,7 +166,7 @@ export function createServerRuntime({
   const cleanupTimer = setInterval(() => {
     const now = Date.now();
     try {
-      db.prepare("DELETE FROM web_sessions WHERE expires_at < ?").run(now);
+      dbInstance.prepare("DELETE FROM web_sessions WHERE expires_at < ?").run(now);
     } catch {}
     for (const [k, rec] of loginFailures.entries()) {
       if (!rec || rec.resetAt <= now) loginFailures.delete(k);
@@ -150,8 +174,20 @@ export function createServerRuntime({
   }, SESSION_CLEANUP_INTERVAL_MS);
   cleanupTimer.unref?.();
 
+  // --- Multi-Node Master / Slave Cluster Manager ---
+  const clusterManager = createClusterManager({
+    db: dbInstance,
+    nodeType: resolvedNodeType,
+  });
+  if (startClusterSync && resolvedNodeType === "master") {
+    clusterManager.startBackgroundSync();
+  }
+
   // --- Auth Middlewares ---
   function requireAuth(req, res, next) {
+    if (req.user && req.user._authVerified === true) {
+      return next();
+    }
     const token = getTokenFromReq(req);
     if (!token) {
       return res.status(401).json({
@@ -162,9 +198,9 @@ export function createServerRuntime({
     }
     let row = null;
     try {
-      row = db
+      row = dbInstance
         .prepare(
-          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, s.expires_at
+          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, s.expires_at
            FROM web_sessions s JOIN users u ON u.id = s.user_id
            WHERE s.token = ?`
         )
@@ -194,8 +230,11 @@ export function createServerRuntime({
       id: row.id,
       username: row.username,
       role: row.role,
-      slotId: row.slot_id,
+      slotId: row.slot_id || null,
+      remoteNodeId: String(row.remote_node_id || "").trim(),
+      remoteSlotId: String(row.remote_slot_id || "").trim(),
       token,
+      _authVerified: true,
     };
     next();
   }
@@ -211,37 +250,133 @@ export function createServerRuntime({
     next();
   }
 
+  function requireClusterKey(req, res, next) {
+    const rawKey = String(req.headers[CLUSTER_KEY_HEADER] || "").trim();
+    if (!rawKey) {
+      return res.status(401).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "缺少从节点连接密钥（X-Cluster-Key）",
+      });
+    }
+    const verified = clusterManager.verifyKey(rawKey);
+    if (!verified) {
+      return res.status(401).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "从节点连接密钥无效或已被停用",
+      });
+    }
+    req.clusterKey = verified;
+    next();
+  }
+
+  function workspaceRequireAuth(req, res, next) {
+    if (resolvedNodeType === "slave") {
+      const rawKey = String(req.headers[CLUSTER_KEY_HEADER] || "").trim();
+      if (!rawKey) {
+        return res.status(403).json({
+          ok: false,
+          code: "FORBIDDEN",
+          error: "当前节点运行在从节点（SLAVE）后台管理模式，不直接对外提供对话服务，请通过主节点访问",
+        });
+      }
+      const verified = clusterManager.verifyKey(rawKey);
+      if (!verified) {
+        return res.status(401).json({
+          ok: false,
+          code: "FORBIDDEN",
+          error: "从节点连接密钥无效或已被停用",
+        });
+      }
+      const clusterUserId = String(req.headers[CLUSTER_USER_ID_HEADER] || "").trim();
+      const clusterUserRole = String(req.headers[CLUSTER_USER_ROLE_HEADER] || "user").trim();
+      const clusterSlotId = String(req.headers[CLUSTER_SLOT_ID_HEADER] || "").trim();
+      if (!clusterUserId || !clusterSlotId) {
+        return res.status(400).json({
+          ok: false,
+          code: "FORBIDDEN",
+          error: "缺少集群转发用户或槽位上下文",
+        });
+      }
+      req.user = {
+        id: clusterUserId,
+        username: `cluster:${clusterUserId}`,
+        role: clusterUserRole === "admin" ? "admin" : "user",
+        slotId: clusterSlotId,
+        fromCluster: true,
+        _authVerified: true,
+      };
+      req.clusterKey = verified;
+      return next();
+    }
+    return requireAuth(req, res, next);
+  }
+
+  function masterRemoteSlotProxyMiddleware(req, res, next) {
+    if (resolvedNodeType !== "master") return next();
+    requireAuth(req, res, () => {
+      const rNodeId = String(req.user?.remoteNodeId || "").trim();
+      const rSlotId = String(req.user?.remoteSlotId || "").trim();
+      if (!rNodeId || !rSlotId) {
+        return next();
+      }
+      const node = clusterManager.getNodeById(rNodeId, { includeSecret: true });
+      if (!node || !node.enabled) {
+        return res.status(503).json({
+          ok: false,
+          code: "UPSTREAM_BUSY",
+          error: "当前账号绑定的从节点已被停用或删除，请联系管理员重新分配槽位",
+        });
+      }
+      clusterManager.proxyHttpRequestToSlave(req, res, {
+        node,
+        targetPath: req.originalUrl,
+        extraHeaders: {
+          [CLUSTER_USER_ID_HEADER]: req.user.id,
+          [CLUSTER_USER_ROLE_HEADER]: req.user.role,
+          [CLUSTER_SLOT_ID_HEADER]: rSlotId,
+        },
+      });
+    });
+  }
+
   // --- Module Assembly (Strictly Dependency-Injected) ---
   const mediaStreamRelay = createMediaStreamRelay({
-    getSlotContext: (sid) => slotPool.getSlotContext(sid),
+    getSlotContext: (sid) => slotPoolInstance.getSlotContext(sid),
     getDefaultProxyUrl: resolveDefaultProxy,
   });
 
   const uploadStreamRelay = createUploadStreamRelay({
-    getSlotContext: (sid) => slotPool.getSlotContext(sid),
+    getSlotContext: (sid) => slotPoolInstance.getSlotContext(sid),
     getDefaultProxyUrl: resolveDefaultProxy,
   });
 
-  const slotLoginManager = new SlotLoginManager({
-    db,
-    slotPool,
-    getProxyUrl: (_slotId, slotRow) =>
-      normalizeProxyUrl(slotRow?.proxy_override || getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL)),
-  });
+  const slotLoginManager =
+    loginManagerInstance ||
+    new SlotLoginManager({
+      db: dbInstance,
+      slotPool: slotPoolInstance,
+      getProxyUrl: (_slotId, slotRow) =>
+        normalizeProxyUrl(slotRow?.proxy_override || getCfg("default_proxy", DEFAULT_LOCAL_PROXY_URL)),
+    });
 
   const workspaceRouter = createWorkspaceRouter({
-    db,
-    slotPool,
-    requireAuth,
+    db: dbInstance,
+    slotPool: slotPoolInstance,
+    requireAuth: workspaceRequireAuth,
     mediaStreamRelay,
     uploadStreamRelay,
     sseHeartbeatIntervalMs: 4_000,
+    ...(workspaceRouterOverrides || {}),
   });
 
   const adminRouter = createAdminRouter({
-    db,
-    slotPool,
+    db: dbInstance,
+    slotPool: slotPoolInstance,
     loginManager: slotLoginManager,
+    clusterManager,
+    nodeType: resolvedNodeType,
     requireAuth,
     requireAdmin,
     uploadStreamRelay,
@@ -271,6 +406,8 @@ export function createServerRuntime({
       (req.method === "GET" || req.method === "POST") &&
       !req.path.startsWith("/api/gemini/media/") &&
       !req.path.startsWith("/api/gemini/upload/") &&
+      !req.path.startsWith("/api/cluster/v1/") &&
+      !req.path.startsWith("/api/admin/cluster/nodes/") &&
       !req.path.includes("/stream") &&
       !req.path.includes("/generated-file")
     ) {
@@ -309,6 +446,9 @@ export function createServerRuntime({
     res.json({
       ok: true,
       service: "gemini-native-relay-platform",
+      nodeType: resolvedNodeType,
+      isSlave: resolvedNodeType === "slave",
+      isMaster: resolvedNodeType === "master",
       storagePolicy: "zero-business-data-on-disk",
       proxy: maskProxyUrl(resolveDefaultProxy()),
       relayMode: RELAY_MODE_LOCAL_10808,
@@ -316,7 +456,84 @@ export function createServerRuntime({
     });
   });
 
-  // 2. Mount Workspace & Admin routers BEFORE global express.json({ limit: "2mb" }):
+  // 1b. Slave Internal Cluster Control API (/api/cluster/v1/*), authenticated strictly via X-Cluster-Key
+  if (resolvedNodeType === "slave") {
+    app.get("/api/cluster/v1/info", requireClusterKey, async (req, res) => {
+      try {
+        const dbRows = dbInstance.prepare("SELECT * FROM gemini_slots ORDER BY created_at ASC").all();
+        let rawStatuses = [];
+        if (typeof slotPoolInstance?.listSlotStatuses === "function") {
+          try {
+            rawStatuses = await slotPoolInstance.listSlotStatuses();
+          } catch {}
+        }
+        const statusById = new Map();
+        for (const st of Array.isArray(rawStatuses) ? rawStatuses : []) {
+          const sid = st?.slotId || st?.id;
+          if (sid) statusById.set(sid, st);
+        }
+        const defaultProxy = resolveDefaultProxy();
+        const slots = dbRows.map((row) => {
+          const rt = statusById.get(row.id) || {};
+          const googleSignedIn = Boolean(rt.googleSignedIn ?? rt.signedIn ?? rt.health?.googleSignedIn ?? false);
+          const online = Boolean(rt.online ?? rt.ready ?? rt.health?.online ?? false);
+          const account = rt.googleAccount || rt.health?.googleAccount || "";
+          const googleEmail = typeof account === "string" ? account : String(account?.email || "");
+          const googleDisplayName = typeof account === "object" && account ? String(account.name || account.displayName || "") : "";
+          return {
+            id: row.id,
+            slotId: row.id,
+            name: row.name,
+            description: row.description || "",
+            enabled: Boolean(row.enabled),
+            online,
+            googleSignedIn,
+            googleEmail,
+            googleDisplayName,
+            effectiveProxy: maskProxyUrl(normalizeProxyUrl(row.proxy_override || defaultProxy)),
+            busy: Boolean(rt.busy),
+            queueDepth: Math.max(0, Number(rt.queueDepth ?? rt.queued ?? 0) || 0),
+          };
+        });
+        res.json({
+          ok: true,
+          nodeType: "slave",
+          service: "gemini-native-relay-platform",
+          proxy: maskProxyUrl(defaultProxy),
+          proxyReachable: Boolean(proxyReachable),
+          slots,
+        });
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          code: "UPSTREAM_BUSY",
+          error: err?.message || "读取从节点槽位状态失败",
+        });
+      }
+    });
+
+    // Delegate Slave slot CRUD & remote login wizard directly to adminRouter under verified cluster key
+    app.use("/api/cluster/v1/slots", requireClusterKey, (req, res, next) => {
+      req.user = {
+        id: "cluster-master-admin",
+        username: "cluster-master",
+        role: "admin",
+        fromCluster: true,
+        _authVerified: true,
+      };
+      req.url = `/api/admin/slots${req.url === "/" ? "" : req.url}`;
+      return adminRouter(req, res, next);
+    });
+  }
+
+  // 2. Master Remote-Slot Transparent Zero-Buffering Proxy BEFORE workspaceRouter & express.json():
+  //    Intercepts /api/gemini/* for users bound to a Slave slot and streams JSON, SSE, binary uploads,
+  //    and Range/206 media directly to the target Slave node with X-Cluster-Key + user/slot isolation headers.
+  if (resolvedNodeType === "master") {
+    app.use("/api/gemini", masterRemoteSlotProxyMiddleware);
+  }
+
+  // 3. Mount Workspace & Admin routers BEFORE global express.json({ limit: "2mb" }):
   //    - workspaceRouter mounts M01 binary POST /api/gemini/upload/stream & lock-free media BEFORE its 2mb JSON parser
   //      and retires legacy /api/relay/* endpoints with 404 NOT_FOUND.
   //    - adminRouter mounts sendBeacon-compatible POST /api/admin/slots/:id/login/stop BEFORE its 2mb JSON parser
@@ -324,10 +541,10 @@ export function createServerRuntime({
   app.use(workspaceRouter);
   app.use(adminRouter);
 
-  // 3. Global JSON parser tightened to 2mb (for /api/auth/* and remaining JSON endpoints)
+  // 4. Global JSON parser tightened to 2mb (for /api/auth/* and remaining JSON endpoints)
   app.use(express.json({ limit: "2mb" }));
 
-  // 4. Auth Routes (preserving Cookie + Bearer auth, scrypt verification, and rate-limiting)
+  // 5. Auth Routes (preserving Cookie + Bearer auth, scrypt verification, and rate-limiting)
   app.post("/api/auth/login", (req, res) => {
     const { username, password } = req.body || {};
     if (!username || !password) {
@@ -346,7 +563,7 @@ export function createServerRuntime({
       });
     }
 
-    const user = db.prepare("SELECT * FROM users WHERE username = ?").get(uname);
+    const user = dbInstance.prepare("SELECT * FROM users WHERE username = ?").get(uname);
     if (!user || !verifyPassword(password, user.password_hash)) {
       const nextCount = rec && rec.resetAt > now ? rec.count + 1 : 1;
       loginFailures.set(rlKey, { count: nextCount, resetAt: now + LOGIN_RATE_WINDOW_MS });
@@ -364,9 +581,16 @@ export function createServerRuntime({
         error: "该账号已被管理员停用",
       });
     }
+    if (resolvedNodeType === "slave" && user.role !== "admin") {
+      return res.status(403).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "当前服务器为从节点（SLAVE）后台管理模式，仅允许管理员登录",
+      });
+    }
     const token = crypto.randomBytes(32).toString("hex");
     const expiresAt = now + 7 * 24 * 3600 * 1000;
-    db.prepare("INSERT INTO web_sessions(token, user_id, expires_at) VALUES (?, ?, ?)").run(
+    dbInstance.prepare("INSERT INTO web_sessions(token, user_id, expires_at) VALUES (?, ?, ?)").run(
       token,
       user.id,
       expiresAt
@@ -376,21 +600,29 @@ export function createServerRuntime({
       "Set-Cookie",
       `g_session=${token}; Path=/; HttpOnly; SameSite=Lax;${isHttps ? " Secure;" : ""} Max-Age=${7 * 24 * 3600}`
     );
+    const remoteNodeId = String(user.remote_node_id || "").trim();
+    const remoteSlotId = String(user.remote_slot_id || "").trim();
+    const effectiveSlotId =
+      formatCompositeSlotTarget({ slotId: user.slot_id || null, remoteNodeId, remoteSlotId }) || null;
     res.json({
       ok: true,
+      nodeType: resolvedNodeType,
       token,
       user: {
         id: user.id,
         username: user.username,
         role: user.role,
-        slotId: user.slot_id,
+        slotId: effectiveSlotId,
+        localSlotId: user.slot_id || null,
+        remoteNodeId,
+        remoteSlotId,
       },
     });
   });
 
   app.post("/api/auth/logout", requireAuth, (req, res) => {
     try {
-      db.prepare("DELETE FROM web_sessions WHERE token = ?").run(req.user.token);
+      dbInstance.prepare("DELETE FROM web_sessions WHERE token = ?").run(req.user.token);
     } catch {}
     const isHttps = isHttpsRequest(req);
     res.setHeader(
@@ -401,18 +633,53 @@ export function createServerRuntime({
   });
 
   app.get("/api/auth/me", requireAuth, (req, res) => {
-    const slot = req.user.slotId
-      ? db.prepare("SELECT id, name, description, enabled FROM gemini_slots WHERE id = ?").get(req.user.slotId)
-      : null;
+    const remoteNodeId = String(req.user.remoteNodeId || "").trim();
+    const remoteSlotId = String(req.user.remoteSlotId || "").trim();
+    const isRemote = Boolean(resolvedNodeType === "master" && remoteNodeId && remoteSlotId);
+
+    let slotName = null;
+    let slotEnabled = false;
+    let remoteNodeName = null;
+    if (isRemote) {
+      const node = clusterManager.getNodeById(remoteNodeId);
+      remoteNodeName = node?.name || remoteNodeId;
+      const remoteSlot = Array.isArray(node?.remoteSlots)
+        ? node.remoteSlots.find((s) => s.slotId === remoteSlotId) || null
+        : null;
+      slotName = remoteSlot?.name || remoteSlotId;
+      slotEnabled = Boolean(node?.enabled && (remoteSlot ? remoteSlot.enabled !== false : true));
+    } else if (req.user.slotId) {
+      const slot = dbInstance
+        .prepare("SELECT id, name, description, enabled FROM gemini_slots WHERE id = ?")
+        .get(req.user.slotId);
+      slotName = slot ? slot.name : null;
+      slotEnabled = slot ? Boolean(slot.enabled) : false;
+    }
+
+    const effectiveSlotId =
+      formatCompositeSlotTarget({
+        slotId: req.user.slotId || null,
+        remoteNodeId: isRemote ? remoteNodeId : "",
+        remoteSlotId: isRemote ? remoteSlotId : "",
+      }) || null;
+
     res.json({
       ok: true,
+      nodeType: resolvedNodeType,
+      isSlave: resolvedNodeType === "slave",
+      isMaster: resolvedNodeType === "master",
       user: {
         id: req.user.id,
         username: req.user.username,
         role: req.user.role,
-        slotId: req.user.slotId,
-        slotName: slot ? slot.name : null,
-        slotEnabled: slot ? Boolean(slot.enabled) : false,
+        slotId: effectiveSlotId,
+        localSlotId: req.user.slotId || null,
+        remoteNodeId: isRemote ? remoteNodeId : "",
+        remoteSlotId: isRemote ? remoteSlotId : "",
+        remoteNodeName,
+        isRemoteSlot: isRemote,
+        slotName,
+        slotEnabled,
       },
       relay: {
         provider: RELAY_PROVIDER_LOCAL_10808,
@@ -532,11 +799,14 @@ export function createServerRuntime({
 
   function stopBackgroundTimers() {
     clearInterval(cleanupTimer);
+    clusterManager.stopBackgroundSync();
   }
 
   return {
     app,
-    slotPool,
+    nodeType: resolvedNodeType,
+    clusterManager,
+    slotPool: slotPoolInstance,
     slotLoginManager,
     mediaStreamRelay,
     uploadStreamRelay,
@@ -582,7 +852,7 @@ export async function boot({
   const actualPort = typeof addr === "object" && addr ? addr.port : port;
   const displayHost = host.includes(":") ? `[${host}]` : host;
   console.log(
-    `[Server] Gemini Native Relay Platform listening on http://${displayHost}:${actualPort} (dual-stack IPv4+IPv6=${host === "::"}, relayMode=${RELAY_MODE_LOCAL_10808}, proxyReachable=${Boolean(bootProxyResult?.ok)})`
+    `[Server] Gemini Native Relay Platform listening on http://${displayHost}:${actualPort} (nodeType=${runtime.nodeType}, dual-stack IPv4+IPv6=${host === "::"}, relayMode=${RELAY_MODE_LOCAL_10808}, proxyReachable=${Boolean(bootProxyResult?.ok)})`
   );
 
   // Warm up enabled Gemini browser slots in background right after proxy guard completes

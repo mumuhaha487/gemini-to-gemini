@@ -21,6 +21,11 @@ import {
   rotateRelaySecret,
   updateRelayConfig,
 } from "./relay-provider.mjs";
+import {
+  formatCompositeSlotTarget,
+  normalizeNodeType,
+  parseCompositeSlotTarget,
+} from "./cluster-manager.mjs";
 
 const SERVICE_NAME = "gemini-native-relay-platform";
 const STORAGE_POLICY = "zero-business-data-on-disk";
@@ -145,7 +150,23 @@ function isUniqueConstraintError(err) {
   return /UNIQUE constraint failed/i.test(msg);
 }
 
-function formatUserRow(row) {
+function formatUserRow(row, { remoteNodeMap = null } = {}) {
+  const remoteNodeId = String(row.remote_node_id || "").trim();
+  const remoteSlotId = String(row.remote_slot_id || "").trim();
+  const isRemote = Boolean(remoteNodeId && remoteSlotId);
+  const remoteNode = isRemote && remoteNodeMap ? remoteNodeMap.get(remoteNodeId) || null : null;
+  const remoteSlot =
+    remoteNode && Array.isArray(remoteNode.remoteSlots)
+      ? remoteNode.remoteSlots.find((s) => s.slotId === remoteSlotId) || null
+      : null;
+  const nodeName = isRemote ? remoteNode?.name || remoteNodeId : null;
+  const effectiveSlotName = isRemote ? remoteSlot?.name || remoteSlotId : row.slot_name || null;
+  const effectiveSlotTarget = formatCompositeSlotTarget({
+    slotId: row.slot_id || null,
+    remoteNodeId,
+    remoteSlotId,
+  });
+
   return {
     id: row.id,
     username: row.username,
@@ -153,8 +174,16 @@ function formatUserRow(row) {
     enabled: Boolean(row.enabled),
     slot_id: row.slot_id || null,
     slotId: row.slot_id || null,
-    slot_name: row.slot_name || null,
-    slotName: row.slot_name || null,
+    slot_name: effectiveSlotName,
+    slotName: effectiveSlotName,
+    remote_node_id: remoteNodeId,
+    remoteNodeId,
+    remote_slot_id: remoteSlotId,
+    remoteSlotId,
+    node_name: nodeName,
+    nodeName,
+    isRemoteSlot: isRemote,
+    effectiveSlotTarget: effectiveSlotTarget || null,
     created_at: row.created_at,
     createdAt: row.created_at,
     updated_at: row.updated_at,
@@ -277,6 +306,8 @@ export function createAdminRouter({
   db,
   slotPool = null,
   loginManager = null,
+  clusterManager = null,
+  nodeType = "master",
   requireAuth = null,
   requireAdmin = null,
   uploadStreamRelay = null,
@@ -291,6 +322,32 @@ export function createAdminRouter({
   if (!dbHandle) {
     throw new TypeError("createAdminRouter requires an injected db handle");
   }
+  const resolvedNodeType = normalizeNodeType(nodeType || clusterManager?.nodeType || "master");
+
+  // Ensure users table has remote_node_id / remote_slot_id columns even on lightweight mock test DBs
+  try {
+    const userCols = new Set(dbHandle.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
+    if (userCols.size > 0) {
+      if (!userCols.has("remote_node_id")) {
+        dbHandle.exec("ALTER TABLE users ADD COLUMN remote_node_id TEXT NOT NULL DEFAULT ''");
+      }
+      if (!userCols.has("remote_slot_id")) {
+        dbHandle.exec("ALTER TABLE users ADD COLUMN remote_slot_id TEXT NOT NULL DEFAULT ''");
+      }
+    }
+  } catch {}
+
+  const buildRemoteNodeMap = () => {
+    const map = new Map();
+    if (clusterManager && typeof clusterManager.listNodes === "function") {
+      try {
+        for (const n of clusterManager.listNodes()) {
+          map.set(n.id, n);
+        }
+      } catch {}
+    }
+    return map;
+  };
 
   const configStore = createConfigStore(dbHandle);
   const resolvedCacheBaseDir = String(cacheBaseDir || "/dev/shm");
@@ -410,6 +467,9 @@ export function createAdminRouter({
   // 1. Always enforce no-store security headers & strict admin RBAC on every /api/admin/* path
   adminSubRouter.use(setAdminSecurityHeaders);
   adminSubRouter.use((req, res, next) => {
+    if (req.user?.fromCluster === true && req.user.role === "admin") {
+      return next();
+    }
     if (typeof requireAuth !== "function") {
       res.status(403).json({
         ok: false,
@@ -422,10 +482,15 @@ export function createAdminRouter({
   });
   adminSubRouter.use(enforceStrictAdminRole);
   if (typeof requireAdmin === "function") {
-    adminSubRouter.use(requireAdmin);
+    adminSubRouter.use((req, res, next) => {
+      if (req.user?.fromCluster === true && req.user.role === "admin") {
+        return next();
+      }
+      requireAdmin(req, res, next);
+    });
   }
 
-  // 2. Register sendBeacon-compatible stop endpoint BEFORE strict express.json() middleware
+  // 2. Register sendBeacon-compatible stop endpoints BEFORE strict express.json() middleware
   adminSubRouter.post("/slots/:id/login/stop", parseBeaconOrJsonBody, async (req, res) => {
     try {
       const slotId = assertValidSlotId(req.params.id);
@@ -440,6 +505,25 @@ export function createAdminRouter({
       res.json({ ok: true, ...result });
     } catch (err) {
       sendError(res, err, 400, "UPSTREAM_BUSY", "停止远程登录失败");
+    }
+  });
+
+  adminSubRouter.post("/cluster/nodes/:nodeId/slots/:slotId/login/stop", parseBeaconOrJsonBody, (req, res) => {
+    try {
+      if (resolvedNodeType !== "master" || !clusterManager) {
+        throw createRouteError(400, "FORBIDDEN", "仅主节点支持代理操作从节点远程登录");
+      }
+      const node = clusterManager.getNodeById(req.params.nodeId, { includeSecret: true });
+      if (!node) {
+        throw createRouteError(404, "NOT_FOUND", "从节点不存在");
+      }
+      const slotId = assertValidSlotId(req.params.slotId);
+      clusterManager.proxyHttpRequestToSlave(req, res, {
+        node,
+        targetPath: `/api/cluster/v1/slots/${encodeURIComponent(slotId)}/login/stop`,
+      });
+    } catch (err) {
+      sendError(res, err, 400, "UPSTREAM_BUSY", "停止从节点远程登录失败");
     }
   });
 
@@ -501,9 +585,35 @@ export function createAdminRouter({
       const activeUploads = resolveActiveUploadCount(poolOverview);
       const relay = buildSanitizedRelayConfig(null, { store: configStore });
 
+      let clusterSummary = { nodeType: resolvedNodeType };
+      if (clusterManager) {
+        if (resolvedNodeType === "slave") {
+          const keys = clusterManager.listKeys();
+          clusterSummary = {
+            nodeType: "slave",
+            keysCount: keys.length,
+            activeKeysCount: keys.filter((k) => k.enabled).length,
+          };
+        } else {
+          const nodes = clusterManager.listNodes();
+          const remoteSlots = clusterManager.listAllRemoteSlots();
+          clusterSummary = {
+            nodeType: "master",
+            nodesCount: nodes.length,
+            enabledNodesCount: nodes.filter((n) => n.enabled).length,
+            onlineNodesCount: nodes.filter((n) => n.enabled && n.status === "online").length,
+            remoteSlotsCount: remoteSlots.length,
+            nodes,
+          };
+        }
+      }
+
       res.json({
         ok: true,
         service: SERVICE_NAME,
+        nodeType: resolvedNodeType,
+        isSlave: resolvedNodeType === "slave",
+        isMaster: resolvedNodeType === "master",
         storagePolicy: STORAGE_POLICY,
         relayMode: RELAY_MODE_LOCAL_10808,
         proxy: {
@@ -527,6 +637,7 @@ export function createAdminRouter({
         signedInSlotsCount: slots.filter((s) => s.googleSignedIn).length,
         activeLoginsCount: slots.filter((s) => s.loginInProgress).length,
         slots,
+        cluster: clusterSummary,
         relay,
         checkedAt: new Date().toISOString(),
       });
@@ -618,18 +729,78 @@ export function createAdminRouter({
 
   // ================= USERS CRUD =================
 
+  const resolveAndValidateUserSlotBinding = (body, existingRow = null) => {
+    const hasSlotPatch =
+      body.slot_id !== undefined ||
+      body.slotId !== undefined ||
+      body.remote_node_id !== undefined ||
+      body.remoteNodeId !== undefined ||
+      body.remote_slot_id !== undefined ||
+      body.remoteSlotId !== undefined;
+
+    if (!hasSlotPatch && existingRow) {
+      return {
+        slotId: existingRow.slot_id || null,
+        remoteNodeId: String(existingRow.remote_node_id || ""),
+        remoteSlotId: String(existingRow.remote_slot_id || ""),
+      };
+    }
+
+    const rawSlotId = body.slot_id !== undefined ? body.slot_id : body.slotId;
+    const rawRemoteNodeId = body.remote_node_id !== undefined ? body.remote_node_id : body.remoteNodeId;
+    const rawRemoteSlotId = body.remote_slot_id !== undefined ? body.remote_slot_id : body.remoteSlotId;
+
+    const parsed = parseCompositeSlotTarget(rawSlotId, rawRemoteNodeId, rawRemoteSlotId);
+    if (parsed.isRemote) {
+      if (resolvedNodeType !== "master") {
+        throw createRouteError(400, "FORBIDDEN", "仅主节点支持将用户绑定到从节点槽位");
+      }
+      const node = clusterManager?.getNodeById?.(parsed.remoteNodeId) || null;
+      if (!node) {
+        throw createRouteError(400, "NOT_FOUND", "指定的从节点不存在");
+      }
+      if (!VALID_SLOT_ID_RE.test(parsed.remoteSlotId)) {
+        throw createRouteError(400, "FORBIDDEN", "指定的从节点槽位标识无效");
+      }
+      return {
+        slotId: null,
+        remoteNodeId: parsed.remoteNodeId,
+        remoteSlotId: parsed.remoteSlotId,
+      };
+    }
+
+    if (parsed.localSlotId) {
+      const slotExists = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(parsed.localSlotId);
+      if (!slotExists) {
+        throw createRouteError(400, "NOT_FOUND", "指定的 Gemini 槽位不存在");
+      }
+      return {
+        slotId: parsed.localSlotId,
+        remoteNodeId: "",
+        remoteSlotId: "",
+      };
+    }
+
+    return {
+      slotId: null,
+      remoteNodeId: "",
+      remoteSlotId: "",
+    };
+  };
+
   adminSubRouter.get("/users", (req, res) => {
     try {
+      const remoteNodeMap = buildRemoteNodeMap();
       const rows = dbHandle
         .prepare(
-          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.created_at, u.updated_at, s.name AS slot_name
+          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, u.created_at, u.updated_at, s.name AS slot_name
            FROM users u LEFT JOIN gemini_slots s ON s.id = u.slot_id
            ORDER BY u.created_at ASC`
         )
         .all();
       res.json({
         ok: true,
-        users: rows.map(formatUserRow),
+        users: rows.map((row) => formatUserRow(row, { remoteNodeMap })),
       });
     } catch (err) {
       sendError(res, err, 500, "UPSTREAM_BUSY", "获取用户列表失败");
@@ -643,8 +814,6 @@ export function createAdminRouter({
       const password = String(body.password ?? "");
       const role = body.role === undefined || body.role === "" ? "user" : String(body.role).trim();
       const enabled = body.enabled === undefined ? true : Boolean(body.enabled);
-      const rawSlotId = body.slot_id !== undefined ? body.slot_id : body.slotId;
-      const slotId = rawSlotId ? String(rawSlotId).trim() : null;
 
       if (!username || username.length > 100) {
         throw createRouteError(400, "FORBIDDEN", "用户名不能为空且长度不能超过 100 个字符");
@@ -655,21 +824,28 @@ export function createAdminRouter({
       if (!VALID_ROLES.has(role)) {
         throw createRouteError(400, "FORBIDDEN", "无效的用户角色，仅支持 user 或 admin");
       }
-      if (slotId) {
-        const slotExists = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
-        if (!slotExists) {
-          throw createRouteError(400, "NOT_FOUND", "指定的 Gemini 槽位不存在");
-        }
-      }
+
+      const binding = resolveAndValidateUserSlotBinding(body, null);
 
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
       try {
         dbHandle
           .prepare(
-            "INSERT INTO users(id, username, password_hash, role, enabled, slot_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO users(id, username, password_hash, role, enabled, slot_id, remote_node_id, remote_slot_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
           )
-          .run(id, username, hashPasswordFn(password), role, enabled ? 1 : 0, slotId, now, now);
+          .run(
+            id,
+            username,
+            hashPasswordFn(password),
+            role,
+            enabled ? 1 : 0,
+            binding.slotId,
+            binding.remoteNodeId,
+            binding.remoteSlotId,
+            now,
+            now
+          );
       } catch (err) {
         if (isUniqueConstraintError(err)) {
           throw createRouteError(409, "UPSTREAM_BUSY", "用户名已存在");
@@ -677,9 +853,10 @@ export function createAdminRouter({
         throw err;
       }
 
+      const remoteNodeMap = buildRemoteNodeMap();
       const created = dbHandle
         .prepare(
-          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.created_at, u.updated_at, s.name AS slot_name
+          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, u.created_at, u.updated_at, s.name AS slot_name
            FROM users u LEFT JOIN gemini_slots s ON s.id = u.slot_id
            WHERE u.id = ?`
         )
@@ -688,7 +865,7 @@ export function createAdminRouter({
       res.status(201).json({
         ok: true,
         id,
-        user: formatUserRow(created),
+        user: formatUserRow(created, { remoteNodeMap }),
       });
     } catch (err) {
       sendError(res, err, 400, "FORBIDDEN", "创建用户失败");
@@ -707,9 +884,6 @@ export function createAdminRouter({
       const username = body.username !== undefined ? String(body.username).trim() : existing.username;
       const role = body.role !== undefined ? String(body.role).trim() : existing.role;
       const enabled = body.enabled !== undefined ? Boolean(body.enabled) : Boolean(existing.enabled);
-      const hasSlotPatch = body.slot_id !== undefined || body.slotId !== undefined;
-      const rawSlotId = body.slot_id !== undefined ? body.slot_id : body.slotId;
-      const slotId = hasSlotPatch ? (rawSlotId ? String(rawSlotId).trim() : null) : existing.slot_id;
       const hasPasswordPatch = body.password !== undefined && String(body.password) !== "";
 
       if (!username || username.length > 100) {
@@ -729,12 +903,8 @@ export function createAdminRouter({
           throw createRouteError(400, "FORBIDDEN", "不能降级当前登录的管理员账号权限");
         }
       }
-      if (slotId) {
-        const slotExists = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
-        if (!slotExists) {
-          throw createRouteError(400, "NOT_FOUND", "指定的 Gemini 槽位不存在");
-        }
-      }
+
+      const binding = resolveAndValidateUserSlotBinding(body, existing);
 
       const now = new Date().toISOString();
       const nextPasswordHash = hasPasswordPatch ? hashPasswordFn(String(body.password)) : existing.password_hash;
@@ -742,9 +912,19 @@ export function createAdminRouter({
       try {
         dbHandle
           .prepare(
-            "UPDATE users SET username = ?, password_hash = ?, role = ?, enabled = ?, slot_id = ?, updated_at = ? WHERE id = ?"
+            "UPDATE users SET username = ?, password_hash = ?, role = ?, enabled = ?, slot_id = ?, remote_node_id = ?, remote_slot_id = ?, updated_at = ? WHERE id = ?"
           )
-          .run(username, nextPasswordHash, role, enabled ? 1 : 0, slotId, now, id);
+          .run(
+            username,
+            nextPasswordHash,
+            role,
+            enabled ? 1 : 0,
+            binding.slotId,
+            binding.remoteNodeId,
+            binding.remoteSlotId,
+            now,
+            id
+          );
       } catch (err) {
         if (isUniqueConstraintError(err)) {
           throw createRouteError(409, "UPSTREAM_BUSY", "用户名已存在");
@@ -756,9 +936,10 @@ export function createAdminRouter({
         dbHandle.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(id);
       }
 
+      const remoteNodeMap = buildRemoteNodeMap();
       const updated = dbHandle
         .prepare(
-          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.created_at, u.updated_at, s.name AS slot_name
+          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, u.created_at, u.updated_at, s.name AS slot_name
            FROM users u LEFT JOIN gemini_slots s ON s.id = u.slot_id
            WHERE u.id = ?`
         )
@@ -766,7 +947,7 @@ export function createAdminRouter({
 
       res.json({
         ok: true,
-        user: formatUserRow(updated),
+        user: formatUserRow(updated, { remoteNodeMap }),
       });
     } catch (err) {
       sendError(res, err, 400, "FORBIDDEN", "更新用户失败");
@@ -1125,6 +1306,283 @@ export function createAdminRouter({
       sendError(res, err, 500, "FORBIDDEN", "轮换中转密钥失败");
     }
   });
+
+  // ================= MULTI-NODE CLUSTER (SLAVE KEYS & MASTER NODES) =================
+
+  // --- Slave Connection Keys (used by Master to authenticate against this Slave) ---
+  adminSubRouter.get("/cluster/keys", (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      res.json({
+        ok: true,
+        nodeType: resolvedNodeType,
+        keys: clusterManager.listKeys(),
+      });
+    } catch (err) {
+      sendError(res, err, 500, "UPSTREAM_BUSY", "获取连接密钥列表失败");
+    }
+  });
+
+  adminSubRouter.post("/cluster/keys", (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      if (resolvedNodeType !== "slave") {
+        throw createRouteError(400, "FORBIDDEN", "当前为主节点（MASTER），仅从节点（NODE_TYPE=slave）支持创建主节点连接密钥");
+      }
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const created = clusterManager.createKey({ name: body.name || "" });
+      res.status(201).json({
+        ok: true,
+        key: created,
+        plainKey: created.key,
+      });
+    } catch (err) {
+      sendError(res, err, 400, "FORBIDDEN", "创建连接密钥失败");
+    }
+  });
+
+  adminSubRouter.patch("/cluster/keys/:id", (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const updated = clusterManager.updateKey(req.params.id, {
+        name: body.name,
+        enabled: body.enabled,
+      });
+      res.json({ ok: true, key: updated });
+    } catch (err) {
+      sendError(res, err, 400, "FORBIDDEN", "更新连接密钥失败");
+    }
+  });
+
+  adminSubRouter.delete("/cluster/keys/:id", (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      const result = clusterManager.deleteKey(req.params.id);
+      res.json({ ok: true, id: result.id, deleted: true });
+    } catch (err) {
+      sendError(res, err, 400, "FORBIDDEN", "删除连接密钥失败");
+    }
+  });
+
+  // --- Master Slave-Node Registry & Remote Slot Management ---
+  adminSubRouter.get("/cluster/nodes", (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      res.json({
+        ok: true,
+        nodeType: resolvedNodeType,
+        nodes: clusterManager.listNodes(),
+        remoteSlots: clusterManager.listAllRemoteSlots(),
+      });
+    } catch (err) {
+      sendError(res, err, 500, "UPSTREAM_BUSY", "获取从节点列表失败");
+    }
+  });
+
+  adminSubRouter.post("/cluster/nodes/test", async (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      if (resolvedNodeType !== "master") {
+        throw createRouteError(400, "FORBIDDEN", "仅主节点支持测试连接从节点");
+      }
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      let apiKey = String(body.apiKey || body.api_key || "").trim();
+      let protocol = body.protocol;
+      let host = body.host;
+      let port = body.port;
+      let baseUrl = body.baseUrl || body.base_url || "";
+      if (body.nodeId) {
+        const existing = clusterManager.getNodeById(body.nodeId, { includeSecret: true });
+        if (!existing) {
+          throw createRouteError(404, "NOT_FOUND", "从节点不存在");
+        }
+        if (!apiKey) apiKey = existing.apiKey;
+        if (!baseUrl && !host) {
+          protocol = existing.protocol;
+          host = existing.host;
+          port = existing.port;
+          baseUrl = existing.baseUrl;
+        }
+      }
+      const result = await clusterManager.testSlaveConnection({
+        protocol,
+        host,
+        port,
+        baseUrl,
+        apiKey,
+      });
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 400, "FORBIDDEN", "测试连接从节点失败");
+    }
+  });
+
+  adminSubRouter.post("/cluster/nodes", async (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      if (resolvedNodeType !== "master") {
+        throw createRouteError(400, "FORBIDDEN", "当前为从节点（SLAVE），仅主节点支持添加从节点");
+      }
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const allowOffline = Boolean(body.allowOffline);
+      const apiKey = String(body.apiKey ?? body.api_key ?? "").trim();
+      if (!allowOffline) {
+        const probe = await clusterManager.testSlaveConnection({
+          protocol: body.protocol,
+          host: body.host,
+          port: body.port,
+          baseUrl: body.baseUrl ?? body.base_url ?? "",
+          apiKey,
+        });
+        if (!probe.ok) {
+          throw createRouteError(400, "FORBIDDEN", probe.error || "无法连接到从节点，请核对 IP、端口和密钥");
+        }
+      }
+      const created = clusterManager.createNode({
+        name: body.name,
+        protocol: body.protocol,
+        host: body.host,
+        port: body.port,
+        baseUrl: body.baseUrl ?? body.base_url ?? "",
+        apiKey,
+        enabled: body.enabled !== false,
+      });
+      const synced = await clusterManager.syncNode(created.id).catch((err) => ({
+        ok: false,
+        node: created,
+        error: err?.message || "同步失败",
+      }));
+      res.status(201).json({
+        ok: true,
+        id: created.id,
+        node: synced.node || created,
+        syncOk: Boolean(synced.ok),
+        syncError: synced.error || null,
+      });
+    } catch (err) {
+      sendError(res, err, 400, "FORBIDDEN", "添加从节点失败");
+    }
+  });
+
+  const handleUpdateClusterNode = async (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      if (resolvedNodeType !== "master") {
+        throw createRouteError(400, "FORBIDDEN", "仅主节点支持修改从节点");
+      }
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const updated = clusterManager.updateNode(req.params.id, {
+        name: body.name,
+        protocol: body.protocol,
+        host: body.host,
+        port: body.port,
+        baseUrl: body.baseUrl !== undefined ? body.baseUrl : body.base_url,
+        apiKey: body.apiKey !== undefined ? body.apiKey : body.api_key,
+        enabled: body.enabled,
+      });
+      let synced = { ok: false, node: updated, error: null };
+      if (updated.enabled && body.skipSync !== true) {
+        synced = await clusterManager.syncNode(updated.id).catch((err) => ({
+          ok: false,
+          node: updated,
+          error: err?.message || "同步失败",
+        }));
+      }
+      res.json({
+        ok: true,
+        node: synced.node || updated,
+        syncOk: Boolean(synced.ok),
+        syncError: synced.error || null,
+      });
+    } catch (err) {
+      sendError(res, err, 400, "FORBIDDEN", "更新从节点失败");
+    }
+  };
+
+  adminSubRouter.patch("/cluster/nodes/:id", handleUpdateClusterNode);
+  adminSubRouter.put("/cluster/nodes/:id", handleUpdateClusterNode);
+
+  adminSubRouter.delete("/cluster/nodes/:id", (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      if (resolvedNodeType !== "master") {
+        throw createRouteError(400, "FORBIDDEN", "仅主节点支持删除从节点");
+      }
+      const result = clusterManager.deleteNode(req.params.id);
+      res.json({ ok: true, id: result.id, deleted: true });
+    } catch (err) {
+      sendError(res, err, 400, "FORBIDDEN", "删除从节点失败");
+    }
+  });
+
+  adminSubRouter.post("/cluster/nodes/:id/sync", async (req, res) => {
+    try {
+      if (!clusterManager) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+      }
+      if (resolvedNodeType !== "master") {
+        throw createRouteError(400, "FORBIDDEN", "仅主节点支持同步从节点");
+      }
+      const result = await clusterManager.syncNode(req.params.id);
+      res.json({
+        ok: true,
+        syncOk: Boolean(result.ok),
+        node: result.node,
+        error: result.error || null,
+      });
+    } catch (err) {
+      sendError(res, err, 400, "UPSTREAM_BUSY", "同步从节点状态失败");
+    }
+  });
+
+  // Proxy Slave Slot CRUD & Remote Login Wizard from Master Admin -> Slave /api/cluster/v1/slots*
+  const proxyClusterNodeSlots = (req, res) => {
+    try {
+      if (!clusterManager || resolvedNodeType !== "master") {
+        throw createRouteError(400, "FORBIDDEN", "仅主节点支持管理从节点槽位");
+      }
+      const node = clusterManager.getNodeById(req.params.nodeId, { includeSecret: true });
+      if (!node) {
+        throw createRouteError(404, "NOT_FOUND", "从节点不存在");
+      }
+      const suffix = req.params[0] ? `/${req.params[0]}` : "";
+      const qsIdx = String(req.originalUrl || "").indexOf("?");
+      const queryStr = qsIdx >= 0 ? String(req.originalUrl).slice(qsIdx) : "";
+      const targetPath = `/api/cluster/v1/slots${suffix}${queryStr}`;
+      if (["POST", "PUT", "PATCH", "DELETE"].includes(String(req.method || "").toUpperCase()) && !suffix.includes("/login/input")) {
+        res.once("finish", () => {
+          setTimeout(() => {
+            void clusterManager.syncNode(node.id).catch(() => {});
+          }, 400).unref?.();
+        });
+      }
+      clusterManager.proxyHttpRequestToSlave(req, res, { node, targetPath });
+    } catch (err) {
+      sendError(res, err, 400, "UPSTREAM_BUSY", "代理操作从节点槽位失败");
+    }
+  };
+
+  adminSubRouter.all("/cluster/nodes/:nodeId/slots", proxyClusterNodeSlots);
+  adminSubRouter.all("/cluster/nodes/:nodeId/slots/*", proxyClusterNodeSlots);
 
   // Explicitly reject unknown or removed legacy admin endpoints with 404 NOT_FOUND
   adminSubRouter.use((req, res) => {

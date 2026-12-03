@@ -27,7 +27,7 @@ import {
   buildStreamGenerateRequest,
   executeStreamGenerateRpc,
 } from "./stream-rpc-parser.mjs";
-import { x11SubmitPromptOnPage } from "./x11-native-input.mjs";
+import { x11SubmitPromptOnPage, x11AttachFilesOnPage } from "./x11-native-input.mjs";
 
 /**
  * Gemini Official Secondary Workspace Features Engine (M05):
@@ -2698,7 +2698,15 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   phase: "uploading_references",
                   message: "正在上传参考图像至 Gemini…",
                 });
-                await attachStudioFilesOnPage(page, memoryRefFiles, controller.signal);
+                if (nativeX11Display) {
+                  await x11AttachFilesOnPage(page, memoryRefFiles, {
+                    display: nativeX11Display,
+                    withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
+                    signal: controller.signal,
+                  });
+                } else {
+                  await attachStudioFilesOnPage(page, memoryRefFiles, controller.signal);
+                }
               }
 
               const beforeModelCount = await page

@@ -37,23 +37,28 @@ function parseRemoteLoginHash(rawHash = "") {
   }
   if (!slotId) return null;
   let slotName = "";
+  let nodeId = "";
   if (match[2]) {
     try {
       const qs = new URLSearchParams(match[2]);
       slotName = String(qs.get("name") || "").trim();
+      nodeId = String(qs.get("nodeId") || "").trim();
     } catch {
       slotName = "";
+      nodeId = "";
     }
   }
-  return { slotId, slotName };
+  return { slotId, slotName, nodeId };
 }
 
-function buildRemoteLoginHash(slotId, slotName = "") {
+function buildRemoteLoginHash(slotId, slotName = "", nodeId = "") {
   const cleanId = encodeURIComponent(String(slotId || "").trim());
   const cleanName = String(slotName || "").trim();
-  return cleanName
-    ? `#/remote-login/${cleanId}?name=${encodeURIComponent(cleanName)}`
-    : `#/remote-login/${cleanId}`;
+  const cleanNode = String(nodeId || "").trim();
+  const parts = [];
+  if (cleanName) parts.push(`name=${encodeURIComponent(cleanName)}`);
+  if (cleanNode) parts.push(`nodeId=${encodeURIComponent(cleanNode)}`);
+  return parts.length > 0 ? `#/remote-login/${cleanId}?${parts.join("&")}` : `#/remote-login/${cleanId}`;
 }
 
 // 登录页与工作台壳层词条（严格遵循 workflow_plan/ui_copy_lexicon.md 第一节）
@@ -134,6 +139,7 @@ function parseAppHash(rawHash = "") {
       kind: "remote-login",
       slotId: parsedRemote.slotId,
       slotName: parsedRemote.slotName || "",
+      nodeId: parsedRemote.nodeId || "",
       valid: true,
     };
   }
@@ -142,6 +148,7 @@ function parseAppHash(rawHash = "") {
       kind: "remote-login",
       slotId: "",
       slotName: "",
+      nodeId: "",
       valid: false,
     };
   }
@@ -208,7 +215,8 @@ function createAppController() {
   }
 
   let sharedLightbox = null;
-  let currentMode = "boot"; // boot | login | remote-login | workspace
+  let currentMode = "boot"; // boot | login | remote-login | workspace | slave-admin
+  let serverNodeType = "master"; // master | slave
   let pendingPostLoginHash = "";
   let suppressingHashChange = false;
 
@@ -392,11 +400,16 @@ function createAppController() {
     brand.appendChild(sparkleWrap);
 
     const h1 = document.createElement("h1");
-    h1.textContent = AUTH_COPY.title;
+    h1.id = "gem-login-title";
+    h1.textContent = serverNodeType === "slave" ? "从节点后台管理端（SLAVE）" : AUTH_COPY.title;
     brand.appendChild(h1);
 
     const sub = document.createElement("p");
-    sub.textContent = AUTH_COPY.subtitle;
+    sub.id = "gem-login-subtitle";
+    sub.textContent =
+      serverNodeType === "slave"
+        ? "多机集群从节点 · 仅开放管理员控制台与连接密钥管理"
+        : AUTH_COPY.subtitle;
     brand.appendChild(sub);
 
     card.appendChild(brand);
@@ -476,8 +489,14 @@ function createAppController() {
       errBanner.hidden = true;
 
       try {
-        await api.login({ username, password });
+        const loginRes = await api.login({ username, password });
+        if (loginRes?.nodeType) {
+          serverNodeType = String(loginRes.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+        }
         const me = await api.getMe();
+        if (me?.nodeType) {
+          serverNodeType = String(me.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+        }
         if (!me?.user) {
           throw new Error(AUTH_COPY.invalidCredentials);
         }
@@ -485,7 +504,10 @@ function createAppController() {
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
         }
-        const targetHash = pendingPostLoginHash || window.location.hash || "#/chat";
+        const targetHash =
+          pendingPostLoginHash ||
+          window.location.hash ||
+          (serverNodeType === "slave" ? "#/admin" : "#/chat");
         pendingPostLoginHash = "";
         await routeCurrentHash(targetHash);
       } catch (err) {
@@ -563,14 +585,24 @@ function createAppController() {
       store: appStore,
       overlays: overlayManager,
       api,
-      onOpenRemoteLogin: ({ slotId, slotName } = {}) => {
-        openRemoteLoginPopup(slotId, slotName);
+      nodeType: serverNodeType,
+      onOpenRemoteLogin: ({ slotId, slotName, nodeId } = {}) => {
+        openRemoteLoginPopup(slotId, slotName, nodeId);
       },
       onUnauthorized: () => {
-        activateView("chat");
+        if (serverNodeType === "slave") {
+          handleLogoutComplete();
+        } else {
+          activateView("chat");
+        }
       },
       onBack: () => {
-        activateView("chat");
+        if (serverNodeType !== "slave") {
+          activateView("chat");
+        }
+      },
+      onLogout: () => {
+        void api.logout().catch(() => {}).finally(() => handleLogoutComplete());
       },
     });
     return adminConsoleCtrl;
@@ -651,15 +683,16 @@ function createAppController() {
   }
 
   // ==================== REMOTE LOGIN STANDALONE VIEW ====================
-  async function mountRemoteLoginRoute(slotId, slotName = "") {
+  async function mountRemoteLoginRoute(slotId, slotName = "", nodeId = "") {
     destroyWorkspaceShell();
     destroyRemoteLoginMode({ stopRemote: false });
 
     const cleanSlotId = String(slotId || "").trim();
     const cleanSlotName = String(slotName || "").trim();
+    const cleanNodeId = String(nodeId || "").trim();
     const user = appStore.getState().user;
     if (!user) {
-      pendingPostLoginHash = buildRemoteLoginHash(cleanSlotId, cleanSlotName);
+      pendingPostLoginHash = buildRemoteLoginHash(cleanSlotId, cleanSlotName, cleanNodeId);
       renderLoginScreen();
       return;
     }
@@ -674,6 +707,7 @@ function createAppController() {
     remoteLoginCtrl = mod.createRemoteLoginView({
       slotId: cleanSlotId,
       slotName: cleanSlotName,
+      nodeId: cleanNodeId,
       store: appStore,
       overlays: overlayManager,
       api,
@@ -681,7 +715,7 @@ function createAppController() {
       onUnauthorized: () => {
         overlayManager.toast(AUTH_COPY.unauthorizedPage, { type: "error" });
         if (!window.opener) {
-          window.location.hash = "#/chat";
+          window.location.hash = serverNodeType === "slave" ? "#/admin" : "#/chat";
         }
       },
       onStop: () => {
@@ -693,6 +727,35 @@ function createAppController() {
       },
     });
     await remoteLoginCtrl.mount(host, { slotId: cleanSlotId, slotName: cleanSlotName });
+  }
+
+  // ==================== SLAVE BACKEND-ONLY ADMIN SHELL ====================
+  async function mountSlaveAdminOnlyShell() {
+    destroyRemoteLoginMode({ stopRemote: false });
+    const user = appStore.getState().user;
+    if (!user || user.role !== "admin") {
+      overlayManager.toast("当前为从节点后台管理端，仅管理员可访问", { type: "error" });
+      await api.logout().catch(() => {});
+      handleLogoutComplete();
+      return;
+    }
+    if (currentMode === "slave-admin" && adminConsoleCtrl) {
+      updateHashSilently("#/admin");
+      return;
+    }
+    destroyWorkspaceShell();
+    currentMode = "slave-admin";
+    rootEl.innerHTML = "";
+
+    const slaveShell = document.createElement("div");
+    slaveShell.className = "gem-slave-admin-root";
+    rootEl.appendChild(slaveShell);
+
+    document.title = "从节点后台管理端 · Gemini";
+    updateHashSilently("#/admin");
+    appStore.setView("admin");
+    const ctrl = await ensureAdminConsole();
+    await ctrl.mount(slaveShell);
   }
 
   // ==================== WORKSPACE SHELL ====================
@@ -1477,16 +1540,21 @@ function createAppController() {
     }
   }
 
-  function openRemoteLoginPopup(slotId, slotName = "") {
+  function openRemoteLoginPopup(slotId, slotName = "", nodeId = "") {
     const cleanSlotId = String(slotId || "").trim();
     if (!cleanSlotId) return;
     const cleanSlotName = String(slotName || "").trim();
-    const targetHash = buildRemoteLoginHash(cleanSlotId, cleanSlotName);
+    const cleanNodeId = String(nodeId || "").trim();
+    const targetHash = buildRemoteLoginHash(cleanSlotId, cleanSlotName, cleanNodeId);
     const url = `${window.location.origin}${window.location.pathname}${targetHash}`;
-    const popup = window.open(url, `gemini_remote_login_${cleanSlotId}`, "width=1120,height=800,resizable=yes");
+    const popup = window.open(
+      url,
+      `gemini_remote_login_${cleanNodeId ? `${cleanNodeId}_` : ""}${cleanSlotId}`,
+      "width=1120,height=800,resizable=yes",
+    );
     if (!popup) {
       if (window.location.hash === targetHash) {
-        void mountRemoteLoginRoute(cleanSlotId, cleanSlotName);
+        void mountRemoteLoginRoute(cleanSlotId, cleanSlotName, cleanNodeId);
       } else {
         window.location.hash = targetHash;
       }
@@ -2539,11 +2607,20 @@ function createAppController() {
     if (parsed.kind === "remote-login") {
       if (!parsed.valid) {
         overlayManager.toast(AUTH_COPY.invalidRemoteLoginRoute, { type: "error" });
-        updateHashSilently("#/chat");
-        await mountWorkspaceShell({ initialView: "chat" });
+        if (serverNodeType === "slave") {
+          await mountSlaveAdminOnlyShell();
+        } else {
+          updateHashSilently("#/chat");
+          await mountWorkspaceShell({ initialView: "chat" });
+        }
         return;
       }
-      await mountRemoteLoginRoute(parsed.slotId, parsed.slotName);
+      await mountRemoteLoginRoute(parsed.slotId, parsed.slotName, parsed.nodeId);
+      return;
+    }
+
+    if (serverNodeType === "slave") {
+      await mountSlaveAdminOnlyShell();
       return;
     }
 
@@ -2619,11 +2696,20 @@ function createAppController() {
       void routeCurrentHash(window.location.hash);
     });
 
-    // 非阻塞探测服务健康与 10808 代理态
+    // 非阻塞探测服务健康、节点角色（master / slave）与代理态
     void api
       .getHealth()
       .then((h) => {
         if (h) {
+          if (h.nodeType) {
+            serverNodeType = String(h.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+            if (currentMode === "login" && serverNodeType === "slave") {
+              const tEl = document.getElementById("gem-login-title");
+              const sEl = document.getElementById("gem-login-subtitle");
+              if (tEl) tEl.textContent = "从节点后台管理端（SLAVE）";
+              if (sEl) sEl.textContent = "多机集群从节点 · 仅开放管理员控制台与连接密钥管理";
+            }
+          }
           appStore.setRelayMeta({
             mode: h.relayMode || "local-10808-stream",
             proxyReachable: Boolean(h.proxyReachable),
@@ -2634,6 +2720,9 @@ function createAppController() {
 
     try {
       const me = await api.getMe();
+      if (me?.nodeType) {
+        serverNodeType = String(me.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+      }
       if (me?.user) {
         appStore.setUser(me.user);
         if (me.relay) {
