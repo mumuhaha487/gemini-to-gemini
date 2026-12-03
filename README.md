@@ -356,9 +356,12 @@ docker build -t gemini-to-gemini:latest .
 - **最低配置**：2 核 CPU / 2 GB 内存（2 GB 内存建议开启 `SHARED_BROWSER=1` 低内存共享浏览器模式）/ 5 GB 可用磁盘空间。
 - **推荐配置**：4 核 CPU / 4~8 GB 内存（支持原生多标签并发与顺畅生图）/ 10 GB+ 可用磁盘空间。
 
-### 5.2 软件依赖清单
+### 5.2 软件依赖清单（仅源码部署需要，Docker 部署无需安装）
 
-| 依赖项 | 最低版本要求 | 必需性 | 说明 |
+> [!TIP]
+> **使用第 4 节的 Docker 部署时，宿主机只需要安装 Docker 即可，下表所有依赖（Node.js 22、npm、Git、官方桌面 Google Chrome、Playwright Chromium、Xvfb、xdotool、xclip、中文字体 `fonts-noto-cjk` 以及已打包好的前端产物）已 100% 内置在 `mumuemhaha/gemini-to-gemini:latest` 镜像中，无需在宿主机安装任何一项！**
+
+| 依赖项 | 最低版本要求 | 必需性（仅源码部署） | 说明 |
 | :--- | :--- | :--- | :--- |
 | **Node.js** | **>= 22.12.0**（推荐 22 LTS 或 24） | **必需** | 后端使用 Node.js 内置的 `node:sqlite` 模块，低于 22.12 会报模块不存在。 |
 | **npm** | >= 10.x（随 Node.js 自带） | **必需** | 用于安装前后端依赖并执行 Vite 前端打包。 |
