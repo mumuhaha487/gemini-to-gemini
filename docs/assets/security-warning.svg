@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="128" viewBox="0 0 960 128" role="img" aria-label="严重安全警告：默认管理员账号为 user，默认密码为 password，部署后一定一定要立即修改用户名和密码！">
+  <rect x="2" y="2" width="956" height="124" rx="14" fill="#FEF2F2" stroke="#DC2626" stroke-width="3.5"/>
+  <rect x="2" y="2" width="12" height="124" rx="6" fill="#DC2626"/>
+  <text x="480" y="54" text-anchor="middle" fill="#DC2626" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="27" font-weight="900">
+    ⚠️ 严重安全提醒：请一定、一定要修改默认用户名和密码！
+  </text>
+  <text x="480" y="96" text-anchor="middle" fill="#B91C1C" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="20" font-weight="700">
+    默认管理员账号：user   |   默认密码：password   （部署完成后请立即前往后台修改，切勿在公网使用默认凭据）
+  </text>
+</svg>

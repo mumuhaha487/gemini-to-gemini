@@ -22,8 +22,9 @@ services:
       NODE_TYPE: "master"
       PORT: "18848"
       DEFAULT_PROXY: ""
-      ADMIN_INIT_USER: "admin"
-      ADMIN_INIT_PASSWORD: "ChangeMeMaster123!"
+      # ⚠️ 安全警告：默认账号 user、默认密码 password，部署后一定一定要立即修改用户名和密码！
+      ADMIN_INIT_USER: "user"
+      ADMIN_INIT_PASSWORD: "password"
       CHROME_NATIVE_X11: "1"
       LOCAL_TEXT_CACHE: "1"
 
@@ -42,8 +43,9 @@ services:
       NODE_TYPE: "slave"
       PORT: "18848"
       DEFAULT_PROXY: ""
-      ADMIN_INIT_USER: "admin"
-      ADMIN_INIT_PASSWORD: "ChangeMeSlave123!"
+      # ⚠️ 安全警告：默认账号 user、默认密码 password，部署后一定一定要立即修改用户名和密码！
+      ADMIN_INIT_USER: "user"
+      ADMIN_INIT_PASSWORD: "password"
       # 可选：首次启动时自动初始化一把连接密钥（也可留空，启动后在从节点后台 UI 一键生成）
       # SLAVE_INIT_KEY: "g2g_sk_replace_with_your_long_random_secret"
       CHROME_NATIVE_X11: "1"

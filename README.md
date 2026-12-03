@@ -3,6 +3,17 @@
 > [!WARNING]
 > **免责声明**：本项目仅供个人学习、技术研究与自托管折腾交流使用。**不能保证项目在实际使用中不出问题，也不能保证所登录的 Google 账号不会因为违反 Google 使用条例而导致 AI 功能受限或被封禁。** 请谨慎评估风险后再使用，因使用本项目引发的任何账号封禁、数据异常或其他后果均由使用者自行承担。
 
+<p align="center">
+  <img src="./docs/assets/security-warning.svg" alt="严重安全提醒：请一定一定要修改默认用户名 user 和默认密码 password！" width="100%" />
+</p>
+
+> [!CAUTION]
+> $$\color{#d93025}\Large\text{⚠️ 严重安全提醒：默认管理员账号为 user，默认密码为 password！}$$
+>
+> $$\color{#d93025}\Large\text{部署完成后，一定、一定要第一时间修改默认用户名和密码！}$$
+>
+> 首次启动未自定义环境变量时，系统默认初始化管理员为 **`user` / `password`**。**请务必在首次登录后立即进入「管理控制台 → 用户管理」修改管理员用户名与强密码**（或在启动前通过 `-e ADMIN_INIT_USER=... -e ADMIN_INIT_PASSWORD=...` 覆盖），严禁在公网保留默认账密！
+
 > **1:1 复刻 Google Gemini 官方网页版体验的自托管多用户代理与多机集群账号管理平台**  
 > 基于真实浏览器自动化操控（支持 **Docker 一键部署**、**Master/Slave 主从多机分布式集群**、**Linux 原生桌面 Google Chrome + X11 真实输入与剪贴板上传**、**Windows / Linux Playwright Chromium**），内置多槽位账号池、跨用户会话强隔离、后台可视化远程登录、零媒体落盘流式中转、可选本地纯文本缓存加速，以及支持微信/相册直接分享的原生 Android 客户端。
 
@@ -72,7 +83,7 @@
 
 - **数据库级所有权隔离**：在 `control.db` 中维护轻量级 `user_conversations(slot_id, cid, user_id)` 归属表。即使多个平台用户共享同一个 Google 账号槽位，A 用户也**只能看到和访问自己创建的对话**，直接拼接 B 用户的 `cid` 访问或操作会被后端直接拦截返回 `403 Forbidden`。
 - **流式传输三元组守卫**：每一条 SSE 流式帧都携带并校验 `{ userId, cid, requestId }` 三元组，彻底杜绝高并发切换会话时的回复串台。
-- **平台认证安全**：平台用户密码使用 Node.js 原生 `crypto.scryptSync` 加随机盐哈希存储 + `crypto.timingSafeEqual` 恒定时间比对；内置登录失败速率限制、HttpOnly 会话 Cookie 与首次启动自动生成高强度随机管理员密码机制。
+- **平台认证安全**：平台用户密码使用 Node.js 原生 `crypto.scryptSync` 加随机盐哈希存储 + `crypto.timingSafeEqual` 恒定时间比对；内置登录失败速率限制、HttpOnly 会话 Cookie 与启动安全告警提示。
 
 ### 2.3 后台可视化远程登录向导（零手动导 Cookie）
 
@@ -163,6 +174,11 @@ gemini-to-gemini/
 
 ### 4.1 Docker 单机快速部署（方式 A：`docker run`）
 
+> [!CAUTION]
+> $$\color{#d93025}\Large\text{⚠️ 一定一定要修改默认用户名（user）和密码（password）！}$$
+>
+> 下方命令中的 `ADMIN_INIT_USER=user` 与 `ADMIN_INIT_PASSWORD=password` 为镜像默认值（即使省略这两个 `-e` 参数也会使用该默认账密）。**部署到公网或局域网前请务必替换为你的专属用户名与强密码，或首次登录后立即在管理后台修改！**
+
 ```bash
 # 1. 拉取最新镜像
 docker pull mumuemhaha/gemini-to-gemini:latest
@@ -175,11 +191,11 @@ docker run -d \
   -p 18848:18848 \
   -v $(pwd)/gemini-data:/app/data \
   -e NODE_TYPE=master \
-  -e ADMIN_INIT_USER=admin \
-  -e ADMIN_INIT_PASSWORD="ChangeMe_StrongPass123!" \
+  -e ADMIN_INIT_USER=user \
+  -e ADMIN_INIT_PASSWORD=password \
   mumuemhaha/gemini-to-gemini:latest
 
-# 3. 查看启动日志（若未设置 ADMIN_INIT_PASSWORD，可在此查看一次性随机密码）
+# 3. 查看启动日志（默认登录账号：user，默认密码：password，请登录后立即修改！）
 docker logs -f gemini-to-gemini
 ```
 
@@ -194,7 +210,7 @@ docker logs -f gemini-to-gemini
 git clone https://github.com/mumuhaha487/gemini-to-gemini.git
 cd gemini-to-gemini
 
-# 按需编辑 docker-compose.yml 中的 ADMIN_INIT_PASSWORD 或端口映射，然后一键启动
+# 启动前请务必编辑 docker-compose.yml 修改默认的 ADMIN_INIT_USER / ADMIN_INIT_PASSWORD，然后一键启动
 docker compose up -d
 
 # 查看状态与日志
@@ -222,12 +238,12 @@ docker run -d \
   -p 18849:18848 \
   -v $(pwd)/data-slave:/app/data \
   -e NODE_TYPE=slave \
-  -e ADMIN_INIT_USER=admin \
-  -e ADMIN_INIT_PASSWORD="ChangeMe_SlavePass123!" \
+  -e ADMIN_INIT_USER=user \
+  -e ADMIN_INIT_PASSWORD=password \
   mumuemhaha/gemini-to-gemini:latest
 ```
 
-*(高级选项：若希望自动化编排免手动点击创建密钥，可在首次启动时附带 `-e SLAVE_INIT_KEY="g2g_sk_自定义高强度随机密钥"`，首次空库初始化时将自动生成一把同名启用密钥。)*
+*(⚠️ 启动前请务必将上述默认 `user` / `password` 修改为强密码，或首次登录从节点后台后立即修改！如需自动化编排免手动点击创建密钥，也可在首次启动时附带 `-e SLAVE_INIT_KEY="g2g_sk_自定义高强度随机密钥"`。)*
 
 #### 第 2 步：在从节点后台创建「连接密钥」
 
@@ -246,10 +262,13 @@ docker run -d \
   -p 18848:18848 \
   -v $(pwd)/data-master:/app/data \
   -e NODE_TYPE=master \
-  -e ADMIN_INIT_USER=admin \
-  -e ADMIN_INIT_PASSWORD="ChangeMe_MasterPass123!" \
+  -e ADMIN_INIT_USER=user \
+  -e ADMIN_INIT_PASSWORD=password \
   mumuemhaha/gemini-to-gemini:latest
 ```
+
+> [!CAUTION]
+> $$\color{#d93025}\Large\text{⚠️ 主节点与从节点的默认账密均为 user / password，上线后一定一定要分别修改！}$$
 
 #### 第 4 步：在主节点后台接入从节点并分配用户
 
@@ -357,7 +376,7 @@ cd ..
 
 ### 第 4 步：启动服务
 
-**方式 A：直接启动（默认直连本机网络，首次自动生成随机管理员密码）**
+**方式 A：直接启动（默认直连本机网络，默认管理员账号 `user`，默认密码 `password`）**
 
 ```powershell
 npm start
@@ -372,9 +391,9 @@ node --max-http-header-size=131072 server/src/server.mjs
 **方式 B：在启动前自定义端口、管理员密码或本地文本缓存（PowerShell）**
 
 ```powershell
-# 可选：自定义首次初始化的管理员账号密码（仅首次创建数据库时生效）
-$env:ADMIN_INIT_USER = "admin"
-$env:ADMIN_INIT_PASSWORD = "ChangeMe_StrongPass123!"
+# 强烈建议：在首次创建数据库前覆盖默认的 user / password！
+$env:ADMIN_INIT_USER = "user"
+$env:ADMIN_INIT_PASSWORD = "password"
 
 # 可选：监听端口（默认 18848）
 $env:PORT = "18848"
@@ -389,15 +408,15 @@ $env:LOCAL_TEXT_CACHE = "1"
 node --max-http-header-size=131072 server/src/server.mjs
 ```
 
-### 第 5 步：获取首次登录信息并访问
+### 第 5 步：首次登录并立即修改默认账密
 
-1. 首次启动且未设置 `ADMIN_INIT_PASSWORD` 时，请留意终端输出中的类似日志，记下一次性管理员密码：
+1. 首次启动且未覆盖环境变量时，系统默认初始化管理员账号为 **`user`**、密码为 **`password`**，并在终端输出安全告警日志：
    ```text
-   [DB Bootstrap] Initialized admin account "admin" with one-time generated password: xxxxxxxxxxxxxxxxxxxxxxxx
+   [DB Bootstrap] [SECURITY WARNING] Initialized admin account "user" with default password "password". PLEASE CHANGE BOTH USERNAME AND PASSWORD IMMEDIATELY!
    [Server] Gemini Native Relay Platform listening on http://[::]:18848 ...
    ```
-2. 打开浏览器访问：`http://localhost:18848`
-3. 使用管理员账号登录后，进入左侧「管理控制台」完成 Google 槽位远程登录即可开始使用（详见 [第 9 节](#9-首次启动与-web-管理后台使用说明)）。
+2. 打开浏览器访问：`http://localhost:18848`，使用默认账号 `user` / 密码 `password` 登录。
+3. **请务必第一时间进入左侧「管理控制台 → 用户管理」修改管理员用户名和密码**，然后再完成 Google 槽位远程登录（详见 [第 9 节](#9-首次启动与-web-管理后台使用说明)）。
 
 > **Windows 后台常驻运行建议**：可使用 [PM2](https://pm2.keymetrics.io/)（`npm i -g pm2 && pm2 start server/src/server.mjs --name gemini-to-gemini --node-args="--max-http-header-size=131072"`）或使用 NSSM 注册为 Windows 服务。
 
@@ -525,7 +544,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now gemini-xvfb.service
 sudo systemctl enable --now gemini-platform.service
 
-# 4. 查看运行状态与实时日志（首次启动可在此查看自动生成的管理员密码）
+# 4. 查看运行状态与实时日志（默认初始化管理员账号 user / 密码 password，请登录后第一时间修改！）
 sudo systemctl status gemini-xvfb.service gemini-platform.service
 sudo journalctl -u gemini-platform.service -f
 ```
@@ -563,8 +582,8 @@ sudo systemctl restart gemini-platform.service
 ### 9.1 管理员首次登录
 
 1. 在浏览器打开 `http://<服务器IP或localhost>:18848`。
-2. 输入初始化管理员账号（默认 `admin`）与密码（若启动前设置了 `ADMIN_INIT_PASSWORD` 则为你设置的密码；否则请查看首次启动终端 / `journalctl` / `docker logs` 打印的一次性随机密码）。
-3. 登录后建议立即在右上角或管理控制台中修改密码。
+2. 输入初始化管理员账号（默认 **`user`**）与密码（默认 **`password`**，若启动前通过 `ADMIN_INIT_USER` / `ADMIN_INIT_PASSWORD` 自定义过则使用你设置的值）。
+3. **⚠️ 一定一定要第一时间进入「管理控制台 → 用户管理 → 编辑当前管理员账号」修改默认用户名和强密码！**
 
 ### 9.2（可选）配置网络代理
 
@@ -598,8 +617,8 @@ sudo systemctl restart gemini-platform.service
 | `HOST` | `::` | 全平台 | 监听地址；`::` 默认同时监听 IPv4 + IPv6（dual-stack），可改为 `127.0.0.1` 仅本地监听。 |
 | `DATA_DIR` | `<仓库根目录>/data` | 全平台 | 数据持久化目录，存放 `control.db` 与各槽位 `slots/<slotId>/profile/`（Docker 镜像默认为 `/app/data`）。 |
 | `DEFAULT_PROXY` | `""`（即 `direct`） | 全平台 | 首次初始化时的上游代理地址；**留空默认直连本机原始网络**。支持 `http://`、`https://`、`socks5h://`（别名：`DEFAULT_PROXY_URL`、`PROXY_URL`）。 |
-| `ADMIN_INIT_USER` | `admin` | 全平台 | 首次空库初始化时的管理员用户名。 |
-| `ADMIN_INIT_PASSWORD` | `""`（自动随机生成） | 全平台 | 首次空库初始化时的管理员密码；留空则生成高强度随机密码打印在启动日志。 |
+| `ADMIN_INIT_USER` | `user` | 全平台 / Docker | 首次空库初始化时的管理员用户名（默认 `user`，**部署后请务必修改**）。 |
+| `ADMIN_INIT_PASSWORD` | `password` | 全平台 / Docker | 首次空库初始化时的管理员密码（默认 `password`，**部署后一定一定要立即修改**）。 |
 | `SITE_DOMAIN` | `""` | 全平台 | 可选，仅用于管理控制台界面展示站点域名。 |
 | `CHROME_NATIVE_X11` | `0`（Docker 默认 `1`） | Linux / Docker | 设为 `1` 启用原生桌面 Chrome + X11 真实输入与剪贴板上传引擎；默认 `0` 使用 Playwright Chromium。 |
 | `CHROME_NO_SANDBOX` | 容器内自动启用 | Linux / Docker | 检测到 Docker 环境（`/.dockerenv`）时自动附加 `--no-sandbox`；若在容器外或配置了 `--security-opt seccomp=unconfined` 可显式设为 `0`。 |
@@ -701,7 +720,7 @@ npm run dev:web
 - **说明**：这仅表示宿主机当前网络无法访问 `https://www.google.com/generate_204`，**不会阻塞管理后台启动**。如果你所在网络环境需要代理，直接在管理后台的「网络与代理设置」中填入代理地址并点击「测试连通性」即可恢复，无需重启。
 
 ### Q5：如何完全重置本地数据或找回忘记的管理员密码？
-- 所有运行期数据都保存在 `DATA_DIR`（默认 `./data/`）中。若需彻底清空重装，停止服务后删除 `data/control.db`（或整个 `data/`）再启动即可重新生成管理员初始密码。
+- 所有运行期数据都保存在 `DATA_DIR`（默认 `./data/`）中。若需彻底清空重装，停止服务后删除 `data/control.db`（或整个 `data/`）再启动即可重置为默认管理员 `user` / `password`（重新登录后请立即修改）。
 
 ---
 

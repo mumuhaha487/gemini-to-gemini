@@ -14,9 +14,9 @@ services:
       PORT: "18848"
       # 留空表示直连本机原始网络；如需代理可填 http://host.docker.internal:7890 或 socks5h://...
       DEFAULT_PROXY: ""
-      # 首次初始化管理员账号密码（仅首次创建数据库时生效，留空将自动生成高强度随机密码并打印在 docker logs）
-      ADMIN_INIT_USER: "admin"
-      ADMIN_INIT_PASSWORD: ""
+      # 首次初始化管理员账号密码（默认 user / password，⚠️ 上线后一定一定要第一时间修改用户名和密码！）
+      ADMIN_INIT_USER: "user"
+      ADMIN_INIT_PASSWORD: "password"
       # 原生桌面 Chrome + X11 引擎（默认开启，完整支持所有模型与图片上传/Nano Banana）
       CHROME_NATIVE_X11: "1"
       LOCAL_TEXT_CACHE: "1"

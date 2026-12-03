@@ -191,16 +191,15 @@ function seedDefaults() {
   const now = new Date().toISOString();
   const existingAdmin = db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get();
   if (!existingAdmin) {
-    const adminUser = String(process.env.ADMIN_INIT_USER || "admin").trim() || "admin";
+    const adminUser = String(process.env.ADMIN_INIT_USER || "user").trim() || "user";
     const envAdminPw = String(process.env.ADMIN_INIT_PASSWORD || "").trim();
-    const generatedOneTimePassword = !envAdminPw;
-    const adminPw = envAdminPw || crypto.randomBytes(18).toString("base64url");
+    const adminPw = envAdminPw || "password";
     db.prepare(
       "INSERT INTO users(id, username, password_hash, role, enabled, slot_id, created_at, updated_at) VALUES (?, ?, ?, 'admin', 1, NULL, ?, ?)"
     ).run(crypto.randomUUID(), adminUser, hashPassword(adminPw), now, now);
-    if (generatedOneTimePassword) {
+    if (adminUser === "user" || adminPw === "password") {
       console.warn(
-        `[DB Bootstrap] Initialized admin account "${adminUser}" with one-time generated password: ${adminPw} (change immediately or set ADMIN_INIT_PASSWORD before first boot)`
+        `[DB Bootstrap] [SECURITY WARNING] Initialized admin account "${adminUser}" with default password "${adminPw}". PLEASE CHANGE BOTH USERNAME AND PASSWORD IMMEDIATELY!`
       );
     } else {
       console.log(`[DB Bootstrap] Initialized admin account "${adminUser}" from ADMIN_INIT_PASSWORD.`);
