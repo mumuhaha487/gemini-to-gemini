@@ -266,7 +266,12 @@ describe("M02 Browser DOM Extraction & Turn DTO Normalization (Real Headless Chr
   before(async () => {
     browser = await chromium.launch({
       headless: true,
-      args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+      args: [
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        ...(process.platform === "linux" && process.arch === "arm64" ? ["--no-zygote"] : []),
+      ],
     });
     const context = await browser.newContext();
     page = await context.newPage();

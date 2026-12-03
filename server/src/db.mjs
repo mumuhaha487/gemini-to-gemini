@@ -18,6 +18,7 @@ export const NODE_TYPE = String(process.env.NODE_TYPE || "master").trim().toLowe
   : "master";
 
 export const db = new DatabaseSync(DB_PATH);
+db.exec("PRAGMA busy_timeout = 5000;");
 db.exec("PRAGMA journal_mode = WAL;");
 db.exec("PRAGMA foreign_keys = ON;");
 
@@ -173,62 +174,79 @@ export function getAllConfig() {
   return out;
 }
 
-// Seed default system config & initial admin account + default slot
+// Seed default system config & initial admin account + default slot (atomic across concurrent starts)
 function seedDefaults() {
-  const defaults = {
-    default_proxy: process.env.DEFAULT_PROXY || process.env.DEFAULT_PROXY_URL || process.env.PROXY_URL || "direct",
-    relay_provider: process.env.RELAY_PROVIDER || "local-10808",
-    relay_base_url: process.env.RELAY_BASE_URL || "",
-    relay_secret: process.env.RELAY_SECRET || crypto.randomBytes(32).toString("hex"),
-    site_domain: process.env.SITE_DOMAIN || "",
-    chunk_size_bytes: String(16 * 1024 * 1024),
-  };
-  for (const [k, v] of Object.entries(defaults)) {
-    const existing = db.prepare("SELECT key FROM system_config WHERE key = ?").get(k);
-    if (!existing) setConfig(k, v);
-  }
-
-  const now = new Date().toISOString();
-  const existingAdmin = db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get();
-  if (!existingAdmin) {
-    const adminUser = String(process.env.ADMIN_INIT_USER || "user").trim() || "user";
-    const envAdminPw = String(process.env.ADMIN_INIT_PASSWORD || "").trim();
-    const adminPw = envAdminPw || "password";
-    db.prepare(
-      "INSERT INTO users(id, username, password_hash, role, enabled, slot_id, created_at, updated_at) VALUES (?, ?, ?, 'admin', 1, NULL, ?, ?)"
-    ).run(crypto.randomUUID(), adminUser, hashPassword(adminPw), now, now);
-    if (adminUser === "user" || adminPw === "password") {
-      console.warn(
-        `[DB Bootstrap] [SECURITY WARNING] Initialized admin account "${adminUser}" with default password "${adminPw}". PLEASE CHANGE BOTH USERNAME AND PASSWORD IMMEDIATELY!`
-      );
-    } else {
-      console.log(`[DB Bootstrap] Initialized admin account "${adminUser}" from ADMIN_INIT_PASSWORD.`);
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    const defaults = {
+      default_proxy: process.env.DEFAULT_PROXY || process.env.DEFAULT_PROXY_URL || process.env.PROXY_URL || "direct",
+      relay_provider: process.env.RELAY_PROVIDER || "local-10808",
+      relay_base_url: process.env.RELAY_BASE_URL || "",
+      relay_secret: process.env.RELAY_SECRET || crypto.randomBytes(32).toString("hex"),
+      site_domain: process.env.SITE_DOMAIN || "",
+      chunk_size_bytes: String(16 * 1024 * 1024),
+    };
+    const insertCfg = db.prepare("INSERT OR IGNORE INTO system_config(key, value) VALUES (?, ?)");
+    for (const [k, v] of Object.entries(defaults)) {
+      insertCfg.run(k, String(v));
     }
-  }
 
-  const slotCount = db.prepare("SELECT COUNT(*) as c FROM gemini_slots").get().c;
-  if (slotCount === 0) {
-    const slotId = "slot-" + crypto.randomBytes(4).toString("hex");
-    const profileDir = path.join(SLOTS_DIR, slotId, "profile");
-    fs.mkdirSync(profileDir, { recursive: true });
-    db.prepare(
-      "INSERT INTO gemini_slots(id, name, description, enabled, proxy_override, profile_dir, created_at, updated_at) VALUES (?, ?, ?, 1, '', ?, ?, ?)"
-    ).run(slotId, "Gemini-Slot-1", "默认 Gemini 浏览器会话槽位 #1", profileDir, now, now);
-    db.prepare("UPDATE users SET slot_id = ? WHERE role = 'admin' AND slot_id IS NULL").run(slotId);
-  }
-
-  // Optional Slave node pre-seeded connection key for zero-click Docker Compose cluster deployments
-  const envSlaveKey = String(process.env.SLAVE_INIT_KEY || "").trim();
-  if (NODE_TYPE === "slave" && envSlaveKey && envSlaveKey.length >= 12) {
-    const keyCount = db.prepare("SELECT COUNT(*) as c FROM cluster_keys").get().c;
-    if (keyCount === 0) {
-      const keyHash = crypto.createHash("sha256").update(envSlaveKey).digest("hex");
-      const prefix = envSlaveKey.length > 12 ? `${envSlaveKey.slice(0, 10)}...` : `${envSlaveKey.slice(0, 4)}...`;
-      db.prepare(
-        "INSERT INTO cluster_keys(id, name, key_hash, key_prefix, enabled, created_at, last_used_at) VALUES (?, ?, ?, ?, 1, ?, '')"
-      ).run("ck-" + crypto.randomBytes(4).toString("hex"), "环境变量初始化密钥", keyHash, prefix, now);
-      console.log(`[DB Bootstrap] Seeded initial Slave cluster connection key from SLAVE_INIT_KEY (${prefix}).`);
+    const now = new Date().toISOString();
+    const existingAdmin = db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get();
+    if (!existingAdmin) {
+      const adminUser = String(process.env.ADMIN_INIT_USER || "user").trim() || "user";
+      const envAdminPw = String(process.env.ADMIN_INIT_PASSWORD || "").trim();
+      const adminPw = envAdminPw || "password";
+      const info = db
+        .prepare(
+          "INSERT OR IGNORE INTO users(id, username, password_hash, role, enabled, slot_id, created_at, updated_at) VALUES (?, ?, ?, 'admin', 1, NULL, ?, ?)"
+        )
+        .run(crypto.randomUUID(), adminUser, hashPassword(adminPw), now, now);
+      if (info.changes > 0) {
+        if (adminUser === "user" || adminPw === "password") {
+          console.warn(
+            `[DB Bootstrap] [SECURITY WARNING] Initialized admin account "${adminUser}" with default password "${adminPw}". PLEASE CHANGE BOTH USERNAME AND PASSWORD IMMEDIATELY!`
+          );
+        } else {
+          console.log(`[DB Bootstrap] Initialized admin account "${adminUser}" from ADMIN_INIT_PASSWORD.`);
+        }
+      }
     }
+
+    const slotCount = db.prepare("SELECT COUNT(*) as c FROM gemini_slots").get().c;
+    if (slotCount === 0) {
+      const slotId = "slot-" + crypto.randomBytes(4).toString("hex");
+      const profileDir = path.join(SLOTS_DIR, slotId, "profile");
+      fs.mkdirSync(profileDir, { recursive: true });
+      const slotInfo = db
+        .prepare(
+          "INSERT OR IGNORE INTO gemini_slots(id, name, description, enabled, proxy_override, profile_dir, created_at, updated_at) VALUES (?, ?, ?, 1, '', ?, ?, ?)"
+        )
+        .run(slotId, "Gemini-Slot-1", "默认 Gemini 浏览器会话槽位 #1", profileDir, now, now);
+      if (slotInfo.changes > 0) {
+        db.prepare("UPDATE users SET slot_id = ? WHERE role = 'admin' AND slot_id IS NULL").run(slotId);
+      }
+    }
+
+    // Optional Slave node pre-seeded connection key for zero-click Docker Compose cluster deployments
+    const envSlaveKey = String(process.env.SLAVE_INIT_KEY || "").trim();
+    if (NODE_TYPE === "slave" && envSlaveKey && envSlaveKey.length >= 12) {
+      const keyCount = db.prepare("SELECT COUNT(*) as c FROM cluster_keys").get().c;
+      if (keyCount === 0) {
+        const keyHash = crypto.createHash("sha256").update(envSlaveKey).digest("hex");
+        const prefix = envSlaveKey.length > 12 ? `${envSlaveKey.slice(0, 10)}...` : `${envSlaveKey.slice(0, 4)}...`;
+        db.prepare(
+          "INSERT OR IGNORE INTO cluster_keys(id, name, key_hash, key_prefix, enabled, created_at, last_used_at) VALUES (?, ?, ?, ?, 1, ?, '')"
+        ).run("ck-" + crypto.randomBytes(4).toString("hex"), "环境变量初始化密钥", keyHash, prefix, now);
+        console.log(`[DB Bootstrap] Seeded initial Slave cluster connection key from SLAVE_INIT_KEY (${prefix}).`);
+      }
+    }
+    db.exec("COMMIT;");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK;");
+    } catch {}
+    throw err;
   }
 }
 

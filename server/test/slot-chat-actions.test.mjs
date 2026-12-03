@@ -378,7 +378,12 @@ async function createIsolatedContext() {
 test.before(async () => {
   sharedBrowser = await chromium.launch({
     headless: true,
-    args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+    args: [
+      "--no-sandbox",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+      ...(process.platform === "linux" && process.arch === "arm64" ? ["--no-zygote"] : []),
+    ],
   });
 });
 

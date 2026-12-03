@@ -249,7 +249,28 @@ function resolveDefaultChromeExecutable() {
   if (process.platform === "darwin") {
     return "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
   }
+  const linuxCandidates = [
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/local/bin/google-chrome-stable",
+  ];
+  for (const candidate of linuxCandidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {}
+  }
   return "/usr/bin/google-chrome-stable";
+}
+
+function shouldDisableChromeZygote() {
+  if (process.platform !== "linux") return false;
+  if (process.env.CHROME_NO_ZYGOTE === "1") return true;
+  if (process.env.CHROME_NO_ZYGOTE === "0") return false;
+  // ARM64 Linux (especially 64KB-page kernels & container seccomp environments) hits
+  // SEGV_MAPERR in Chromium's zygote child when --no-sandbox is active; disabling
+  // zygote spawns renderer/GPU processes directly via fork+exec with full isolation.
+  return process.arch === "arm64";
 }
 
 function resolveCacheDirForSlot(cacheBaseDir, slotId) {
@@ -1851,11 +1872,14 @@ export class GeminiSlotRuntime {
           const nativeProxyArg = !direct && proxy?.server ? proxy.server : "";
           const needNoSandbox =
             process.env.CHROME_NO_SANDBOX === "1" ||
+            process.env.CHROME_NO_ZYGOTE === "1" ||
             (process.env.CHROME_NO_SANDBOX !== "0" && fs.existsSync("/.dockerenv"));
+          const needNoZygote = needNoSandbox && shouldDisableChromeZygote();
 
           const chromeArgs = [
             `--user-data-dir=${this.profileDir}`,
             ...(needNoSandbox ? ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"] : []),
+            ...(needNoZygote ? ["--no-zygote"] : []),
             ...(nativeProxyArg ? [`--proxy-server=${nativeProxyArg}`] : []),
             ...(nativeProxyArg && resolverRule ? [resolverRule] : []),
             "--no-first-run",
@@ -1964,6 +1988,7 @@ export class GeminiSlotRuntime {
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
+            ...(shouldDisableChromeZygote() ? ["--no-zygote"] : []),
             ...(ramCacheDir ? [`--disk-cache-dir=${ramCacheDir}`] : []),
             "--disk-cache-size=67108864",
             "--media-cache-size=1",
@@ -2955,6 +2980,7 @@ export class SlotPoolManager extends EventEmitter {
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
+        ...(shouldDisableChromeZygote() ? ["--no-zygote"] : []),
         "--disable-gpu",
         "--disable-software-rasterizer",
         "--disable-webgl",

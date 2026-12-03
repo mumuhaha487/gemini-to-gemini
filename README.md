@@ -139,7 +139,7 @@
 
 ```text
 gemini-to-gemini/
-├── Dockerfile                    # 生产级多阶段镜像（Node 22 + 官方 Chrome + Xvfb/X11 + Playwright）
+├── Dockerfile                    # 生产级多阶段多架构镜像（amd64/arm64：Node 22 + Chrome/Chromium + Xvfb/X11 + Playwright）
 ├── docker-entrypoint.sh          # 自动拉起 Xvfb :77、初始化权限并以非 root 用户启动服务
 ├── docker-compose.yml            # Docker 单机一键启动配置
 ├── docker-compose.cluster.yml    # Docker 主从多机集群（Master + Slave）编排参考模板
@@ -165,10 +165,15 @@ gemini-to-gemini/
 
 ## 4. Docker 一键部署与多机主从集群教程（推荐）
 
-官方已构建包含完整运行环境（Node.js 22 + 官方桌面 `google-chrome-stable` + `Xvfb` + `xdotool` + `xclip` + 中文字体 + Playwright Chromium + 已构建前端产物）的开箱即用镜像：
+官方已构建包含完整运行环境（Node.js 22 + 原生桌面浏览器 `google-chrome-stable` [amd64] / Debian 原生 `chromium` [arm64] + `Xvfb` + `xdotool` + `xclip` + 中文字体 + Playwright Chromium + 已构建前端产物）的开箱即用镜像，支持 **x86_64（amd64）** 与 **ARM64（aarch64）** 双架构（含 4KB / 64KB 页大小 ARM64 Linux 内核自动适配）：
 
-- **Docker Hub 镜像名**：`mumuemhaha/gemini-to-gemini:latest`
+| CPU 架构 | Docker Hub 镜像标签 | 适用机器 | 内置桌面浏览器 |
+| :--- | :--- | :--- | :--- |
+| **x86_64 / amd64** | `mumuemhaha/gemini-to-gemini:latest` | 常规 Intel / AMD 云服务器、x86 VPS、PC | 官方 `google-chrome-stable` + Playwright |
+| **ARM64 / aarch64** | `mumuemhaha/gemini-to-gemini:latest-arm64` | Oracle Cloud ARM、树莓派 5、Apple Silicon Linux VM、鲲鹏/倚天 ARM VPS | Debian 原生 `chromium` + Playwright（自动兼容 64KB 页大小） |
+
 - **默认网络配置**：镜像内不内置任何代理配置，默认使用 `DEFAULT_PROXY=""`（即 `direct`，直接使用容器所在宿主机网络环境）；需要代理时可通过环境变量或 Web 后台随时热配置。
+- **跨架构混部支持**：主节点与从节点可自由混用架构（例如 `amd64` 主节点挂载 `arm64` 从节点，或反之），通信协议完全一致。
 
 ### 4.1 Docker 单机快速部署（方式 A：`docker run`）
 
@@ -177,8 +182,10 @@ gemini-to-gemini/
 >
 > 下方命令中的 `ADMIN_INIT_USER=user` 与 `ADMIN_INIT_PASSWORD=password` 为镜像默认值（即使省略这两个 `-e` 参数也会使用该默认账密）。**部署到公网或局域网前请务必替换为你的专属用户名与强密码，或首次登录后立即在管理后台修改！**
 
+**x86_64（amd64）主机**：
+
 ```bash
-# 1. 拉取最新镜像
+# 1. 拉取最新 amd64 镜像
 docker pull mumuemhaha/gemini-to-gemini:latest
 
 # 2. 启动单机容器（默认 NODE_TYPE=master，同时包含用户端与管理后台）
@@ -192,6 +199,28 @@ docker run -d \
   -e ADMIN_INIT_USER=user \
   -e ADMIN_INIT_PASSWORD=password \
   mumuemhaha/gemini-to-gemini:latest
+
+# 3. 查看启动日志（默认登录账号：user，默认密码：password，请登录后立即修改！）
+docker logs -f gemini-to-gemini
+```
+
+**ARM64（aarch64）主机**（Oracle ARM / 树莓派 5 / 鲲鹏 ARM / Apple Silicon Linux）：
+
+```bash
+# 1. 拉取最新 arm64 镜像
+docker pull mumuemhaha/gemini-to-gemini:latest-arm64
+
+# 2. 启动 ARM64 单机容器（全部依赖内置，无需宿主机安装任何组件）
+docker run -d \
+  --name gemini-to-gemini \
+  --restart unless-stopped \
+  --shm-size=1g \
+  -p 18848:18848 \
+  -v $(pwd)/gemini-data:/app/data \
+  -e NODE_TYPE=master \
+  -e ADMIN_INIT_USER=user \
+  -e ADMIN_INIT_PASSWORD=password \
+  mumuemhaha/gemini-to-gemini:latest-arm64
 
 # 3. 查看启动日志（默认登录账号：user，默认密码：password，请登录后立即修改！）
 docker logs -f gemini-to-gemini
@@ -359,7 +388,7 @@ docker build -t gemini-to-gemini:latest .
 ### 5.2 软件依赖清单（仅源码部署需要，Docker 部署无需安装）
 
 > [!TIP]
-> **使用第 4 节的 Docker 部署时，宿主机只需要安装 Docker 即可，下表所有依赖（Node.js 22、npm、Git、官方桌面 Google Chrome、Playwright Chromium、Xvfb、xdotool、xclip、中文字体 `fonts-noto-cjk` 以及已打包好的前端产物）已 100% 内置在 `mumuemhaha/gemini-to-gemini:latest` 镜像中，无需在宿主机安装任何一项！**
+> **使用第 4 节的 Docker 部署时，宿主机只需要安装 Docker 即可，下表所有依赖（Node.js 22、npm、Git、官方桌面 Google Chrome [amd64] / Debian 原生 Chromium [arm64]、Playwright Chromium、Xvfb、xdotool、xclip、中文字体 `fonts-noto-cjk` 以及已打包好的前端产物）已 100% 内置在 `mumuemhaha/gemini-to-gemini:latest`（amd64）与 `mumuemhaha/gemini-to-gemini:latest-arm64`（arm64）镜像中，无需在宿主机安装任何一项！**
 
 | 依赖项 | 最低版本要求 | 必需性（仅源码部署） | 说明 |
 | :--- | :--- | :--- | :--- |

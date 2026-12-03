@@ -27,7 +27,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NO_PROXY="localhost,127.0.0.1,::1" \
     CHROME_NATIVE_X11=1 \
     DISPLAY=:77 \
-    CHROME_EXECUTABLE_PATH=/usr/bin/google-chrome-stable \
+    CHROME_EXECUTABLE_PATH="" \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     LOCAL_TEXT_CACHE=1 \
     LOCAL_TEXT_SYNC_INTERVAL_MS=90000 \
@@ -77,11 +77,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxkbcommon0 \
       libxrandr2 \
       libxshmfence1 \
-    && mkdir -p /etc/apt/keyrings \
-    && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /etc/apt/keyrings/google-chrome.gpg \
-    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends google-chrome-stable \
+    && ARCH="$(dpkg --print-architecture)" \
+    && if [ "$ARCH" = "amd64" ]; then \
+         mkdir -p /etc/apt/keyrings \
+         && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /etc/apt/keyrings/google-chrome.gpg \
+         && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
+         && apt-get update \
+         && apt-get install -y --no-install-recommends google-chrome-stable; \
+       elif [ "$ARCH" = "arm64" ]; then \
+         apt-get install -y --no-install-recommends chromium \
+         && ln -sf /usr/bin/chromium /usr/local/bin/google-chrome-stable; \
+       else \
+         echo "Unsupported architecture: $ARCH" >&2 && exit 1; \
+       fi \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 WORKDIR /app/server

@@ -118,7 +118,14 @@ describe("M03 slot-conversations engine", () => {
   let browser;
 
   before(async () => {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({
+      headless: true,
+      args: [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        ...(process.platform === "linux" && process.arch === "arm64" ? ["--no-zygote"] : []),
+      ],
+    });
   });
 
   after(async () => {

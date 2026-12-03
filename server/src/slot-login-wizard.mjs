@@ -115,6 +115,13 @@ function defaultFindXvfbBinary(fsOps = fs) {
   return null;
 }
 
+function shouldDisableChromeZygote() {
+  if (process.platform !== "linux") return false;
+  if (process.env.CHROME_NO_ZYGOTE === "1") return true;
+  if (process.env.CHROME_NO_ZYGOTE === "0") return false;
+  return process.arch === "arm64";
+}
+
 /**
  * Deterministic child-process reaper: sends SIGTERM, waits with event + polling fallback,
  * escalates to SIGKILL if still alive, and cleans up all timers/listeners immediately.
@@ -1129,6 +1136,7 @@ export class SlotLoginManager {
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
+        ...(shouldDisableChromeZygote() ? ["--no-zygote"] : []),
         "--disable-blink-features=AutomationControlled",
         "--disable-infobars",
         "--disable-gpu",

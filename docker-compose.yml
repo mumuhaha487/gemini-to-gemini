@@ -1,5 +1,6 @@
 services:
   gemini-to-gemini:
+    # x86_64/amd64 使用 :latest；ARM64/aarch64（Oracle ARM、树莓派 5 等）请改为 mumuemhaha/gemini-to-gemini:latest-arm64
     image: mumuemhaha/gemini-to-gemini:latest
     container_name: gemini-to-gemini
     restart: unless-stopped
