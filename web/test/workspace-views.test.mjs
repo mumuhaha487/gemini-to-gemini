@@ -2510,7 +2510,7 @@ test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 V
   assert.ok(media959Block.includes(".gem-ws-sidebar.is-collapsed .gem-ws-theme-segment"));
 
   // 隔离临时目录执行 Vite 打包验证（严禁写入线上 web/dist），确认零报错且零 lightbox 双导入告警
-  const viteBin = path.join(WEB_ROOT, "node_modules", ".bin", "vite");
+  const viteCliJs = path.join(WEB_ROOT, "node_modules", "vite", "bin", "vite.js");
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "m12-vite-build-"));
   try {
     const entryJs = path.join(tmpDir, "entry.js");
@@ -2536,8 +2536,8 @@ test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 V
     );
 
     const { stdout, stderr } = await execFileAsync(
-      viteBin,
-      ["build", tmpDir, "--outDir", outDir, "--emptyOutDir"],
+      process.execPath,
+      [viteCliJs, "build", tmpDir, "--outDir", outDir, "--emptyOutDir"],
       { cwd: WEB_ROOT, timeout: 60000 },
     );
     const combined = `${stdout}\n${stderr}`;

@@ -480,7 +480,9 @@ export function createSecondaryViews(options = {}) {
     lastGeneratedImages: [],
     lastGeneratedCid: "",
     lastGeneratedText: "",
+    recording: false,
   };
+  let activeSpeechRecognition = null;
 
   const scheduledState = {
     filter: "all",
@@ -2508,6 +2510,102 @@ export function createSecondaryViews(options = {}) {
     }
 
     let sendBtnRef = null;
+    function syncStudioSubmitButtonUi() {
+      if (!sendBtnRef) return;
+      const hasVal = Boolean(normalizeText(studioState.prompt));
+      const isRec = !hasVal && Boolean(studioState.recording);
+      setIconHtml(sendBtnRef, hasVal ? Icons.sendUp : isRec ? Icons.stop : Icons.mic);
+      sendBtnRef.classList.toggle("is-ready", hasVal);
+      sendBtnRef.classList.toggle("is-recording", isRec);
+      const label = hasVal
+        ? SECONDARY_EXTENDED_COPY.startGenerate
+        : isRec
+          ? "停止语音输入"
+          : "语音输入";
+      sendBtnRef.setAttribute("aria-label", label);
+      sendBtnRef.setAttribute("title", label);
+    }
+
+    function stopStudioDictation() {
+      if (activeSpeechRecognition) {
+        try {
+          activeSpeechRecognition.stop?.();
+        } catch {
+          try {
+            activeSpeechRecognition.abort?.();
+          } catch {
+            // 忽略
+          }
+        }
+        activeSpeechRecognition = null;
+      }
+      if (studioState.recording) {
+        studioState.recording = false;
+        syncStudioSubmitButtonUi();
+      }
+    }
+
+    function toggleStudioDictation(textareaEl) {
+      if (studioState.recording && activeSpeechRecognition) {
+        stopStudioDictation();
+        return;
+      }
+      const SpeechCtor = win?.SpeechRecognition || win?.webkitSpeechRecognition;
+      if (typeof SpeechCtor !== "function") {
+        overlays?.toast?.("当前浏览器暂不支持语音听写", { type: "info" });
+        textareaEl?.focus?.();
+        return;
+      }
+      try {
+        const rec = new SpeechCtor();
+        rec.lang = "zh-CN";
+        rec.interimResults = false;
+        rec.maxAlternatives = 1;
+        activeSpeechRecognition = rec;
+        studioState.recording = true;
+        syncStudioSubmitButtonUi();
+        rec.onresult = (event) => {
+          const results = event?.results;
+          let transcript = "";
+          if (results && typeof results.length === "number") {
+            for (let i = 0; i < results.length; i += 1) {
+              const seg = results[i]?.[0]?.transcript;
+              if (seg) transcript += String(seg);
+            }
+          }
+          const clean = normalizeText(transcript);
+          if (clean) {
+            studioState.prompt = studioState.prompt ? `${studioState.prompt} ${clean}` : clean;
+            if (textareaEl) {
+              textareaEl.value = studioState.prompt;
+              textareaEl.focus?.();
+            }
+          }
+          studioState.recording = false;
+          if (activeSpeechRecognition === rec) activeSpeechRecognition = null;
+          syncStudioSubmitButtonUi();
+        };
+        rec.onerror = () => {
+          studioState.recording = false;
+          if (activeSpeechRecognition === rec) activeSpeechRecognition = null;
+          syncStudioSubmitButtonUi();
+          overlays?.toast?.("语音听写未能识别，请重试或直接输入", { type: "warning" });
+        };
+        rec.onend = () => {
+          studioState.recording = false;
+          if (activeSpeechRecognition === rec) activeSpeechRecognition = null;
+          syncStudioSubmitButtonUi();
+        };
+        rec.start?.();
+      } catch {
+        studioState.recording = false;
+        activeSpeechRecognition = null;
+        syncStudioSubmitButtonUi();
+        overlays?.toast?.("当前浏览器无法启动语音听写", { type: "warning" });
+        textareaEl?.focus?.();
+      }
+    }
+
     const promptArea = doc.createElement("textarea");
     promptArea.className = "gem-img-composer-ta";
     promptArea.value = studioState.prompt;
@@ -2516,11 +2614,7 @@ export function createSecondaryViews(options = {}) {
     promptArea.setAttribute("data-studio-prompt", "true");
     promptArea.addEventListener("input", (ev) => {
       studioState.prompt = ev?.target?.value ?? promptArea.value ?? "";
-      if (sendBtnRef) {
-        const hasVal = Boolean(normalizeText(studioState.prompt));
-        setIconHtml(sendBtnRef, hasVal ? Icons.sendUp : Icons.mic);
-        sendBtnRef.classList.toggle("is-ready", hasVal);
-      }
+      syncStudioSubmitButtonUi();
       if (promptArea.style) {
         promptArea.style.height = "auto";
         if (Number(promptArea.scrollHeight) > 0) {
@@ -2610,14 +2704,17 @@ export function createSecondaryViews(options = {}) {
       const hasPromptText = Boolean(normalizeText(studioState.prompt));
       sendBtn.className = `gem-img-submit-btn${hasPromptText ? " is-ready" : ""}`;
       sendBtn.setAttribute("data-studio-generate", "true");
-      sendBtn.setAttribute("aria-label", SECONDARY_EXTENDED_COPY.startGenerate);
-      setIconHtml(sendBtn, hasPromptText ? Icons.sendUp : Icons.mic);
+      sendBtnRef = sendBtn;
+      syncStudioSubmitButtonUi();
       sendBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
-        if (normalizeText(studioState.prompt)) void generateImage();
-        else promptArea.focus?.();
+        if (normalizeText(studioState.prompt)) {
+          stopStudioDictation();
+          void generateImage();
+        } else {
+          toggleStudioDictation(promptArea);
+        }
       });
-      sendBtnRef = sendBtn;
       midRight.appendChild(sendBtn);
     }
 
@@ -3420,6 +3517,13 @@ export function createSecondaryViews(options = {}) {
     } catch {
       // 忽略
     }
+    try {
+      activeSpeechRecognition?.abort?.();
+    } catch {
+      // 忽略
+    }
+    activeSpeechRecognition = null;
+    studioState.recording = false;
     studioState.activeStreamHandle = null;
     studioState.activeRequestId = "";
     studioState.activeCid = "";

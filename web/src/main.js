@@ -255,8 +255,25 @@ function createAppController() {
 
   const api = createApiClient({
     getRole: () => appStore.getState().role,
-    onUnauthorized: () => {
+    onUnauthorized: (err) => {
+      if (err?.authScope === "upstream_slot") {
+        const st = appStore.getState();
+        appStore.setSlotStatus({
+          ...(st.slotStatus || {}),
+          googleSignedIn: false,
+          health: { ...(st.slotStatus?.health || {}), googleSignedIn: false },
+        });
+        return;
+      }
       handleSessionExpired();
+    },
+    onUpstreamSlotExpired: () => {
+      const st = appStore.getState();
+      appStore.setSlotStatus({
+        ...(st.slotStatus || {}),
+        googleSignedIn: false,
+        health: { ...(st.slotStatus?.health || {}), googleSignedIn: false },
+      });
     },
     onMediaRefreshing: ({ message }) => {
       if (message) {
@@ -264,6 +281,28 @@ function createAppController() {
       }
     },
   });
+
+  const DRAFT_OWNER_STORAGE_KEY = "gem_draft_owner_uid";
+
+  function syncDraftOwnerUser(user) {
+    const nextUid = String(user?.id || "").trim();
+    try {
+      const prevUid = String(window.sessionStorage?.getItem?.(DRAFT_OWNER_STORAGE_KEY) || "").trim();
+      if (!nextUid) {
+        draftStore.clearAllDrafts();
+        window.sessionStorage?.removeItem?.(DRAFT_OWNER_STORAGE_KEY);
+        return;
+      }
+      if (prevUid && prevUid !== nextUid) {
+        draftStore.clearAllDrafts();
+      }
+      window.sessionStorage?.setItem?.(DRAFT_OWNER_STORAGE_KEY, nextUid);
+    } catch {
+      if (!nextUid) {
+        draftStore.clearAllDrafts();
+      }
+    }
+  }
 
   async function ensureLightboxReady() {
     if (sharedLightbox) return sharedLightbox;
@@ -468,18 +507,22 @@ function createAppController() {
     }
   }
 
-  function updateHashSilently(nextHash) {
+  function updateHashSilently(nextHash, { push = false } = {}) {
     const target = String(nextHash || "#/chat");
     lastSilentHash = target;
     lastSilentHashAt = Date.now();
     if (window.location.hash === target) return;
     expectedSilentHash = target;
     try {
-      window.history.replaceState(null, "", target);
+      if (push) {
+        window.history.pushState(null, "", target);
+      } else {
+        window.history.replaceState(null, "", target);
+      }
     } catch {
       // Fall through to location.hash below
     }
-    // Under Chromium replaceState IPC throttling, replaceState may silently no-op; verify and fallback!
+    // Under Chromium history IPC throttling, pushState/replaceState may silently no-op; verify and fallback!
     if (window.location.hash !== target) {
       expectedSilentHash = target;
       window.location.hash = target;
@@ -587,6 +630,7 @@ function createAppController() {
     }
     destroyRemoteLoginMode({ stopRemote: false });
     destroyWorkspaceShell();
+    syncDraftOwnerUser(null);
     appStore.clearSession();
     renderLoginScreen({ notice: AUTH_COPY.sessionExpired });
   }
@@ -714,6 +758,7 @@ function createAppController() {
         if (!me?.user) {
           throw new Error(AUTH_COPY.invalidCredentials);
         }
+        syncDraftOwnerUser(me.user);
         appStore.setUser(me.user);
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
@@ -723,13 +768,13 @@ function createAppController() {
           window.location.hash ||
           (serverNodeType === "slave" ? "#/admin" : "#/chat");
         pendingPostLoginHash = "";
-        await routeCurrentHash(targetHash);
+        await routeCurrentHash(targetHash, { fromHistory: true });
       } catch (err) {
         const status = Number(err?.status || 0);
         if (status === 401) {
           errBanner.textContent = AUTH_COPY.invalidCredentials;
         } else {
-          const translated = translateError(err, { role: "user" });
+          const translated = translateError(err, { role: "user", context: "auth_login" });
           errBanner.textContent = translated.message || AUTH_COPY.invalidCredentials;
         }
         errBanner.hidden = false;
@@ -816,7 +861,21 @@ function createAppController() {
         }
       },
       onLogout: () => {
-        void api.logout().catch(() => {}).finally(() => handleLogoutComplete());
+        void api
+          .logout()
+          .then(() => {
+            handleLogoutComplete();
+          })
+          .catch((err) => {
+            if (Number(err?.status || 0) === 401) {
+              handleLogoutComplete();
+              return;
+            }
+            overlayManager.toast("退出登录未能送达服务器，当前会话可能仍然有效，请检查网络后重试", {
+              type: "error",
+              durationMs: 4200,
+            });
+          });
       },
     });
     return adminConsoleCtrl;
@@ -1752,7 +1811,7 @@ function createAppController() {
     const gemName = gem?.name || gem?.title || "";
     activeGemName = String(gemName || "").trim();
     appStore.setActiveGem(gemId);
-    resetToNewChat({ isTemporary: false, tempId: null, keepGem: true });
+    resetToNewChat({ isTemporary: false, tempId: null, keepGem: true, fromHistory: true });
     activateView("chat");
   }
 
@@ -1786,7 +1845,7 @@ function createAppController() {
     }
   }
 
-  function resetToNewChat({ isTemporary = false, tempId = null, keepGem = false } = {}) {
+  function resetToNewChat({ isTemporary = false, tempId = null, keepGem = false, fromHistory = false } = {}) {
     abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
     abortConvLoad();
     activeConvTaskMeta = null;
@@ -1815,13 +1874,13 @@ function createAppController() {
     renderChatErrorBar();
     syncChatEmptyState([]);
     syncViewVisibility(appStore.getState());
-    updateHashSilently("#/chat");
+    updateHashSilently("#/chat", { push: !fromHistory });
   }
 
-  async function openConversation(cid) {
+  async function openConversation(cid, { fromHistory = false } = {}) {
     const cleanCid = String(cid || "").trim();
     if (!cleanCid) {
-      resetToNewChat();
+      resetToNewChat({ fromHistory });
       return;
     }
     if (cleanCid.startsWith("__pending__")) {
@@ -1832,14 +1891,16 @@ function createAppController() {
         if (appStore.getState().view !== "chat") {
           appStore.setView("chat");
         }
-        updateHashSilently(activeChatStream.cid ? buildAppHash("chat", activeChatStream.cid) : "#/chat");
+        updateHashSilently(activeChatStream.cid ? buildAppHash("chat", activeChatStream.cid) : "#/chat", {
+          push: !fromHistory,
+        });
         syncViewVisibility(appStore.getState());
         return;
       }
 
       const detachedMeta = detachedPendingJobs.get(reqId) || null;
       if (detachedMeta?.cid) {
-        return await openConversation(detachedMeta.cid);
+        return await openConversation(detachedMeta.cid, { fromHistory });
       }
 
       // Query lightweight server job status to either jump to real cid or re-attach live before cid arrives
@@ -1864,7 +1925,7 @@ function createAppController() {
               activeRequestId: statusRes?.isGenerating ? reqId : "",
               moveToTop: false,
             });
-            return await openConversation(resolvedCid);
+            return await openConversation(resolvedCid, { fromHistory });
           }
 
           if (statusRes && !statusRes.done && !statusRes.stopping) {
@@ -1882,7 +1943,7 @@ function createAppController() {
             const targetModel = String(statusRes.model || detachedMeta?.model || "").trim();
             if (targetMode && appStore.getState().mode !== targetMode) appStore.setMode(targetMode);
             if (targetModel && appStore.getState().model !== targetModel) appStore.setModel(targetModel);
-            updateHashSilently("#/chat");
+            updateHashSilently("#/chat", { push: !fromHistory });
             const promptText = String(detachedMeta?.prompt || statusRes.provisionalTitle || "").trim();
             const existingTurns = promptText
               ? [
@@ -1949,7 +2010,7 @@ function createAppController() {
     if (curSt.cid !== cleanCid || curSt.isTemporary) {
       appStore.setActiveConversation(cleanCid, { isTemporary: false, tempId: null });
     }
-    updateHashSilently(buildAppHash("chat", cleanCid));
+    updateHashSilently(buildAppHash("chat", cleanCid), { push: !fromHistory });
     turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns: [] });
     composerCtrl?.syncFromConversation?.({ cid: cleanCid, isTemporary: false, tempId: null });
     renderChatErrorBar();
@@ -2005,7 +2066,9 @@ function createAppController() {
         appStore.recordConversationPrefs?.(cleanCid, { mode: detectedMode, model: detectedModel });
       }
 
-      appStore.recordOwnedCid?.(cleanCid);
+      if (!data?.readOnlyShared) {
+        appStore.recordOwnedCid?.(cleanCid);
+      }
       convLoading = false;
       const hasGeneratedImages = turns.some(
         (t) =>
@@ -2053,7 +2116,7 @@ function createAppController() {
       if (Number(err?.status) === 403 || String(err?.code || "").toUpperCase() === "FORBIDDEN") {
         appStore.removeOwnedCid?.(cleanCid);
         overlayManager.toast(AUTH_COPY.conversationNoAccess, { type: "error" });
-        resetToNewChat();
+        resetToNewChat({ fromHistory: true });
         return;
       }
       const translated = translateError(err, { role: appStore.getState().role });
@@ -2061,7 +2124,7 @@ function createAppController() {
         message: translated.message,
         canRetry: true,
         retryAction: () => {
-          void openConversation(cleanCid);
+          void openConversation(cleanCid, { fromHistory: true });
         },
       };
       renderChatErrorBar();
@@ -2073,14 +2136,14 @@ function createAppController() {
     }
   }
 
-  function activateView(rawView, params = {}) {
+  function activateView(rawView, params = {}, { fromHistory = false } = {}) {
     const view = rawView === "personalization" ? "saved-info" : rawView;
     const st = appStore.getState();
 
     if (view === "admin" && st.role !== "admin") {
       overlayManager.toast(AUTH_COPY.unauthorizedPage, { type: "error" });
       appStore.setView("chat");
-      updateHashSilently("#/chat");
+      updateHashSilently("#/chat", { push: false });
       return;
     }
 
@@ -2095,7 +2158,9 @@ function createAppController() {
     }
 
     appStore.setView(view, params);
-    updateHashSilently(buildAppHash(view, view === "chat" ? appStore.getState().cid : ""));
+    updateHashSilently(buildAppHash(view, view === "chat" ? appStore.getState().cid : ""), {
+      push: !fromHistory,
+    });
 
     if (SECONDARY_VIEWS.includes(view)) {
       void secondaryViewsCtrl?.setView?.(view, params);
@@ -2391,7 +2456,7 @@ function createAppController() {
         finishChatStream(reqId, currentStreamCid, false);
         // If the background job finished just before resume connected (404), re-fetch completed conversation cleanly!
         if (Number(err?.status) === 404 && currentStreamCid && appStore.getState().cid === currentStreamCid) {
-          void openConversation(currentStreamCid);
+          void openConversation(currentStreamCid, { fromHistory: true });
         }
       },
       onDone: () => {
@@ -2418,13 +2483,21 @@ function createAppController() {
     const initialCid = String(payload.cid || st.cid || "").trim();
 
     chatErrorState = null;
-    lastFailedSubmitPayload = { ...payload, requestId };
     renderChatErrorBar();
 
-    const prevTurns = turnRenderer.getTurns();
+    const rawPrevTurns = turnRenderer.getTurns();
+    const replaceFromIdx =
+      Number.isInteger(payload.replaceFromTurnIndex) && payload.replaceFromTurnIndex >= 0
+        ? payload.replaceFromTurnIndex
+        : null;
+    const prevTurns =
+      replaceFromIdx !== null
+        ? rawPrevTurns.filter((t) => Number(t.turnIndex) < replaceFromIdx)
+        : rawPrevTurns;
     const nextUserIndex =
       prevTurns.length > 0 ? Math.max(...prevTurns.map((t) => Number(t.turnIndex) || 0)) + 1 : 0;
     const modelTurnIndex = nextUserIndex + 1;
+    lastFailedSubmitPayload = { ...payload, requestId, replaceFromTurnIndex: nextUserIndex };
 
     const previewById = new Map(
       (Array.isArray(payload.attachmentsPreview) ? payload.attachmentsPreview : []).map((a) => [
@@ -2729,7 +2802,7 @@ function createAppController() {
 
   async function handleStudioSubmitToChat(studioPayload) {
     if (!studioPayload || !studioPayload.prompt) return { ok: false, requestId: "", images: [] };
-    resetToNewChat({ isTemporary: false, tempId: null, keepGem: false });
+    resetToNewChat({ isTemporary: false, tempId: null, keepGem: false, fromHistory: true });
     appStore.setMode("chat");
     if (studioPayload.model) {
       appStore.setModel(studioPayload.model);
@@ -2876,10 +2949,23 @@ function createAppController() {
       canRetry: Boolean(lastFailedSubmitPayload),
       retryAction: () => {
         if (!lastFailedSubmitPayload) return;
+        const turnsNow = turnRenderer?.getTurns?.() || [];
+        let fallbackReplaceIdx = lastFailedSubmitPayload.replaceFromTurnIndex;
+        if (!Number.isInteger(fallbackReplaceIdx) || fallbackReplaceIdx < 0) {
+          for (let i = turnsNow.length - 1; i >= 0; i -= 1) {
+            if (turnsNow[i]?.role === "user" && Number(turnsNow[i].turnIndex) <= modelTurnIndex) {
+              fallbackReplaceIdx = Number(turnsNow[i].turnIndex);
+              break;
+            }
+          }
+        }
         const retryPayload = {
           ...lastFailedSubmitPayload,
           cid: appStore.getState().cid || lastFailedSubmitPayload.cid || "",
           requestId: generateRequestId(),
+          ...(Number.isInteger(fallbackReplaceIdx) && fallbackReplaceIdx >= 0
+            ? { replaceFromTurnIndex: fallbackReplaceIdx }
+            : {}),
         };
         void handleChatSubmit(retryPayload);
       },
@@ -3010,12 +3096,12 @@ function createAppController() {
     activeGemName = "";
     destroyWorkspaceShell();
     appStore.clearSession();
-    draftStore.clearAllDrafts();
-    updateHashSilently("#/chat");
+    syncDraftOwnerUser(null);
+    updateHashSilently("#/chat", { push: false });
     renderLoginScreen();
   }
 
-  async function mountWorkspaceShell({ initialView = "chat", initialCid = "" } = {}) {
+  async function mountWorkspaceShell({ initialView = "chat", initialCid = "", fromHistory = false } = {}) {
     destroyRemoteLoginMode({ stopRemote: false });
     if (currentMode !== "workspace" || !dom) {
       destroyWorkspaceShell();
@@ -3090,20 +3176,39 @@ function createAppController() {
         },
         onRetryTurn: (turnIdxOrObj, turnSnapshot) => {
           let retryPrompt = "";
+          let matchedUserTurnIndex = null;
+          const turnsList = turnRenderer?.getTurns?.() || [];
+          const targetIdx =
+            turnIdxOrObj && typeof turnIdxOrObj === "object"
+              ? Number(turnIdxOrObj.turnIndex)
+              : Number(turnIdxOrObj);
           if (turnIdxOrObj && typeof turnIdxOrObj === "object" && turnIdxOrObj.prompt) {
             retryPrompt = String(turnIdxOrObj.prompt);
           } else if (turnSnapshot?.role === "user" && turnSnapshot?.markdown) {
             retryPrompt = String(turnSnapshot.markdown);
+            if (Number.isInteger(Number(turnSnapshot.turnIndex))) {
+              matchedUserTurnIndex = Number(turnSnapshot.turnIndex);
+            }
           } else {
-            const turnsList = turnRenderer?.getTurns?.() || [];
-            const targetIdx = Number(turnIdxOrObj);
             for (let i = turnsList.length - 1; i >= 0; i -= 1) {
               if (turnsList[i].role === "user" && turnsList[i].turnIndex <= targetIdx) {
                 retryPrompt = String(turnsList[i].markdown || "");
+                matchedUserTurnIndex = Number(turnsList[i].turnIndex);
                 break;
               }
             }
           }
+          const isTrailingTurn =
+            Number.isFinite(targetIdx) && !turnsList.some((t) => Number(t.turnIndex) > targetIdx);
+          const canReplaceInPlace =
+            isTrailingTurn && Number.isInteger(matchedUserTurnIndex) && matchedUserTurnIndex >= 0;
+          const preservedUploads =
+            canReplaceInPlace &&
+            lastFailedSubmitPayload &&
+            lastFailedSubmitPayload.replaceFromTurnIndex === matchedUserTurnIndex &&
+            Array.isArray(lastFailedSubmitPayload.uploads)
+              ? lastFailedSubmitPayload.uploads
+              : [];
           if (retryPrompt) {
             void handleChatSubmit({
               cid: appStore.getState().cid || "",
@@ -3113,9 +3218,10 @@ function createAppController() {
               model: appStore.getState().model || "",
               thinkingLevel: appStore.getState().thinkingLevel || "balanced",
               tools: [...(appStore.getState().tools || [])],
-              uploads: [],
+              uploads: preservedUploads,
               gemId: appStore.getState().activeGemId || null,
               temporary: Boolean(appStore.getState().isTemporary),
+              ...(canReplaceInPlace ? { replaceFromTurnIndex: matchedUserTurnIndex } : {}),
             });
           }
         },
@@ -3246,16 +3352,19 @@ function createAppController() {
     syncViewVisibility(appStore.getState());
 
     if (initialView === "chat" && initialCid) {
-      await openConversation(initialCid);
+      await openConversation(initialCid, { fromHistory });
     } else if (initialView && initialView !== "chat") {
-      activateView(initialView);
+      activateView(initialView, {}, { fromHistory });
     } else {
       if (appStore.getState().view !== "chat") {
-        activateView("chat");
+        activateView("chat", {}, { fromHistory });
       }
       if (appStore.getState().cid && !activeChatStream) {
-        resetToNewChat();
+        resetToNewChat({ fromHistory });
       } else {
+        if (!window.location.hash) {
+          updateHashSilently("#/chat", { push: false });
+        }
         syncChatEmptyState();
       }
     }
@@ -3267,7 +3376,7 @@ function createAppController() {
     }
   }
 
-  async function routeCurrentHash(rawHash = window.location.hash) {
+  async function routeCurrentHash(rawHash = window.location.hash, { fromHistory = false } = {}) {
     const parsed = parseAppHash(rawHash);
     if (parsed.kind === "remote-login") {
       if (!parsed.valid) {
@@ -3275,8 +3384,8 @@ function createAppController() {
         if (serverNodeType === "slave") {
           await mountSlaveAdminOnlyShell();
         } else {
-          updateHashSilently("#/chat");
-          await mountWorkspaceShell({ initialView: "chat" });
+          updateHashSilently("#/chat", { push: false });
+          await mountWorkspaceShell({ initialView: "chat", fromHistory: true });
         }
         return;
       }
@@ -3292,6 +3401,7 @@ function createAppController() {
     await mountWorkspaceShell({
       initialView: parsed.view,
       initialCid: parsed.cid,
+      fromHistory,
     });
   }
 
@@ -3352,15 +3462,19 @@ function createAppController() {
     setThemeMetaColor(appStore.getState().resolvedTheme);
     appStore.subscribe((st) => setThemeMetaColor(st.resolvedTheme));
 
-    window.addEventListener("hashchange", () => {
+    const handleBrowserHistoryNavigation = (ev) => {
       const liveHash = window.location.hash || "";
-      if (expectedSilentHash && liveHash === expectedSilentHash) {
+      if (ev?.type !== "popstate") {
+        if (expectedSilentHash && liveHash === expectedSilentHash) {
+          expectedSilentHash = "";
+          return;
+        }
         expectedSilentHash = "";
-        return;
-      }
-      expectedSilentHash = "";
-      if (lastSilentHash && liveHash === lastSilentHash && Date.now() - lastSilentHashAt < 400) {
-        return;
+        if (lastSilentHash && liveHash === lastSilentHash && Date.now() - lastSilentHashAt < 400) {
+          return;
+        }
+      } else {
+        expectedSilentHash = "";
       }
       const st = appStore.getState();
       if (!st.user) {
@@ -3378,8 +3492,10 @@ function createAppController() {
           return;
         }
       }
-      void routeCurrentHash(liveHash);
-    });
+      void routeCurrentHash(liveHash, { fromHistory: true });
+    };
+    window.addEventListener("hashchange", handleBrowserHistoryNavigation);
+    window.addEventListener("popstate", handleBrowserHistoryNavigation);
 
     // 非阻塞探测服务健康、节点角色（master / slave）与代理态
     void api
@@ -3409,11 +3525,12 @@ function createAppController() {
         serverNodeType = String(me.nodeType).toLowerCase() === "slave" ? "slave" : "master";
       }
       if (me?.user) {
+        syncDraftOwnerUser(me.user);
         appStore.setUser(me.user);
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
         }
-        await routeCurrentHash(window.location.hash);
+        await routeCurrentHash(window.location.hash, { fromHistory: true });
         return;
       }
     } catch {

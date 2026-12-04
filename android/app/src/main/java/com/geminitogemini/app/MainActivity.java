@@ -6,6 +6,8 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -18,6 +20,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.util.Base64;
@@ -49,7 +52,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -63,6 +69,9 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_AUDIO_PERMISSION = 1002;
     private static final long MAX_SHARE_FILE_BYTES = 20L * 1024L * 1024L;
+    private static final long MAX_SHARE_TOTAL_BYTES = 25L * 1024L * 1024L;
+    private static final int MAX_SHARE_FILES = 10;
+    private static final long MAX_DOWNLOAD_BYTES = 25L * 1024L * 1024L;
 
     private FrameLayout rootLayout;
     private WebView webView;
@@ -182,6 +191,7 @@ public class MainActivity extends Activity {
         cm.setAcceptThirdPartyCookies(webView, true);
 
         webView.addJavascriptInterface(new AndroidShareBridge(), "GeminiAndroidBridge");
+        webView.addJavascriptInterface(new AndroidDownloadBridge(), "__geminiAndroidDownload");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -293,6 +303,21 @@ public class MainActivity extends Activity {
 
         webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
             try {
+                String safeMime = (mimetype != null && !mimetype.trim().isEmpty())
+                        ? mimetype.trim()
+                        : "application/octet-stream";
+                String fileName = sanitizeDownloadFileName(
+                        URLUtil.guessFileName(url, contentDisposition, safeMime),
+                        safeMime
+                );
+                if (url != null && url.startsWith("data:")) {
+                    handleDataUrlDownload(url, fileName, safeMime);
+                    return;
+                }
+                if (url != null && url.startsWith("blob:")) {
+                    handleBlobUrlDownload(url, fileName, safeMime);
+                    return;
+                }
                 DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
                 String cookie = CookieManager.getInstance().getCookie(url);
                 if (cookie != null) {
@@ -301,7 +326,6 @@ public class MainActivity extends Activity {
                 if (userAgent != null) {
                     req.addRequestHeader("User-Agent", userAgent);
                 }
-                String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
                 req.setTitle(fileName);
                 req.setDescription("正在下载 Gemini 文件");
                 req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -570,18 +594,70 @@ public class MainActivity extends Activity {
         ioExecutor.execute(() -> {
             try {
                 JSONObject payload = new JSONObject();
-                if (sharedText != null && !sharedText.trim().isEmpty()) {
+                boolean hasText = sharedText != null && !sharedText.trim().isEmpty();
+                if (hasText) {
                     payload.put("text", sharedText.trim());
                 }
                 JSONArray filesArr = new JSONArray();
-                int idx = 0;
-                for (Uri uri : uris) {
-                    idx++;
-                    JSONObject item = readUriAsFileJson(uri, fallbackMime, idx);
+                long remainingBatchBytes = MAX_SHARE_TOTAL_BYTES;
+                boolean hitFileCountCap = uris.size() > MAX_SHARE_FILES;
+                boolean hitBatchSizeCap = false;
+                int skippedOversizedCount = 0;
+                int limit = Math.min(uris.size(), MAX_SHARE_FILES);
+
+                for (int i = 0; i < limit; i++) {
+                    Uri uri = uris.get(i);
+                    long declaredSize = queryFileSize(uri);
+                    if (declaredSize > MAX_SHARE_FILE_BYTES) {
+                        skippedOversizedCount++;
+                        continue;
+                    }
+                    if (declaredSize > 0 && declaredSize > remainingBatchBytes) {
+                        hitBatchSizeCap = true;
+                        break;
+                    }
+                    long[] bytesReadOut = new long[]{0L};
+                    long maxAllowedForItem = Math.min(MAX_SHARE_FILE_BYTES, remainingBatchBytes);
+                    JSONObject item = readUriAsFileJson(uri, fallbackMime, i + 1, maxAllowedForItem, bytesReadOut);
                     if (item != null) {
                         filesArr.put(item);
+                        remainingBatchBytes = Math.max(0L, remainingBatchBytes - bytesReadOut[0]);
+                    } else if (bytesReadOut[0] > maxAllowedForItem) {
+                        if (bytesReadOut[0] > MAX_SHARE_FILE_BYTES) {
+                            skippedOversizedCount++;
+                        } else {
+                            hitBatchSizeCap = true;
+                            break;
+                        }
                     }
                 }
+
+                if (hitFileCountCap) {
+                    runOnUiThread(() -> Toast.makeText(
+                            this,
+                            "一次最多分享 " + MAX_SHARE_FILES + " 个文件，超出部分已跳过",
+                            Toast.LENGTH_SHORT
+                    ).show());
+                }
+                if (skippedOversizedCount > 0) {
+                    final int skipped = skippedOversizedCount;
+                    runOnUiThread(() -> Toast.makeText(
+                            this,
+                            "已跳过 " + skipped + " 个超过 20MB 的文件",
+                            Toast.LENGTH_SHORT
+                    ).show());
+                }
+                if (hitBatchSizeCap) {
+                    runOnUiThread(() -> Toast.makeText(
+                            this,
+                            "单次批量分享总大小不能超过 25MB，超出部分已跳过",
+                            Toast.LENGTH_SHORT
+                    ).show());
+                }
+                if (filesArr.length() == 0 && !hasText) {
+                    return;
+                }
+
                 payload.put("files", filesArr);
                 pendingShareJson = payload.toString();
                 runOnUiThread(() -> {
@@ -598,8 +674,32 @@ public class MainActivity extends Activity {
         });
     }
 
-    private JSONObject readUriAsFileJson(Uri uri, String fallbackMime, int index) {
-        if (uri == null) return null;
+    private long queryFileSize(Uri uri) {
+        if (uri == null) return -1L;
+        Cursor cursor = null;
+        try {
+            cursor = getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    return cursor.getLong(idx);
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        return -1L;
+    }
+
+    private JSONObject readUriAsFileJson(
+            Uri uri,
+            String fallbackMime,
+            int index,
+            long maxAllowedBytes,
+            long[] bytesReadOut
+    ) {
+        if (uri == null || maxAllowedBytes <= 0L) return null;
         try {
             String mime = getContentResolver().getType(uri);
             if (mime == null || mime.trim().isEmpty() || mime.equals("*/*")) {
@@ -627,12 +727,16 @@ public class MainActivity extends Activity {
                 int n;
                 while ((n = in.read(buf)) != -1) {
                     total += n;
-                    if (total > MAX_SHARE_FILE_BYTES) {
-                        runOnUiThread(() ->
-                                Toast.makeText(this, "单个分享文件不能超过 20MB", Toast.LENGTH_SHORT).show());
+                    if (total > maxAllowedBytes) {
+                        if (bytesReadOut != null && bytesReadOut.length > 0) {
+                            bytesReadOut[0] = total;
+                        }
                         return null;
                     }
                     bos.write(buf, 0, n);
+                }
+                if (bytesReadOut != null && bytesReadOut.length > 0) {
+                    bytesReadOut[0] = total;
                 }
                 String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
                 JSONObject obj = new JSONObject();
@@ -678,6 +782,132 @@ public class MainActivity extends Activity {
                 "  } catch (e) {}" +
                 "})();";
         webView.evaluateJavascript(js, null);
+    }
+
+    private String sanitizeDownloadFileName(String rawName, String mimeType) {
+        String name = rawName != null ? rawName.trim() : "";
+        name = name.replace("\\", "_").replace("/", "_").replace("..", "_");
+        name = name.replaceAll("[\\r\\n\\t\\x00-\\x1F:*?\"<>|]", "_").trim();
+        if (name.isEmpty() || name.equals(".") || name.equals("downloadfile.bin")) {
+            String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType);
+            if (ext == null || ext.isEmpty()) {
+                if (mimeType != null && mimeType.contains("csv")) ext = "csv";
+                else if (mimeType != null && mimeType.contains("markdown")) ext = "md";
+                else if (mimeType != null && mimeType.contains("html")) ext = "html";
+                else if (mimeType != null && mimeType.contains("json")) ext = "json";
+                else if (mimeType != null && mimeType.startsWith("text/")) ext = "txt";
+                else ext = "bin";
+            }
+            name = "gemini-export-" + System.currentTimeMillis() + "." + ext;
+        }
+        return name;
+    }
+
+    private void handleDataUrlDownload(String dataUrl, String fileName, String fallbackMime) {
+        int commaIdx = dataUrl.indexOf(',');
+        if (commaIdx <= 5) {
+            Toast.makeText(this, "无法解析导出文件内容", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String header = dataUrl.substring(5, commaIdx);
+        String body = dataUrl.substring(commaIdx + 1);
+        String mime = fallbackMime;
+        int semiIdx = header.indexOf(';');
+        if (semiIdx > 0) {
+            mime = header.substring(0, semiIdx).trim();
+        } else if (!header.isEmpty() && !header.equalsIgnoreCase("base64")) {
+            mime = header.trim();
+        }
+        if (header.toLowerCase().contains(";base64")) {
+            saveBase64ToDownloads(fileName, mime, body);
+        } else {
+            try {
+                String decodedText = Uri.decode(body);
+                String b64 = Base64.encodeToString(decodedText.getBytes("UTF-8"), Base64.NO_WRAP);
+                saveBase64ToDownloads(fileName, mime, b64);
+            } catch (Exception e) {
+                Toast.makeText(this, "保存导出文件失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void handleBlobUrlDownload(String blobUrl, String fileName, String mimeType) {
+        if (webView == null) return;
+        String js =
+                "(function(u, fn, mt){" +
+                "  try {" +
+                "    fetch(u).then(function(r){ return r.blob(); }).then(function(b){" +
+                "      var fr = new FileReader();" +
+                "      fr.onloadend = function(){" +
+                "        var res = String(fr.result || '');" +
+                "        var idx = res.indexOf(',');" +
+                "        var b64 = idx >= 0 ? res.slice(idx + 1) : '';" +
+                "        if (b64 && window.__geminiAndroidDownload && typeof window.__geminiAndroidDownload.saveBase64File === 'function') {" +
+                "          window.__geminiAndroidDownload.saveBase64File(fn, b.type || mt || 'application/octet-stream', b64);" +
+                "        }" +
+                "      };" +
+                "      fr.readAsDataURL(b);" +
+                "    }).catch(function(){});" +
+                "  } catch (e) {}" +
+                "})(" + JSONObject.quote(blobUrl) + "," + JSONObject.quote(fileName) + "," + JSONObject.quote(mimeType) + ");";
+        webView.evaluateJavascript(js, null);
+    }
+
+    private void saveBase64ToDownloads(String rawFileName, String rawMimeType, String base64Data) {
+        final String mime = (rawMimeType != null && !rawMimeType.trim().isEmpty())
+                ? rawMimeType.trim()
+                : "application/octet-stream";
+        final String safeName = sanitizeDownloadFileName(rawFileName, mime);
+        if (base64Data == null || base64Data.trim().isEmpty()) {
+            runOnUiThread(() -> Toast.makeText(this, "导出文件内容为空", Toast.LENGTH_SHORT).show());
+            return;
+        }
+        ioExecutor.execute(() -> {
+            try {
+                byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                if (bytes.length > MAX_DOWNLOAD_BYTES) {
+                    runOnUiThread(() -> Toast.makeText(this, "导出文件超过 25MB 上限", Toast.LENGTH_SHORT).show());
+                    return;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    ContentResolver resolver = getContentResolver();
+                    Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) {
+                        throw new IllegalStateException("无法创建下载文件");
+                    }
+                    try (OutputStream out = resolver.openOutputStream(uri)) {
+                        if (out == null) throw new IllegalStateException("无法打开输出流");
+                        out.write(bytes);
+                        out.flush();
+                    }
+                } else {
+                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir != null && !dir.exists()) {
+                        dir.mkdirs();
+                    }
+                    File outFile = new File(dir, safeName);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                }
+                runOnUiThread(() -> Toast.makeText(this, "已保存到下载目录：" + safeName, Toast.LENGTH_SHORT).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "保存文件失败：" + e.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private class AndroidDownloadBridge {
+        @JavascriptInterface
+        public boolean saveBase64File(String fileName, String mimeType, String base64Data) {
+            saveBase64ToDownloads(fileName, mimeType, base64Data);
+            return true;
+        }
     }
 
     private class AndroidShareBridge {

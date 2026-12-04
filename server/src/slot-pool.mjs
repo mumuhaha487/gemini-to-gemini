@@ -1177,11 +1177,11 @@ export class GeminiSlotRuntime {
     });
   }
 
-  isUserAuthorized(userId, cid = "") {
+  isUserAuthorized(userId, cid = "", opts = {}) {
     if (!this.pool || typeof this.pool.isUserAuthorizedForSlot !== "function") {
       return true;
     }
-    return this.pool.isUserAuthorizedForSlot(userId, this.slotId, cid);
+    return this.pool.isUserAuthorizedForSlot(userId, this.slotId, cid, opts);
   }
 
   registerAbort(requestId, controller) {
@@ -3005,6 +3005,7 @@ export class SlotPoolManager extends EventEmitter {
     this.strictCidIsolation = options.strictCidIsolation !== false;
     this._cidOwners = new Map(); // cid -> { slotId, userId, isTemp, updatedAt }
     this._requestOwners = new Map(); // requestId -> { slotId, userId, cid, updatedAt }
+    this._internalShares = new Map(); // cid -> { slotId, cid, ownerUserId, createdAt }
     this._ensureOwnershipSchema();
 
     // Optional Ubuntu LAN local text-only conversation cache & continuous background sync (ZERO binary media/ZIP on disk!)
@@ -3163,6 +3164,15 @@ export class SlotPoolManager extends EventEmitter {
         );
         CREATE INDEX IF NOT EXISTS idx_user_conversations_user_slot
           ON user_conversations(user_id, slot_id, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS shared_internal_conversations (
+          slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
+          cid TEXT NOT NULL,
+          owner_user_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (slot_id, cid)
+        );
+        CREATE INDEX IF NOT EXISTS idx_shared_internal_cid
+          ON shared_internal_conversations(cid);
       `);
     } catch {
       // Read-only or mock DB handles fall back cleanly to in-memory map
@@ -3411,6 +3421,7 @@ export class SlotPoolManager extends EventEmitter {
     const sid = String(slotId ?? "").trim();
     if (!normCid) return false;
     const removedMem = this._cidOwners.delete(normCid);
+    this._internalShares.delete(normCid);
     let removedDb = false;
     if (this.db && typeof this.db.prepare === "function") {
       try {
@@ -3418,6 +3429,11 @@ export class SlotPoolManager extends EventEmitter {
           ? this.db.prepare("DELETE FROM user_conversations WHERE slot_id = ? AND cid = ?").run(sid, normCid)
           : this.db.prepare("DELETE FROM user_conversations WHERE cid = ?").run(normCid);
         removedDb = Number(info?.changes || 0) > 0;
+        if (sid) {
+          this.db.prepare("DELETE FROM shared_internal_conversations WHERE slot_id = ? AND cid = ?").run(sid, normCid);
+        } else {
+          this.db.prepare("DELETE FROM shared_internal_conversations WHERE cid = ?").run(normCid);
+        }
       } catch {}
     }
     return Boolean(removedMem || removedDb);
@@ -3432,11 +3448,96 @@ export class SlotPoolManager extends EventEmitter {
     for (const [k, v] of this._requestOwners.entries()) {
       if (v.slotId === sid) this._requestOwners.delete(k);
     }
+    for (const [k, v] of this._internalShares.entries()) {
+      if (v.slotId === sid) this._internalShares.delete(k);
+    }
     if (this.db && typeof this.db.prepare === "function") {
       try {
         this.db.prepare("DELETE FROM user_conversations WHERE slot_id = ?").run(sid);
+        this.db.prepare("DELETE FROM shared_internal_conversations WHERE slot_id = ?").run(sid);
       } catch {}
     }
+  }
+
+  registerInternalShare(cid, { slotId = "", userId = "" } = {}) {
+    const normCid = normalizeCid(cid);
+    const sid = String(slotId ?? "").trim();
+    const uid = String(userId ?? "").trim();
+    if (!normCid || !sid || !uid) return null;
+    const now = this.nowFn();
+    const record = { slotId: sid, cid: normCid, ownerUserId: uid, createdAt: now };
+    this._internalShares.delete(normCid);
+    this._internalShares.set(normCid, record);
+    this._pruneBoundedMap(this._internalShares);
+    if (this.db && typeof this.db.prepare === "function") {
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO shared_internal_conversations (slot_id, cid, owner_user_id, created_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(slot_id, cid) DO UPDATE SET
+               owner_user_id = excluded.owner_user_id,
+               created_at = excluded.created_at`
+          )
+          .run(sid, normCid, uid, now);
+      } catch {}
+    }
+    return { ...record };
+  }
+
+  getInternalShare(cid, slotId = "") {
+    const normCid = normalizeCid(cid);
+    const sid = String(slotId ?? "").trim();
+    if (!normCid) return null;
+    const mem = this._internalShares.get(normCid);
+    if (mem && (!sid || mem.slotId === sid)) {
+      return { ...mem };
+    }
+    if (this.db && typeof this.db.prepare === "function") {
+      try {
+        const row = sid
+          ? this.db
+              .prepare("SELECT slot_id, cid, owner_user_id, created_at FROM shared_internal_conversations WHERE slot_id = ? AND cid = ?")
+              .get(sid, normCid)
+          : this.db
+              .prepare("SELECT slot_id, cid, owner_user_id, created_at FROM shared_internal_conversations WHERE cid = ? ORDER BY created_at DESC LIMIT 1")
+              .get(normCid);
+        if (row && row.slot_id && row.cid) {
+          const hydrated = {
+            slotId: String(row.slot_id).trim(),
+            cid: normalizeCid(row.cid),
+            ownerUserId: String(row.owner_user_id || "").trim(),
+            createdAt: Number(row.created_at) || this.nowFn(),
+          };
+          this._internalShares.delete(normCid);
+          this._internalShares.set(normCid, hydrated);
+          this._pruneBoundedMap(this._internalShares);
+          return { ...hydrated };
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  isInternallyShared(cid, slotId = "") {
+    return Boolean(this.getInternalShare(cid, slotId));
+  }
+
+  clearInternalShare(cid, slotId = "") {
+    const normCid = normalizeCid(cid);
+    const sid = String(slotId ?? "").trim();
+    if (!normCid) return false;
+    const removedMem = this._internalShares.delete(normCid);
+    let removedDb = false;
+    if (this.db && typeof this.db.prepare === "function") {
+      try {
+        const info = sid
+          ? this.db.prepare("DELETE FROM shared_internal_conversations WHERE slot_id = ? AND cid = ?").run(sid, normCid)
+          : this.db.prepare("DELETE FROM shared_internal_conversations WHERE cid = ?").run(normCid);
+        removedDb = Number(info?.changes || 0) > 0;
+      } catch {}
+    }
+    return Boolean(removedMem || removedDb);
   }
 
   registerRequestOwner(requestId, { slotId = "", userId = "", cid = "" } = {}) {
@@ -3465,16 +3566,19 @@ export class SlotPoolManager extends EventEmitter {
     return this._requestOwners.delete(reqId);
   }
 
-  isUserAuthorizedForSlot(userId, slotId, cid = "") {
+  isUserAuthorizedForSlot(userId, slotId, cid = "", { allowInternalSharedRead = false } = {}) {
     const uid = String(userId ?? "").trim();
     const sid = String(slotId ?? "").trim();
     if (!uid || !sid) return false;
+
+    const normCid = normalizeCid(cid);
+    const internalSharedAllowed = Boolean(allowInternalSharedRead && normCid && this.isInternallyShared(normCid, sid));
 
     try {
       const userRow = this.db.prepare("SELECT id, role, enabled, slot_id FROM users WHERE id = ?").get(uid);
       if (userRow) {
         if (!userRow.enabled) return false;
-        if (String(userRow.slot_id || "").trim() !== sid) {
+        if (!internalSharedAllowed && String(userRow.slot_id || "").trim() !== sid) {
           return false;
         }
       }
@@ -3482,7 +3586,10 @@ export class SlotPoolManager extends EventEmitter {
       return false;
     }
 
-    const normCid = normalizeCid(cid);
+    if (internalSharedAllowed) {
+      return true;
+    }
+
     if (normCid) {
       const owner = this.getConversationOwner(normCid, sid) || this.getConversationOwner(normCid);
       if (owner) {
@@ -3520,7 +3627,7 @@ export class SlotPoolManager extends EventEmitter {
     }
   }
 
-  assertConversationAccess({ userId, slotId, cid, allowUnownedTemp = false }) {
+  assertConversationAccess({ userId, slotId, cid, allowUnownedTemp = false, allowInternalSharedRead = false }) {
     const uid = String(userId ?? "").trim();
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
@@ -3528,6 +3635,10 @@ export class SlotPoolManager extends EventEmitter {
       throw createSlotError(403, "FORBIDDEN", "当前账号未绑定可用槽位");
     }
     if (!normCid) return;
+
+    if (allowInternalSharedRead && this.isInternallyShared(normCid, sid)) {
+      return;
+    }
 
     const owner = this.getConversationOwner(normCid, sid) || this.getConversationOwner(normCid);
     if (owner) {

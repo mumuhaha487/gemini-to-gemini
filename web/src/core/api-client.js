@@ -44,6 +44,7 @@ export class ApiError extends Error {
     userMessage = "",
     adminDetail = "",
     rawMessage = "",
+    authScope = "",
     retriable = true,
     cancelled = false,
     cause = null,
@@ -55,6 +56,7 @@ export class ApiError extends Error {
     this.userMessage = userMessage || this.message;
     this.adminDetail = adminDetail || "";
     this.rawMessage = rawMessage || message || "";
+    this.authScope = String(authScope || "");
     this.retriable = Boolean(retriable);
     this.cancelled = Boolean(cancelled);
     if (cause !== null && cause !== undefined) {
@@ -163,6 +165,30 @@ export function translateError(error, { role = "user", context = "" } = {}) {
   if (context === "media_exhausted") {
     message = UI_COPY.feedback.mediaLoadFailed;
     showRetry = true;
+  } else if (context === "auth_login") {
+    const cleanAuthMsg = redactDiagnosticText(rawMessage);
+    if (status === 401) {
+      message = "用户名或密码错误，请重新输入";
+      showRetry = false;
+    } else if (
+      (status === 400 || status === 403 || status === 429) &&
+      cleanAuthMsg &&
+      cleanAuthMsg.length <= 140 &&
+      /[\u4e00-\u9fa5]/.test(cleanAuthMsg) &&
+      !/\[REDACTED|stack|syntaxerror|typeerror/i.test(cleanAuthMsg)
+    ) {
+      message = cleanAuthMsg;
+      showRetry = false;
+    } else if (status === 429) {
+      message = "登录尝试过于频繁，请 15 分钟后再试";
+      showRetry = false;
+    } else if (status === 403) {
+      message = "该账号已被管理员停用或无权登录";
+      showRetry = false;
+    } else {
+      message = UI_COPY.feedback.serviceUnavailable;
+      showRetry = true;
+    }
   } else {
     switch (code) {
       case "PROXY_10808_ERROR":
@@ -541,6 +567,7 @@ export function createApiClient({
   sendBeaconImpl = null,
   getRole = () => "user",
   onUnauthorized = null,
+  onUpstreamSlotExpired = null,
   onMediaRefreshing = null,
   sleepImpl = null,
 } = {}) {
@@ -570,12 +597,40 @@ export function createApiClient({
     return typeof sleepImpl === "function" ? sleepImpl : defaultAbortableSleep;
   }
 
-  function buildApiErrorFromPayload({ status = 0, payload = null, rawText = "", role = "user", context = "" }) {
+  function resolveAuthScope({ status = 0, payload = null, rawText = "", path = "" } = {}) {
+    if (Number(status) !== 401) return "";
+    const explicit = payload && typeof payload === "object" ? String(payload.authScope ?? "").trim().toLowerCase() : "";
+    if (explicit === "site" || explicit === "upstream_slot") {
+      return explicit;
+    }
+    const cleanPath = String(path ?? "");
+    if (/\/api\/auth\/(?:login|logout)\b/i.test(cleanPath)) {
+      return "auth_credentials";
+    }
+    const rawMsg =
+      payload && typeof payload === "object"
+        ? String(payload.error ?? payload.message ?? rawText ?? "")
+        : String(rawText ?? "");
+    if (/^(?:未登录|登录状态已失效|登录已过期)/.test(rawMsg.trim())) {
+      return "site";
+    }
+    if (
+      String(payload?.code ?? "").toUpperCase() === "SLOT_AUTH_EXPIRED" ||
+      (cleanPath.includes("/api/gemini/") &&
+        /绑定账号|槽位|管理员重新验证|google|gemini|upstream|re-?login/i.test(rawMsg))
+    ) {
+      return "upstream_slot";
+    }
+    return "site";
+  }
+
+  function buildApiErrorFromPayload({ status = 0, payload = null, rawText = "", role = "user", context = "", path = "" }) {
     const rawCode = payload && typeof payload === "object" ? String(payload.code ?? "") : "";
     const rawMsg =
       payload && typeof payload === "object"
         ? String(payload.error ?? payload.message ?? rawText ?? "")
         : String(rawText ?? "");
+    const authScope = resolveAuthScope({ status, payload, rawText, path });
     const translated = translateError(
       { status, code: rawCode, message: rawMsg },
       { role, context },
@@ -586,6 +641,7 @@ export function createApiClient({
       userMessage: translated.message,
       adminDetail: redactDiagnosticText(rawMsg),
       rawMessage: rawMsg,
+      authScope,
       retriable: translated.showRetry,
     });
   }
@@ -677,12 +733,23 @@ export function createApiClient({
           rawText: text,
           role,
           context,
+          path,
         });
-        if (response.status === 401 && typeof onUnauthorized === "function") {
+        if (response.status === 401 && err.authScope === "site" && typeof onUnauthorized === "function") {
           try {
             onUnauthorized(err);
           } catch {
             // 忽略未登录回调异常
+          }
+        } else if (
+          response.status === 401 &&
+          err.authScope === "upstream_slot" &&
+          typeof onUpstreamSlotExpired === "function"
+        ) {
+          try {
+            onUpstreamSlotExpired(err);
+          } catch {
+            // 忽略槽位失效回调异常
           }
         }
         throw err;
@@ -855,10 +922,21 @@ export function createApiClient({
                 rawText: text,
                 role,
                 context: isReadOnlyGet ? "" : "mutation",
+                path: activePath,
               });
-              if (response.status === 401 && typeof onUnauthorized === "function") {
+              if (response.status === 401 && err.authScope === "site" && typeof onUnauthorized === "function") {
                 try {
                   onUnauthorized(err);
+                } catch {
+                  // 忽略
+                }
+              } else if (
+                response.status === 401 &&
+                err.authScope === "upstream_slot" &&
+                typeof onUpstreamSlotExpired === "function"
+              ) {
+                try {
+                  onUpstreamSlotExpired(err);
                 } catch {
                   // 忽略
                 }
@@ -1700,7 +1778,7 @@ export function createApiClient({
   // ===== 健康检查与认证 =====
   const getHealth = () => requestJson("/api/health");
   const login = ({ username, password }) =>
-    requestJson("/api/auth/login", { method: "POST", body: { username, password } });
+    requestJson("/api/auth/login", { method: "POST", body: { username, password }, context: "auth_login" });
   const logout = () => requestJson("/api/auth/logout", { method: "POST" });
   const getMe = () => requestJson("/api/auth/me");
   const getGeminiStatus = () => requestJson("/api/gemini/status");

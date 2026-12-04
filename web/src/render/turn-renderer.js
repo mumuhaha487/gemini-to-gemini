@@ -3180,7 +3180,11 @@ export function createTurnRenderer(options = {}) {
         shareModalState.lastMode = normalizedMode;
         renderShareModalBody();
       }
-      overlays?.toast?.(UI_COPY.streaming.linkCopied, { type: "success" });
+      if (copied) {
+        overlays?.toast?.(UI_COPY.streaming.linkCopied, { type: "success" });
+      } else {
+        overlays?.toast?.("分享链接已生成，自动复制失败，请在弹窗中手动复制", { type: "warning" });
+      }
       return { ok: true, url, mode: normalizedMode, copied, rolledBack: false };
     } catch (err) {
       shareInFlight = false;

@@ -4,10 +4,13 @@ import assert from "node:assert/strict";
 import { createAppStore, COMPOSER_PREFS_STORAGE_KEY } from "../src/core/app-store.js";
 import { createDraftStore } from "../src/core/draft-store.js";
 import { createOverlayManager } from "../src/core/overlay-manager.js";
-import { createApiClient } from "../src/core/api-client.js";
+import { createApiClient, translateError } from "../src/core/api-client.js";
 import { createComposer } from "../src/features/composer.js";
 import { createTaskPanel } from "../src/features/task-panel.js";
 import { createSidebar } from "../src/features/sidebar.js";
+import { createSecondaryViews } from "../src/features/secondary-views.js";
+import { createTurnRenderer } from "../src/render/turn-renderer.js";
+import { bindMarkdownInteractions } from "../src/render/markdown-katex.js";
 import {
   normalizeActionConfirmation,
   normalizeInteractiveCardsList,
@@ -17,6 +20,12 @@ import {
 function createMemoryStorage() {
   const map = new Map();
   return {
+    get length() {
+      return map.size;
+    },
+    key(i) {
+      return [...map.keys()][i] ?? null;
+    },
     getItem(k) {
       return map.has(k) ? map.get(k) : null;
     },
@@ -176,6 +185,7 @@ function createMinimalDom() {
     }
     matches(sel) {
       const s = String(sel || "").trim();
+      if (s.includes(",")) return s.split(",").some((part) => this.matches(part));
       if (s.startsWith(".")) return this.classList.contains(s.slice(1));
       const attrEq = s.match(/^\[([a-zA-Z0-9_-]+)=["']?([^"'\]]+)["']?\]$/);
       if (attrEq) return this.getAttribute(attrEq[1]) === attrEq[2];
@@ -679,4 +689,299 @@ test("Bug #7: 所有 MODAL 与 CONFIRM 弹窗默认禁用点击外部空白关�
   sidebar.destroy();
   overlays.destroy();
   store.destroy();
+});
+
+test("Audit #06 & #09: 上游槽位 401 不触发本站退出登录，且登录 403/429 保留精确中文原因", async () => {
+  let siteUnauthCalls = 0;
+  let upstreamSlotCalls = 0;
+
+  const client = createApiClient({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("/api/gemini/conversations")) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: "SLOT_AUTH_EXPIRED",
+            authScope: "upstream_slot",
+            error: "当前绑定账号登录已失效，请联系管理员重新验证",
+          }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("/api/auth/me")) {
+        return new Response(
+          JSON.stringify({ error: "未登录", authScope: "site" }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.includes("/api/auth/login")) {
+        return new Response(
+          JSON.stringify({ error: "该账号已被管理员停用" }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    },
+    onUnauthorized: () => {
+      siteUnauthCalls += 1;
+    },
+    onUpstreamSlotExpired: () => {
+      upstreamSlotCalls += 1;
+    },
+  });
+
+  // 1. 上游 Google 槽位 401 绝不能触发 onUnauthorized（本站登出）
+  await assert.rejects(() => client.listConversations(), (err) => {
+    assert.equal(err.status, 401);
+    assert.equal(err.authScope, "upstream_slot");
+    return true;
+  });
+  assert.equal(siteUnauthCalls, 0, "上游槽位过期绝不能误判为本站掉线");
+  assert.equal(upstreamSlotCalls, 1, "应触发 onUpstreamSlotExpired 更新槽位横幅状态");
+
+  // 2. 本站会话 401 必须正常触发 onUnauthorized
+  await assert.rejects(() => client.getMe(), (err) => {
+    assert.equal(err.status, 401);
+    assert.equal(err.authScope, "site");
+    return true;
+  });
+  assert.equal(siteUnauthCalls, 1, "本站会话失效必须触发 onUnauthorized");
+
+  // 3. 登录 403 账号停用 & 429 限流必须保留准确后端提示
+  await assert.rejects(() => client.login({ username: "u1", password: "pw" }), (err) => {
+    assert.equal(err.status, 403);
+    assert.equal(err.userMessage, "该账号已被管理员停用");
+    const tr = translateError(err, { role: "user", context: "auth_login" });
+    assert.equal(tr.message, "该账号已被管理员停用");
+    return true;
+  });
+
+  const tr429 = translateError(
+    { status: 429, message: "登录尝试过于频繁，请 15 分钟后再试" },
+    { role: "user", context: "auth_login" },
+  );
+  assert.equal(tr429.message, "登录尝试过于频繁，请 15 分钟后再试");
+});
+
+test("Audit #11: 分享链接剪贴板写入失败时不误报「链接已复制」，改为警告提示", async () => {
+  const { doc, win } = createMinimalDom();
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: { user: { id: "u11", role: "user" }, cid: "cid-share-clip" },
+  });
+  const toasts = [];
+  const overlays = {
+    register() {},
+    unregister() {},
+    close() {},
+    toast(message, opts = {}) {
+      toasts.push({ message, type: opts.type || "info" });
+    },
+  };
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+  const renderer = createTurnRenderer({
+    container: host,
+    store,
+    overlays,
+    api: {
+      shareConversation: async (cid) => ({
+        ok: true,
+        url: `https://gemini.example.com/#chat/${cid}`,
+      }),
+    },
+    copyToClipboard: async () => {
+      throw new Error("CLIPBOARD_DENIED");
+    },
+    doc,
+    win,
+  });
+  renderer.setConversation({ cid: "cid-share-clip", isTemporary: false, turns: [] });
+
+  const res = await renderer.executeShare("internal_link");
+  assert.equal(res.ok, true);
+  assert.equal(res.copied, false);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].type, "warning");
+  assert.ok(!toasts[0].message.includes("链接已复制"), "复制失败绝不可误报链接已复制");
+  assert.ok(toasts[0].message.includes("手动复制"));
+
+  renderer.destroy();
+  store.destroy();
+});
+
+test("Audit #12: 图像创作空输入框麦克风按钮无障碍标签为「语音输入」且支持真实语音听写", async () => {
+  const { doc, win } = createMinimalDom();
+  let lastRec = null;
+  win.SpeechRecognition = class FakeSpeechRecognition {
+    constructor() {
+      this.lang = "";
+      this.started = false;
+      lastRec = this;
+    }
+    start() {
+      this.started = true;
+    }
+    stop() {
+      this.started = false;
+      this.onend?.();
+    }
+    abort() {
+      this.started = false;
+    }
+  };
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: { user: { id: "u12", role: "user" }, view: "images" },
+  });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+
+  const secondary = createSecondaryViews({
+    container: host,
+    store,
+    drafts: createDraftStore({ storage: createMemoryStorage() }),
+    overlays,
+    api: { getImagesStudio: async () => ({ items: [], templates: [] }) },
+    autoLoad: false,
+    doc,
+    win,
+  });
+  await secondary.mount(host);
+  await secondary.setView("images");
+
+  const micBtn = host.querySelector('[data-studio-generate="true"]');
+  const promptEl = host.querySelector('[data-studio-prompt="true"]');
+  assert.ok(micBtn && promptEl);
+  assert.equal(micBtn.getAttribute("aria-label"), "语音输入", "空输入时麦克风按钮不可误标为开始生成");
+
+  // 点击麦克风启动语音听写，收到结果后写入输入框并将按钮切换为「开始生成」
+  micBtn.click();
+  assert.ok(lastRec && lastRec.started, "点击麦克风应启动浏览器语音听写");
+  assert.equal(micBtn.getAttribute("aria-label"), "停止语音输入");
+
+  lastRec.onresult({ results: [[{ transcript: "一只在星空下的赛博朋克猫" }]] });
+  assert.equal(promptEl.value, "一只在星空下的赛博朋克猫");
+  assert.equal(micBtn.getAttribute("aria-label"), "开始生成");
+
+  secondary.destroy();
+  overlays.destroy();
+  store.destroy();
+});
+
+test("Audit #13: 退出登录请求未送达服务端时不假退出且保留本地会话与草稿", async () => {
+  const { doc, win } = createMinimalDom();
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: { user: { id: "u13", username: "alice", role: "user" } },
+  });
+  const drafts = createDraftStore({ storage: createMemoryStorage() });
+  drafts.saveDraft("", { text: "未发完的重要草稿" });
+
+  const toasts = [];
+  const overlays = {
+    register() {},
+    unregister() {},
+    close() {},
+    toast(message, opts = {}) {
+      toasts.push({ message, type: opts.type });
+    },
+  };
+
+  let onLogoutCalled = 0;
+  let failNetwork = true;
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+  const sidebar = createSidebar({
+    container: host,
+    store,
+    drafts,
+    overlays,
+    api: {
+      listConversations: async () => ({ items: [], pinnedItems: [] }),
+      logout: async () => {
+        if (failNetwork) {
+          const err = new Error("Network down");
+          err.status = 503;
+          throw err;
+        }
+        return { ok: true };
+      },
+    },
+    onLogout: () => {
+      onLogoutCalled += 1;
+    },
+    autoLoad: false,
+    doc,
+    win,
+  });
+  await sidebar.mount(host);
+
+  const failedRes = await sidebar.logout();
+  assert.equal(failedRes.ok, false);
+  assert.equal(onLogoutCalled, 0, "服务端未确认退出时绝不可触发本地退出回调");
+  assert.equal(store.getState().user?.id, "u13", "用户状态应保留以便重试");
+  assert.equal(drafts.loadDraft("")?.text, "未发完的重要草稿");
+  assert.ok(toasts.some((t) => t.type === "error" && t.message.includes("未能送达")));
+
+  failNetwork = false;
+  const okRes = await sidebar.logout();
+  assert.equal(okRes.ok, true);
+  assert.equal(onLogoutCalled, 1);
+  assert.equal(drafts.loadDraft("")?.text, "");
+
+  sidebar.destroy();
+  store.destroy();
+});
+
+test("Audit #16: Android WebView 下 CSV 导出优先通过原生 __geminiAndroidDownload 桥接而非 blob:", async () => {
+  const saved = [];
+  const { doc, win } = createMinimalDom();
+  win.__geminiAndroidDownload = {
+    saveBase64File(fileName, mimeType, base64Data) {
+      saved.push({ fileName, mimeType, text: Buffer.from(base64Data, "base64").toString("utf8") });
+      return true;
+    },
+  };
+  const container = doc.createElement("div");
+  const block = doc.createElement("div");
+  block.className = "gem-table-block";
+  block.setAttribute("data-table-index", "0");
+  const btn = doc.createElement("button");
+  btn.setAttribute("data-action", "export-csv");
+  const table = doc.createElement("table");
+  const tr = doc.createElement("tr");
+  const td1 = doc.createElement("td");
+  td1.textContent = "项目";
+  const td2 = doc.createElement("td");
+  td2.textContent = "状态";
+  tr.appendChild(td1);
+  tr.appendChild(td2);
+  table.appendChild(tr);
+  block.appendChild(btn);
+  block.appendChild(table);
+  container.appendChild(block);
+
+  const unbind = bindMarkdownInteractions(container, {
+    doc,
+    win,
+    overlays: { toast() {} },
+  });
+  // Dispatch delegated click targeting the export-csv button
+  for (const fn of container.listeners.get("click") || []) {
+    await fn({ target: btn });
+  }
+  unbind();
+
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].fileName, "gemini-table-1.csv");
+  assert.ok(saved[0].text.includes("项目"));
 });

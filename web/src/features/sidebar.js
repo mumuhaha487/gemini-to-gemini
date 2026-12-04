@@ -1625,8 +1625,18 @@ export function createSidebar(options = {}) {
     }
     try {
       await api.logout();
-    } catch {
-      // 退出登录网络失败仍安全清理本地会话
+    } catch (err) {
+      if (Number(err?.status || 0) !== 401) {
+        const translated = translateError(err, { role: store.getState().role });
+        overlays?.toast?.("退出登录未能送达服务器，当前会话可能仍然有效，请检查网络后重试", {
+          type: "error",
+          durationMs: 4200,
+        });
+        return {
+          ok: false,
+          error: translated.message || "退出登录未能送达服务器，请重试",
+        };
+      }
     }
     drafts?.clearAllDrafts?.();
     store.clearSession();

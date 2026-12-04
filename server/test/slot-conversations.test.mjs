@@ -132,7 +132,11 @@ describe("M03 slot-conversations engine", () => {
     if (browser) {
       await browser.close().catch(() => {});
     }
-    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Windows 上 SQLite WAL/Playwright 句柄延迟释放时允许静默忽略临时目录清理错误
+    }
   });
 
   test("pure helpers: normalizeCid, cursor encode/decode, and parseMaZiqcResponse", () => {

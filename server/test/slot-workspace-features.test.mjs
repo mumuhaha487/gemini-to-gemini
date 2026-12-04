@@ -83,7 +83,9 @@ after(async () => {
   await disposeTaskBrowser("slot-default-1");
   await disposeTaskBrowser("slot-task-1");
   if (tempDataDir && fs.existsSync(tempDataDir)) {
-    fs.rmSync(tempDataDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tempDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {}
   }
 });
 

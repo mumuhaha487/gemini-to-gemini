@@ -193,6 +193,7 @@ export function createServerRuntime({
       return res.status(401).json({
         ok: false,
         code: "SLOT_AUTH_EXPIRED",
+        authScope: "site",
         error: "未登录",
       });
     }
@@ -216,6 +217,7 @@ export function createServerRuntime({
       return res.status(401).json({
         ok: false,
         code: "SLOT_AUTH_EXPIRED",
+        authScope: "site",
         error: "登录状态已失效，请重新登录",
       });
     }

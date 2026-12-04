@@ -2398,3 +2398,158 @@ test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade,
     await pool.shutdownAll().catch(() => {});
   }
 });
+
+test("Audit #06 & #10 & #18: 上游401区分authScope、站内分享只读放行且拦截写操作、首次启动日志不泄露强密码", async () => {
+  seedIsolatedFixture();
+  const fakeBrowser = createFakeBrowserContext();
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    launchContextFn: async () => fakeBrowser.context,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+
+  const rtAlpha = pool.getSlotRuntime("slot-alpha");
+  await rtAlpha.ensureReady();
+  pool.registerConversationOwner("cid_shared_10", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
+
+  let simulateUpstreamExpired = false;
+  const app = express();
+  app.use(
+    createWorkspaceRouter({
+      db,
+      slotPool: pool,
+      requireAuth: makeTestAuthMiddleware(),
+      conversationsMod: {
+        listConversations: async () => {
+          if (simulateUpstreamExpired) {
+            const err = new Error("Redirected to accounts.google.com");
+            err.status = 401;
+            err.code = "SLOT_AUTH_EXPIRED";
+            throw err;
+          }
+          return { items: [], pinnedItems: [], hasMore: false, nextCursor: "" };
+        },
+        getConversation: async (_r, opts) => ({
+          cid: opts.cid,
+          title: "Shared Thread",
+          turns: [{ turnIndex: 0, role: "user", markdown: "Hello shared member" }],
+        }),
+        renameConversation: async (_r, opts) => ({ cid: opts.cid, title: opts.title }),
+        deleteConversation: async (_r, opts) => ({ cid: opts.cid, deleted: true }),
+        refreshMediaTokens: async (_r, opts) => ({
+          cid: opts.cid,
+          items: [{ mediaId: "m_shared", streamUrl: "/api/gemini/media/tok" }],
+        }),
+      },
+      chatActionsMod: {
+        createShareLink: async (_r, opts) => ({
+          cid: opts.cid,
+          mode: opts.mode,
+          url: `${opts.baseUrl}/#chat/${opts.cid}`,
+        }),
+      },
+    })
+  );
+
+  const srv = await startTestServer(app);
+  try {
+    // 1. Audit #06: 上游 401 必须返回 authScope === "upstream_slot"
+    simulateUpstreamExpired = true;
+    const up401 = await fetch(`${srv.baseUrl}/api/gemini/conversations`, {
+      headers: { Authorization: "Bearer tok-alice" },
+    });
+    assert.equal(up401.status, 401);
+    const up401Body = await up401.json();
+    assert.equal(up401Body.code, "SLOT_AUTH_EXPIRED");
+    assert.equal(up401Body.authScope, "upstream_slot", "上游槽位过期必须标注 upstream_slot 而非 site");
+    simulateUpstreamExpired = false;
+
+    // 2. Audit #10: 未分享前，同槽位 alice2 与跨槽位 bob 读取 cid_shared_10 均必须 403
+    const beforeShareSameSlot = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+      headers: { Authorization: "Bearer tok-alice2" },
+    });
+    assert.equal(beforeShareSameSlot.status, 403, "未生成站内分享前禁止同槽位他人读取");
+    const beforeShareCrossSlot = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+      headers: { Authorization: "Bearer tok-bob" },
+    });
+    assert.equal(beforeShareCrossSlot.status, 403, "未生成站内分享前禁止跨槽位他人读取");
+
+    // 3. 所有者 alice 生成 internal_link 后，同槽位 alice2 与跨槽位 bob 只读 GET 与 /media/refresh 均成功
+    const shareRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10/share`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "internal_link" }),
+    });
+    assert.equal(shareRes.status, 200);
+
+    for (const tok of ["tok-alice2", "tok-bob"]) {
+      const afterShare = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(afterShare.status, 200, `生成站内分享后，站内成员 (${tok}) 应可只读查看`);
+      const afterShareBody = await afterShare.json();
+      assert.equal(afterShareBody.readOnlyShared, true);
+      assert.equal(afterShareBody.title, "Shared Thread");
+
+      const mediaRefreshRes = await fetch(`${srv.baseUrl}/api/gemini/media/refresh`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ cid: "cid_shared_10", mediaIds: ["m_shared"] }),
+      });
+      assert.equal(mediaRefreshRes.status, 200, `站内分享查看者 (${tok}) 应能刷新该会话媒体令牌`);
+
+      // 4. 即使已分享，非所有者对 PATCH / DELETE 仍必须 403
+      const patchRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Hijacked" }),
+      });
+      assert.equal(patchRes.status, 403, `站内分享必须严格只读，禁止 (${tok}) 重命名`);
+
+      const delRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(delRes.status, 403, `站内分享必须严格只读，禁止 (${tok}) 删除`);
+    }
+
+    // 5. 所有者删除会话后，站内分享自动失效
+    const ownerDel = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer tok-alice" },
+    });
+    assert.equal(ownerDel.status, 200);
+    const afterDelete = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+      headers: { Authorization: "Bearer tok-bob" },
+    });
+    assert.equal(afterDelete.status, 403, "删除原会话后站内分享权限必须自动撤销");
+
+    // 6. Audit #18: db.mjs 使用默认用户名 + 自定义强密码初始化时，启动警告绝不打印明文强密码
+    const strongSecret = "MyCustomStrongPass_998877!";
+    const tmpInitDir = fs.mkdtempSync(path.join(TMP_ROOT, "db-init-sec-"));
+    const { spawnSync } = await import("node:child_process");
+    const dbFileUrl = new URL("../src/db.mjs", import.meta.url).href;
+    const child = spawnSync(
+      process.execPath,
+      ["-e", `import(${JSON.stringify(dbFileUrl)}).then(() => process.exit(0))`],
+      {
+        env: {
+          ...process.env,
+          DATA_DIR: tmpInitDir,
+          ADMIN_INIT_USER: "user",
+          ADMIN_INIT_PASSWORD: strongSecret,
+        },
+        encoding: "utf8",
+      }
+    );
+    assert.equal(child.status, 0);
+    const combinedLogs = `${child.stdout || ""}\n${child.stderr || ""}`;
+    assert.ok(combinedLogs.includes("SECURITY WARNING"), "使用默认用户名仍应输出安全提醒");
+    assert.equal(combinedLogs.includes(strongSecret), false, "启动日志严禁输出自定义管理员密码");
+  } finally {
+    await srv.close().catch(() => {});
+    await pool.shutdownAll().catch(() => {});
+  }
+});

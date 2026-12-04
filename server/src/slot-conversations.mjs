@@ -185,13 +185,13 @@ function assertNoConflictingTaskLease(runtime, targetCid = "") {
   }
 }
 
-async function assertUserAuthorizedForRuntime(runtime, userId, cid = "") {
+async function assertUserAuthorizedForRuntime(runtime, userId, cid = "", { allowInternalSharedRead = false } = {}) {
   const normUserId = String(userId ?? "").trim();
   if (!normUserId) {
     throw createRelayError(403, "FORBIDDEN", "请求缺少有效的用户标识");
   }
   if (typeof runtime?.isUserAuthorized === "function") {
-    const allowed = await runtime.isUserAuthorized(normUserId, cid);
+    const allowed = await runtime.isUserAuthorized(normUserId, cid, { allowInternalSharedRead });
     if (!allowed) {
       throw createRelayError(403, "FORBIDDEN", "当前用户无权访问此槽位会话资源");
     }
@@ -2003,9 +2003,12 @@ async function extractRawConversationFromUpstream(
   );
 }
 
-export async function getConversation(runtime, { userId, cid, force = false, signal = null } = {}) {
+export async function getConversation(
+  runtime,
+  { userId, cid, force = false, signal = null, allowInternalSharedRead = false } = {}
+) {
   const state = getSlotState(runtime);
-  const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid);
+  const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead });
   const normCid = assertValidCid(cid);
   assertSlotNotLoginLocked(runtime);
   throwIfAborted(signal);
@@ -2897,10 +2900,10 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid }) {
 
 export async function refreshMediaTokens(
   runtime,
-  { userId, cid, mediaIds = [], actorUserId = "", signal = null } = {}
+  { userId, cid, mediaIds = [], actorUserId = "", signal = null, allowInternalSharedRead = false } = {}
 ) {
   const state = getSlotState(runtime);
-  const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid);
+  const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead });
   const normActor = String(actorUserId ?? "").trim();
   if (normActor && normActor !== normUserId) {
     throw createRelayError(403, "FORBIDDEN", "禁止跨用户代签媒体令牌");

@@ -203,9 +203,13 @@ function seedDefaults() {
         )
         .run(crypto.randomUUID(), adminUser, hashPassword(adminPw), now, now);
       if (info.changes > 0) {
-        if (adminUser === "user" || adminPw === "password") {
+        if (!envAdminPw || adminPw === "password") {
           console.warn(
-            `[DB Bootstrap] [SECURITY WARNING] Initialized admin account "${adminUser}" with default password "${adminPw}". PLEASE CHANGE BOTH USERNAME AND PASSWORD IMMEDIATELY!`
+            `[DB Bootstrap] [SECURITY WARNING] Initialized admin account "${adminUser}" using the default password. PLEASE CHANGE BOTH USERNAME AND PASSWORD IMMEDIATELY!`
+          );
+        } else if (adminUser === "user") {
+          console.warn(
+            `[DB Bootstrap] [SECURITY WARNING] Initialized admin account "${adminUser}" from ADMIN_INIT_PASSWORD (default username in use). PLEASE RENAME THE ADMIN USERNAME IMMEDIATELY!`
           );
         } else {
           console.log(`[DB Bootstrap] Initialized admin account "${adminUser}" from ADMIN_INIT_PASSWORD.`);

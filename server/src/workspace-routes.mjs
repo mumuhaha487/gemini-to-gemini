@@ -129,6 +129,9 @@ function sendWorkspaceError(req, res, err, { fallbackStatus = 500, fallbackCode 
     fallbackCode,
     fallbackMessage,
   });
+  if (formatted.status === 401 && formatted.body && typeof formatted.body === "object") {
+    formatted.body.authScope = err?.authScope === "site" ? "site" : "upstream_slot";
+  }
   res.status(formatted.status).json(formatted.body);
 }
 
@@ -822,10 +825,15 @@ export function createWorkspaceRouter({
   /**
    * Authoritative user-to-slot binding & cross-slot / cross-user isolation check.
    */
-  function resolveIsolatedSlotContext(req, { cid = "", allowDuringLogin = false, allowUnownedTemp = false } = {}) {
+  function resolveIsolatedSlotContext(
+    req,
+    { cid = "", allowDuringLogin = false, allowUnownedTemp = false, allowInternalSharedRead = false } = {}
+  ) {
     const userId = String(req.user?.id ?? "").trim();
     if (!userId) {
-      throw createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录");
+      const siteErr = createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录");
+      siteErr.authScope = "site";
+      throw siteErr;
     }
 
     const fromCluster = Boolean(req.user?.fromCluster);
@@ -857,35 +865,63 @@ export function createWorkspaceRouter({
       throw createSlotError(403, "FORBIDDEN", "当前账号无权跨槽位访问其他槽位资源");
     }
 
-    if (!boundSlotId) {
+    const cleanCid = normalizeCid(cid);
+    let effectiveSlotId = boundSlotId;
+    let isSharedRead = false;
+    let sharedOwnerUserId = "";
+
+    if (cleanCid && allowInternalSharedRead) {
+      const ownOwner =
+        boundSlotId && typeof slotPool.getConversationOwner === "function"
+          ? slotPool.getConversationOwner(cleanCid, boundSlotId)
+          : null;
+      const isSelfOwned = Boolean(ownOwner && ownOwner.userId === userId);
+      if (!isSelfOwned && typeof slotPool.getInternalShare === "function") {
+        const shareRec = slotPool.getInternalShare(cleanCid);
+        if (shareRec && shareRec.slotId) {
+          effectiveSlotId = shareRec.slotId;
+          isSharedRead = true;
+          sharedOwnerUserId = String(shareRec.ownerUserId || "").trim();
+        }
+      }
+    }
+
+    if (!effectiveSlotId) {
       throw createSlotError(403, "FORBIDDEN", "当前账号未绑定可用槽位，请联系管理员配置");
     }
 
-    if (fromCluster && dbHandle) {
-      const slotRow = dbHandle.prepare("SELECT id, enabled FROM gemini_slots WHERE id = ?").get(boundSlotId);
+    if ((fromCluster || isSharedRead) && dbHandle) {
+      const slotRow = dbHandle.prepare("SELECT id, enabled FROM gemini_slots WHERE id = ?").get(effectiveSlotId);
       if (!slotRow) {
-        throw createSlotError(404, "NOT_FOUND", "从节点上指定的 Gemini 槽位不存在");
+        throw createSlotError(404, "NOT_FOUND", "指定的 Gemini 槽位不存在");
       }
       if (!slotRow.enabled) {
-        throw createSlotError(403, "FORBIDDEN", "从节点上指定的 Gemini 槽位已被停用");
+        throw createSlotError(403, "FORBIDDEN", "指定的 Gemini 槽位已被停用");
       }
     }
 
-    const cleanCid = normalizeCid(cid);
     if (cleanCid && typeof slotPool.assertConversationAccess === "function") {
-      slotPool.assertConversationAccess({ userId, slotId: boundSlotId, cid: cleanCid, allowUnownedTemp });
+      slotPool.assertConversationAccess({
+        userId,
+        slotId: effectiveSlotId,
+        cid: cleanCid,
+        allowUnownedTemp,
+        allowInternalSharedRead,
+      });
     }
 
-    const runtime = slotPool.getSlotRuntime(boundSlotId, {
+    const runtime = slotPool.getSlotRuntime(effectiveSlotId, {
       allowDuringLogin,
       createIfMissing: true,
     });
 
     return {
       userId,
-      slotId: boundSlotId,
+      slotId: effectiveSlotId,
       cid: cleanCid,
       runtime,
+      isSharedRead,
+      sharedOwnerUserId,
     };
   }
 
@@ -893,7 +929,9 @@ export function createWorkspaceRouter({
     try {
       const userId = String(req.user?.id ?? "").trim();
       if (!userId) {
-        sendWorkspaceError(req, res, createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录"));
+        const siteErr = createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录");
+        siteErr.authScope = "site";
+        sendWorkspaceError(req, res, siteErr);
         return;
       }
       const fromCluster = Boolean(req.user?.fromCluster);
@@ -1243,7 +1281,11 @@ export function createWorkspaceRouter({
   geminiSubRouter.get("/conversations/:cid", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { userId, slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const { userId, slotId, cid, runtime, isSharedRead, sharedOwnerUserId } = resolveIsolatedSlotContext(req, {
+        cid: req.params.cid,
+        allowInternalSharedRead: true,
+      });
+      const cacheOwnerUserId = isSharedRead ? sharedOwnerUserId || userId : userId;
       const force = req.query?.force === "1" || req.query?.force === "true";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
       const activeJob = Array.from(streamJobs.values()).find(
@@ -1251,7 +1293,11 @@ export function createWorkspaceRouter({
       ) || null;
 
       if (!force && localCache) {
-        const cachedConv = localCache.getConversationForUser(slotId, cid, { userId, runtime });
+        const cachedConv = localCache.getConversationForUser(slotId, cid, {
+          userId,
+          runtime,
+          allowSharedRead: Boolean(isSharedRead),
+        });
         if (cachedConv) {
           const ageMs = Date.now() - Number(cachedConv.syncedAt || 0);
           // Never serve an incomplete pending placeholder ([userTurn] only or "Getting started") when no job is running!
@@ -1284,7 +1330,7 @@ export function createWorkspaceRouter({
             ) {
               bgConvRefreshBySlot.add(slotId);
               void convApi
-                .getConversation(runtime, { userId, cid, force: false })
+                .getConversation(runtime, { userId, cid, force: false, allowInternalSharedRead: Boolean(isSharedRead) })
                 .then((fresh) => {
                   if (
                     fresh &&
@@ -1296,7 +1342,7 @@ export function createWorkspaceRouter({
                   ) {
                     const mediaUrls = getConversationMediaUrls(runtime, cid);
                     localCache.saveConversationText(slotId, cid, {
-                      userId,
+                      userId: cacheOwnerUserId,
                       title: fresh.title || "",
                       turns: fresh.turns,
                       taskMeta: fresh.taskMeta || null,
@@ -1314,6 +1360,7 @@ export function createWorkspaceRouter({
             res.json({
               ok: true,
               ...cachedConv,
+              ...(isSharedRead ? { readOnlyShared: true } : {}),
               ...(activeJob
                 ? {
                     isUpstreamGenerating: true,
@@ -1333,6 +1380,7 @@ export function createWorkspaceRouter({
         cid,
         force,
         signal: tracker.signal,
+        allowInternalSharedRead: Boolean(isSharedRead),
       });
       if (
         localCache &&
@@ -1345,7 +1393,7 @@ export function createWorkspaceRouter({
       ) {
         const mediaUrls = getConversationMediaUrls(runtime, cid);
         localCache.saveConversationText(slotId, cid, {
-          userId,
+          userId: cacheOwnerUserId,
           title: result.title || "",
           turns: result.turns,
           taskMeta: result.taskMeta || null,
@@ -1357,6 +1405,7 @@ export function createWorkspaceRouter({
       res.json({
         ok: true,
         ...result,
+        ...(isSharedRead ? { readOnlyShared: true } : {}),
         ...(activeJob
           ? {
               isUpstreamGenerating: true,
@@ -1475,7 +1524,10 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const rawCid = String(req.body?.cid ?? "").trim();
-      const { userId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: rawCid });
+      const { userId, cid, runtime, isSharedRead } = resolveIsolatedSlotContext(req, {
+        cid: rawCid,
+        allowInternalSharedRead: true,
+      });
       const mediaIds = Array.isArray(req.body?.mediaIds) ? req.body.mediaIds : [];
       const result = await convApi.refreshMediaTokens(runtime, {
         userId,
@@ -1483,6 +1535,7 @@ export function createWorkspaceRouter({
         mediaIds,
         actorUserId: userId,
         signal: tracker.signal,
+        allowInternalSharedRead: Boolean(isSharedRead),
       });
       if (slotPool?.localTextCache?.enabled && result?.items?.length > 0) {
         const freshUrls = getConversationMediaUrls(runtime, cid);
@@ -2092,7 +2145,7 @@ export function createWorkspaceRouter({
   geminiSubRouter.get("/conversations/:cid/generated-file", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid, allowInternalSharedRead: true });
       const rawTurnIdx = req.query?.turnIndex;
       const turnIndex = rawTurnIdx !== undefined && rawTurnIdx !== "" ? Number.parseInt(String(rawTurnIdx), 10) : -1;
       const rawFileIdx = req.query?.fileIndex;
@@ -2154,6 +2207,9 @@ export function createWorkspaceRouter({
         baseUrl,
         signal: tracker.signal,
       });
+      if (mode === "internal_link" && typeof slotPool.registerInternalShare === "function") {
+        slotPool.registerInternalShare(ctx.cid, { slotId: ctx.slotId, userId: ctx.userId });
+      }
       res.json({
         ok: true,
         ...result,

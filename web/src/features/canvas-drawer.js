@@ -335,7 +335,42 @@ function clampSplitRatio(ratio) {
   return Math.min(CANVAS_RESIZE_LIMITS.maxRatio, Math.max(0.28, Math.round(n * 1000) / 1000));
 }
 
+function encodeUtf8ToBase64(text) {
+  const str = String(text ?? "");
+  if (typeof TextEncoder === "function" && typeof btoa === "function") {
+    const bytes = new TextEncoder().encode(str);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(str, "utf8").toString("base64");
+  }
+  return "";
+}
+
 function defaultTriggerDownload({ filename, mimeType, content, downloadUrl, doc }) {
+  if (!downloadUrl) {
+    const androidBridge = globalThis.window?.__geminiAndroidDownload ?? null;
+    if (androidBridge && typeof androidBridge.saveBase64File === "function") {
+      const b64 = encodeUtf8ToBase64(String(content ?? ""));
+      if (b64) {
+        try {
+          androidBridge.saveBase64File(
+            String(filename || "canvas.txt"),
+            String(mimeType || "application/octet-stream"),
+            b64,
+          );
+          return true;
+        } catch {
+          // 降级到标准浏览器下载
+        }
+      }
+    }
+  }
   if (!doc || typeof doc.createElement !== "function") return false;
   let objectUrl = "";
   try {

@@ -777,11 +777,11 @@ export class LocalTextCacheStore {
     }
   }
 
-  getConversationForUser(slotId, cid, { userId = "", runtime = null } = {}) {
+  getConversationForUser(slotId, cid, { userId = "", runtime = null, allowSharedRead = false } = {}) {
     const rec = this.getRawConversationRecord(slotId, cid);
     if (!rec || !Array.isArray(rec.turns) || rec.turns.length === 0) return null;
     const uid = String(userId || "").trim();
-    if (rec.userId && uid && rec.userId !== uid) {
+    if (!allowSharedRead && rec.userId && uid && rec.userId !== uid) {
       return null;
     }
     const { turns, missingMediaSign } = rehydrateCachedTurns(rec.turns, {
