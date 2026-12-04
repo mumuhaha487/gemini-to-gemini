@@ -281,6 +281,7 @@ export function createTaskPanel(options = {}) {
   const onRelease = typeof options.onRelease === "function" ? options.onRelease : null;
   const onClose = typeof options.onClose === "function" ? options.onClose : null;
   const onStateChange = typeof options.onStateChange === "function" ? options.onStateChange : null;
+  const onConversationSync = typeof options.onConversationSync === "function" ? options.onConversationSync : null;
 
   let containerEl = null;
   let splitContainerEl = options.splitContainer ?? null;
@@ -463,11 +464,12 @@ export function createTaskPanel(options = {}) {
     }
 
     const run = (async () => {
+      let apiReleaseResponse = null;
       try {
         if (useBeacon) {
           const beaconFn = resolveSendBeaconFn();
           if (beaconFn) {
-            const bodyJson = JSON.stringify({ cid: resolvedCid });
+            const bodyJson = JSON.stringify({ cid: resolvedCid, reason });
             const payload =
               typeof Blob === "function"
                 ? new Blob([bodyJson], { type: "application/json" })
@@ -478,8 +480,14 @@ export function createTaskPanel(options = {}) {
             }
           }
         }
-        await api.releaseTask({ cid: resolvedCid });
-        return { ok: true, released: true };
+        apiReleaseResponse = await api.releaseTask({ cid: resolvedCid, reason });
+        return {
+          ok: true,
+          released: true,
+          watchRequestId: String(apiReleaseResponse?.watchRequestId || "").trim(),
+          isUpstreamGenerating: Boolean(apiReleaseResponse?.isUpstreamGenerating),
+          relinquishedNative: Boolean(apiReleaseResponse?.relinquishedNative),
+        };
       } catch (err) {
         return {
           ok: false,
@@ -493,7 +501,7 @@ export function createTaskPanel(options = {}) {
         }
         if (onRelease) {
           try {
-            onRelease({ cid: resolvedCid, reason });
+            onRelease({ cid: resolvedCid, reason, response: apiReleaseResponse });
           } catch {
             // 忽略外部回调异常
           }
@@ -649,6 +657,20 @@ export function createTaskPanel(options = {}) {
           }
           render();
           notifyStateChange();
+        }
+      }
+      return;
+    }
+
+    if (eventName === "conversation_sync") {
+      if (data && typeof data === "object" && onConversationSync) {
+        try {
+          onConversationSync({
+            ...data,
+            cid: String(data.cid || activeCid || "").trim(),
+          });
+        } catch {
+          // 忽略外部同步回调异常
         }
       }
       return;

@@ -17,6 +17,7 @@ import {
   listConversations,
   getConversation,
   getConversationMediaUrls,
+  extractLiveConversationFromOpenPage,
   pinConversation,
   renameConversation,
   deleteConversation,
@@ -74,6 +75,7 @@ import {
   takeoverTask,
   releaseTask,
   forwardTaskInput,
+  inspectRemoteBrowserSurface,
 } from "./slot-task-browser.mjs";
 
 /**
@@ -1402,16 +1404,31 @@ export function createWorkspaceRouter({
           mediaUrlMap: mediaUrls,
         });
       }
+      let effectiveActiveJob = activeJob;
+      if (!effectiveActiveJob && !isSharedRead && result?.isUpstreamGenerating && !result?.isTemporary) {
+        const openPage =
+          (typeof runtime.getPageForCid === "function" ? runtime.getPageForCid(cid) : null) || runtime.page;
+        const surface = openPage ? await inspectRemoteBrowserSurface(openPage) : null;
+        if (surface?.activitySig) {
+          const watchReqId = startResumedTaskWatchJob(
+            { userId, slotId, cid, runtime },
+            { initialSurface: surface }
+          );
+          if (watchReqId) {
+            effectiveActiveJob = streamJobs.get(watchReqId) || { requestId: watchReqId, mode: "task", model: result.model || "" };
+          }
+        }
+      }
       res.json({
         ok: true,
         ...result,
         ...(isSharedRead ? { readOnlyShared: true } : {}),
-        ...(activeJob
+        ...(effectiveActiveJob
           ? {
               isUpstreamGenerating: true,
-              activeRequestId: activeJob.requestId,
-              ...(activeJob.model ? { model: activeJob.model } : {}),
-              ...(activeJob.mode ? { mode: activeJob.mode } : {}),
+              activeRequestId: effectiveActiveJob.requestId,
+              ...(effectiveActiveJob.model ? { model: effectiveActiveJob.model } : {}),
+              ...(effectiveActiveJob.mode ? { mode: effectiveActiveJob.mode } : {}),
             }
           : {}),
       });
@@ -3190,7 +3207,237 @@ export function createWorkspaceRouter({
     }
   });
 
-  // ================= M05 TASK REMOTE BROWSER CONTROL =================
+  // ================= M05 TASK REMOTE BROWSER CONTROL & LIVE RESUME SYNC =================
+
+  async function syncLiveConversationSnapshot(runtime, page, { slotId, userId, cid }) {
+    const cleanCid = normalizeCid(cid);
+    if (!runtime || !page || !cleanCid || !userId) return null;
+    const extractFn = convApi.extractLiveConversationFromOpenPage || extractLiveConversationFromOpenPage;
+    if (typeof extractFn !== "function") return null;
+    const snap = await extractFn(runtime, page, { userId, cid: cleanCid });
+    if (!snap || !Array.isArray(snap.turns) || snap.turns.length === 0) return null;
+
+    if (
+      !snap.isUpstreamGenerating &&
+      !snap.taskMeta?.pendingConfirmation &&
+      slotPool?.localTextCache?.enabled
+    ) {
+      try {
+        const mediaUrls = getConversationMediaUrls(runtime, cleanCid);
+        slotPool.localTextCache.saveConversationText(slotId, cleanCid, {
+          userId,
+          title: snap.title || "",
+          turns: snap.turns,
+          taskMeta: snap.taskMeta || null,
+          model: snap.model || "",
+          mode: snap.mode || "task",
+          mediaUrlMap: mediaUrls,
+        });
+      } catch {}
+    }
+    return snap;
+  }
+
+  function startResumedTaskWatchJob(ctx, { initialSurface = null, maxIdleMs = 20_000, maxTotalMs = 5 * 60_000 } = {}) {
+    const cleanCid = normalizeCid(ctx?.cid);
+    if (!cleanCid || !ctx?.userId || !ctx?.runtime) return "";
+
+    // Reuse existing active stream/watch job for this exact (slotId, cid, userId)
+    for (const existing of streamJobs.values()) {
+      if (
+        !existing.done &&
+        !existing.stopping &&
+        existing.slotId === ctx.slotId &&
+        existing.userId === ctx.userId &&
+        normalizeCid(existing.cid) === cleanCid
+      ) {
+        return existing.requestId;
+      }
+    }
+
+    const requestId = `watch_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
+    const jobController = new AbortController();
+    const startedAt = Date.now();
+    const job = {
+      requestId,
+      userId: ctx.userId,
+      slotId: ctx.slotId,
+      cid: cleanCid,
+      mode: "task",
+      model: "",
+      provisionalTitle: "",
+      startedAt,
+      done: false,
+      stopping: false,
+      doneAt: 0,
+      seq: 0,
+      events: [],
+      subscribers: new Set(),
+      controller: jobController,
+      orphanTimer: null,
+      terminalEmitted: false,
+      isWatchJob: true,
+      snapshot: {
+        markdown: "",
+        thinking: { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
+        media: null,
+        canvases: null,
+        citations: null,
+        richCards: null,
+        generatedFiles: null,
+        actionConfirmation: null,
+        interactiveCards: null,
+      },
+    };
+    pruneStreamJobs();
+    streamJobs.set(requestId, job);
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: cleanCid });
+    }
+    ctx.runtime?.registerAbort?.(requestId, jobController);
+
+    const emitWatchEvent = (eventName, payload = {}) => {
+      if (job.done) return false;
+      job.seq += 1;
+      const enriched = {
+        ...payload,
+        seq: job.seq,
+        userId: ctx.userId,
+        cid: cleanCid,
+        requestId,
+      };
+      const frame = { seq: job.seq, event: eventName, data: enriched };
+      job.events.push(frame);
+      if (job.events.length > MAX_JOB_EVENTS) {
+        job.events.splice(0, job.events.length - MAX_JOB_EVENTS);
+      }
+      if (eventName === "done" || eventName === "error") {
+        job.terminalEmitted = true;
+      }
+      for (const sub of Array.from(job.subscribers)) {
+        sub.send(frame);
+      }
+      return true;
+    };
+
+    void (async () => {
+      let lastSig = String(initialSurface?.activitySig || "");
+      let sawActivity = Boolean(initialSurface?.isUpstreamGenerating);
+      let idleAfterActivityChecks = 0;
+      let lastSnap = null;
+      const deadline = startedAt + maxTotalMs;
+      const idleStartDeadline = startedAt + maxIdleMs;
+
+      try {
+        while (!job.stopping && !jobController.signal.aborted && Date.now() < deadline) {
+          const page =
+            (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(cleanCid) : null) ||
+            ctx.runtime.page;
+          if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
+            break;
+          }
+
+          const surface = await inspectRemoteBrowserSurface(page);
+          if (!surface.activitySig) {
+            break;
+          }
+          if (surface.pageCid && normalizeCid(surface.pageCid) !== cleanCid) {
+            break;
+          }
+
+          const changed = surface.activitySig !== lastSig;
+          if (surface.isUpstreamGenerating || changed) {
+            sawActivity = true;
+            idleAfterActivityChecks = 0;
+          } else if (sawActivity) {
+            idleAfterActivityChecks += 1;
+          }
+
+          if (changed || (sawActivity && !lastSnap)) {
+            lastSig = surface.activitySig;
+            const snap = await syncLiveConversationSnapshot(ctx.runtime, page, {
+              slotId: ctx.slotId,
+              userId: ctx.userId,
+              cid: cleanCid,
+            });
+            if (snap) {
+              lastSnap = snap;
+              emitWatchEvent("conversation_sync", snap);
+            }
+          }
+
+          if (!sawActivity && Date.now() >= idleStartDeadline) {
+            break;
+          }
+          if (sawActivity && !surface.isUpstreamGenerating && idleAfterActivityChecks >= 2) {
+            // One final settled snapshot before finishing cleanly
+            const finalSnap = await syncLiveConversationSnapshot(ctx.runtime, page, {
+              slotId: ctx.slotId,
+              userId: ctx.userId,
+              cid: cleanCid,
+            });
+            if (finalSnap) {
+              lastSnap = finalSnap;
+              emitWatchEvent("conversation_sync", finalSnap);
+            }
+            break;
+          }
+
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, surface.isUpstreamGenerating ? 1200 : 1600);
+            t.unref?.();
+          });
+        }
+      } catch {
+        // Watch job exits silently on transient page close
+      } finally {
+        if (!job.terminalEmitted) {
+          const lastModelTurn = Array.isArray(lastSnap?.turns)
+            ? [...lastSnap.turns].reverse().find((t) => t?.role === "model") || null
+            : null;
+          emitWatchEvent("done", {
+            stopped: Boolean(job.stopping),
+            hasComputer: Boolean(lastSnap?.taskMeta?.hasComputerUse),
+            turn: lastModelTurn,
+          });
+        }
+        job.done = true;
+        job.doneAt = Date.now();
+        for (const sub of Array.from(job.subscribers)) {
+          sub.close();
+        }
+        if (typeof slotPool.clearRequestOwner === "function") {
+          slotPool.clearRequestOwner(requestId);
+        }
+        ctx.runtime?.clearAbort?.(requestId);
+      }
+    })();
+
+    return requestId;
+  }
+
+  geminiSubRouter.post("/conversations/:cid/watch", async (req, res) => {
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const page =
+        (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(ctx.cid) : null) ||
+        ctx.runtime.page;
+      const surface = page ? await inspectRemoteBrowserSurface(page) : null;
+      if (!surface?.activitySig) {
+        res.json({ ok: true, cid: ctx.cid, watchRequestId: "", isUpstreamGenerating: false });
+        return;
+      }
+      const watchRequestId = startResumedTaskWatchJob(ctx, { initialSurface: surface });
+      res.json({
+        ok: true,
+        cid: ctx.cid,
+        watchRequestId,
+        isUpstreamGenerating: Boolean(surface.isUpstreamGenerating),
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
 
   geminiSubRouter.get("/task/stream", async (req, res) => {
     try {
@@ -3200,6 +3447,12 @@ export function createWorkspaceRouter({
         userId: ctx.userId,
         cid: ctx.cid,
         heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        onConversationActivity: async ({ runtime, page, userId, cid }) =>
+          syncLiveConversationSnapshot(runtime, page, {
+            slotId: ctx.slotId,
+            userId,
+            cid,
+          }),
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -3228,14 +3481,37 @@ export function createWorkspaceRouter({
       if (!req._body && Object.keys(body).length > 0) {
         req.body = body;
       }
+      const reason = String(body.reason || "user").trim().slice(0, 80) || "user";
       const ctx = resolveIsolatedSlotContext(req, { cid: body.cid, allowDuringLogin: true });
       const result = await taskApi.releaseTask(ctx.runtime, {
         userId: ctx.userId,
         cid: ctx.cid,
         force: isAdminUser(req.user) && Boolean(body.force),
-        reason: String(body.reason || "user").trim().slice(0, 80) || "user",
+        reason,
       });
-      res.json({ ok: true, ...result });
+
+      let watchRequestId = "";
+      let isUpstreamGenerating = false;
+      const targetCid = normalizeCid(result?.cid || ctx.cid);
+      if (targetCid && reason !== "conversation_changed" && reason !== "slot_suspended") {
+        const page =
+          (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(targetCid) : null) ||
+          ctx.runtime.page;
+        const surface = page ? await inspectRemoteBrowserSurface(page) : null;
+        if (surface?.activitySig && (result?.relinquishedNative || surface.isUpstreamGenerating)) {
+          isUpstreamGenerating = Boolean(surface.isUpstreamGenerating || result?.relinquishedNative);
+          watchRequestId = startResumedTaskWatchJob(
+            { ...ctx, cid: targetCid },
+            { initialSurface: surface }
+          );
+        }
+      }
+
+      res.json({
+        ok: true,
+        ...result,
+        ...(watchRequestId ? { watchRequestId, isUpstreamGenerating } : {}),
+      });
     } catch (err) {
       sendWorkspaceError(req, res, err);
     }

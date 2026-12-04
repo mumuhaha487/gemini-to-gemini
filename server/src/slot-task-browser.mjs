@@ -21,7 +21,12 @@ export const DEFAULT_TASK_HEARTBEAT_MS = 15_000;
 export const DEFAULT_CDP_MIN_FRAME_INTERVAL_MS = 150;
 export const DEFAULT_FALLBACK_CAPTURE_INTERVAL_MS = 500;
 export const DEFAULT_CDP_QUALITY = 65;
+export const DEFAULT_REMOTE_BROWSER_QUALITY = 72;
 export const DEFAULT_CDP_STARTUP_TIMEOUT_MS = 1500;
+export const DEFAULT_CLIP_TAKEOVER_INTERVAL_MS = 180;
+export const DEFAULT_CLIP_ACTIVE_INTERVAL_MS = 350;
+export const DEFAULT_CLIP_IDLE_INTERVAL_MS = 900;
+export const DEFAULT_ACTIVITY_SYNC_THROTTLE_MS = 900;
 
 export const SUPPORTED_TASK_INPUT_TYPES = Object.freeze([
   "click",
@@ -325,6 +330,293 @@ function assertRuntime(runtime) {
   return runtime;
 }
 
+function computeFastFrameSignature(base64Str) {
+  const s = String(base64Str || "");
+  if (!s) return "";
+  const len = s.length;
+  if (len <= 192) return `${len}:${s}`;
+  const mid = Math.floor(len / 2);
+  return `${len}:${s.slice(0, 64)}:${s.slice(mid - 32, mid + 32)}:${s.slice(-64)}`;
+}
+
+const EMPTY_SURFACE_INFO = Object.freeze({
+  rect: null,
+  targetKind: "full_page",
+  nativeInControl: false,
+  canNativeTakeControl: false,
+  canOpenRemoteBrowser: false,
+  pageCid: "",
+  activitySig: "",
+  isUpstreamGenerating: false,
+  planStatusText: "",
+  turnCount: 0,
+});
+
+/**
+ * Inspects the Gemini page (< 1ms DOM eval) to locate the native cloud Chrome `<vnc-viewer> canvas`
+ * (or `<computer-use-panel>` viewport) plus takeover state and a tiny conversation-activity fingerprint.
+ * Safely returns EMPTY_SURFACE_INFO on synthetic test mocks or non-Gemini pages.
+ */
+export async function inspectRemoteBrowserSurface(page) {
+  if (!page || typeof page.evaluate !== "function") return EMPTY_SURFACE_INFO;
+  if (typeof page.isClosed === "function" && page.isClosed()) return EMPTY_SURFACE_INFO;
+  try {
+    const res = await page.evaluate(() => {
+      const vw = Math.max(1, window.innerWidth || document.documentElement?.clientWidth || 1280);
+      const vh = Math.max(1, window.innerHeight || document.documentElement?.clientHeight || 800);
+      const isVisible = (el, minW = 1, minH = 1) => {
+        if (!el) return null;
+        const cs = window.getComputedStyle(el);
+        if (!cs || cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) {
+          return null;
+        }
+        const r = el.getBoundingClientRect();
+        if (!r || r.width < minW || r.height < minH) return null;
+        const x = Math.max(0, Math.floor(r.left));
+        const y = Math.max(0, Math.floor(r.top));
+        const right = Math.min(vw, Math.ceil(r.right));
+        const bottom = Math.min(vh, Math.ceil(r.bottom));
+        const width = Math.max(0, right - x);
+        const height = Math.max(0, bottom - y);
+        if (width < minW || height < minH) return null;
+        return { x, y, width, height };
+      };
+
+      let rect = null;
+      let targetKind = "full_page";
+
+      const p1Selectors = [
+        'vnc-viewer [data-test-id="vnc-viewer-screen"] canvas',
+        "vnc-viewer canvas",
+        "computer-use-panel canvas",
+      ];
+      for (const sel of p1Selectors) {
+        const el = document.querySelector(sel);
+        const r = isVisible(el, 120, 100);
+        if (r) {
+          rect = r;
+          targetKind = "vnc_canvas";
+          break;
+        }
+      }
+
+      if (!rect) {
+        const p2Selectors = [
+          "computer-use-panel .iframe-container img",
+          'computer-use-panel [data-test-id="vnc-viewer-screen"]',
+          "computer-use-panel .iframe-container",
+        ];
+        for (const sel of p2Selectors) {
+          const el = document.querySelector(sel);
+          const r = isVisible(el, 120, 100);
+          if (r) {
+            rect = r;
+            targetKind = "remote_browser_screen";
+            break;
+          }
+        }
+      }
+
+      if (!rect) {
+        const p3Selectors = [
+          "computer-use-panel .floating-container",
+          '[data-test-id="computer-use-panel-wrapper"]',
+        ];
+        for (const sel of p3Selectors) {
+          const el = document.querySelector(sel);
+          const r = isVisible(el, 160, 120);
+          if (r) {
+            rect = r;
+            targetKind = "computer_panel";
+            break;
+          }
+        }
+      }
+
+      const nativeInControl = Boolean(
+        isVisible(document.querySelector('button[data-test-id="relinquish-control-button"]')) ||
+          isVisible(document.querySelector('button[data-test-id="mobile-relinquish-control-button"]')) ||
+          document.querySelector("computer-use-panel .in-control")
+      );
+      const canNativeTakeControl = Boolean(
+        document.querySelector('button[data-test-id="take-control-button"], button[data-test-id="mobile-take-control-button"]')
+      );
+      const canOpenRemoteBrowser = Boolean(
+        isVisible(document.querySelector('button[data-test-id="remy-combined-metadata-button"]')) ||
+          isVisible(document.querySelector('button[aria-label*="remote browser" i]')) ||
+          isVisible(document.querySelector("computer-use-action-menu button"))
+      );
+
+      // Lightweight < 1ms conversation activity fingerprint (zero heavy serialization)
+      const pathMatch = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+      const pageCid = pathMatch ? pathMatch[1] : "";
+      const userCount = document.querySelectorAll('user-query, user-query-content, [data-role="user"]').length;
+      const modelEls = document.querySelectorAll('model-response, [data-role="model"]');
+      const lastModel = modelEls.length > 0 ? modelEls[modelEls.length - 1] : null;
+      const lastModelText = lastModel ? String(lastModel.innerText || lastModel.textContent || "") : "";
+      const stopCandidates = Array.from(
+        document.querySelectorAll(
+          'input-area-v2 button[aria-label*="Stop" i], input-area-v2 button[aria-label*="停止"], .send-button-container button[aria-label*="Stop" i], button.stop-button, button[data-test-id="stop-button"], button.stop-task-button'
+        )
+      );
+      const isUpstreamGenerating = stopCandidates.some((b) => Boolean(isVisible(b, 8, 8)));
+      const planPillEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
+      const planStatusText = planPillEl ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+      const turnCount = userCount + modelEls.length;
+      const activitySig = `${pageCid}|${userCount}|${modelEls.length}|${lastModelText.length}|${lastModelText.slice(-48)}|${isUpstreamGenerating ? 1 : 0}|${planStatusText}`;
+
+      return {
+        __g2gSurface: true,
+        rect,
+        targetKind,
+        nativeInControl,
+        canNativeTakeControl,
+        canOpenRemoteBrowser,
+        pageCid,
+        activitySig,
+        isUpstreamGenerating,
+        planStatusText,
+        turnCount,
+      };
+    });
+    if (!res || typeof res !== "object" || res.__g2gSurface !== true) {
+      return EMPTY_SURFACE_INFO;
+    }
+    return {
+      rect: res.rect && res.rect.width >= 100 && res.rect.height >= 80 ? res.rect : null,
+      targetKind: String(res.targetKind || "full_page"),
+      nativeInControl: Boolean(res.nativeInControl),
+      canNativeTakeControl: Boolean(res.canNativeTakeControl),
+      canOpenRemoteBrowser: Boolean(res.canOpenRemoteBrowser),
+      pageCid: String(res.pageCid || ""),
+      activitySig: String(res.activitySig || ""),
+      isUpstreamGenerating: Boolean(res.isUpstreamGenerating),
+      planStatusText: String(res.planStatusText || ""),
+      turnCount: Number(res.turnCount) || 0,
+    };
+  } catch {
+    return EMPTY_SURFACE_INFO;
+  }
+}
+
+export async function ensureGeminiRemoteBrowserOpen(page) {
+  let info = await inspectRemoteBrowserSurface(page);
+  if (info.rect || !info.canOpenRemoteBrowser) return info;
+
+  try {
+    const openedMenu = await page.evaluate(() => {
+      const btn =
+        document.querySelector('button[data-test-id="remy-combined-metadata-button"]') ||
+        document.querySelector('button[aria-label*="remote browser" i]') ||
+        document.querySelector("computer-use-action-menu button");
+      if (!btn) return false;
+      btn.click();
+      return true;
+    });
+    if (openedMenu !== true) return info;
+
+    await new Promise((r) => setTimeout(r, 180));
+
+    const clickedItem = await page.evaluate(() => {
+      const items = Array.from(
+        document.querySelectorAll('.remy-computer-use-menu button[role="menuitem"], div[role="menu"] button[role="menuitem"]')
+      );
+      const target = items.find((el) =>
+        /view remote browser|remote browser|远程浏览器/i.test(String(el.innerText || el.textContent || ""))
+      );
+      if (!target) return false;
+      target.click();
+      return true;
+    });
+    if (clickedItem !== true) {
+      // Dismiss menu if "View remote browser" wasn't present (e.g., code-only task)
+      await page.keyboard?.press?.("Escape").catch(() => {});
+      return info;
+    }
+
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise((r) => setTimeout(r, 150));
+      info = await inspectRemoteBrowserSurface(page);
+      if (info.rect) return info;
+    }
+  } catch {
+    // Non-fatal: fall back gracefully
+  }
+  return info;
+}
+
+export async function activateNativeGeminiTakeover(page) {
+  let info = await ensureGeminiRemoteBrowserOpen(page);
+  if (info.nativeInControl) return info;
+  if (!info.canNativeTakeControl && !info.rect) return info;
+
+  try {
+    // Hover over vnc-viewer if present so scrim reveals cleanly, then click native take-control button
+    if (info.rect && page.mouse?.move) {
+      await page.mouse
+        .move(info.rect.x + Math.round(info.rect.width / 2), info.rect.y + Math.round(info.rect.height / 2))
+        .catch(() => {});
+    }
+    const clicked = await page.evaluate(() => {
+      const btn =
+        document.querySelector('button[data-test-id="take-control-button"]') ||
+        document.querySelector('button[data-test-id="mobile-take-control-button"]');
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      return true;
+    });
+    if (clicked === true) {
+      for (let i = 0; i < 8; i += 1) {
+        await new Promise((r) => setTimeout(r, 120));
+        info = await inspectRemoteBrowserSurface(page);
+        if (info.nativeInControl) return info;
+      }
+    }
+  } catch {
+    // Ignore native takeover error
+  }
+  return await inspectRemoteBrowserSurface(page);
+}
+
+export async function relinquishNativeGeminiControl(page) {
+  if (!page || typeof page.evaluate !== "function") return { relinquishedNative: false };
+  if (typeof page.isClosed === "function" && page.isClosed()) return { relinquishedNative: false };
+  try {
+    const clicked = await page.evaluate(() => {
+      const btn =
+        document.querySelector('button[data-test-id="relinquish-control-button"]') ||
+        document.querySelector('button[data-test-id="mobile-relinquish-control-button"]');
+      if (!btn || btn.disabled) return false;
+      const r = btn.getBoundingClientRect();
+      if (!r || r.width <= 0 || r.height <= 0) return false;
+      btn.click();
+      return true;
+    });
+    if (clicked === true) {
+      await new Promise((r) => setTimeout(r, 260));
+      return { relinquishedNative: true };
+    }
+  } catch {
+    // Ignore
+  }
+  return { relinquishedNative: false };
+}
+
+async function focusRemoteBrowserCanvas(page) {
+  if (!page || typeof page.evaluate !== "function") return;
+  try {
+    await page.evaluate(() => {
+      const canvas =
+        document.querySelector('vnc-viewer [data-test-id="vnc-viewer-screen"] canvas') ||
+        document.querySelector("vnc-viewer canvas") ||
+        document.querySelector("computer-use-panel canvas");
+      if (canvas && document.activeElement !== canvas && typeof canvas.focus === "function") {
+        canvas.focus();
+      }
+    });
+  } catch {}
+}
+
 export class SlotTaskBrowserController {
   constructor(options = {}) {
     this._leaseTtlMs = clamp(
@@ -362,13 +654,20 @@ export class SlotTaskBrowserController {
         slotId: key,
         runtime: null,
         observers: new Set(),
-        mode: "idle", // "idle" | "cdp" | "fallback_screenshot"
+        mode: "idle", // "idle" | "cdp" | "fallback_screenshot" | "remote_browser_clip"
         cdpSession: null,
         cdpFrameHandler: null,
         cdpStartupTimer: null,
         cdpReceivedFirstFrame: false,
         lastBroadcastAt: 0,
         fallbackTimer: null,
+        clipTimer: null,
+        surfaceProbeTimer: null,
+        activeCropRect: null, // { x, y, width, height, targetKind }
+        lastFrameSig: "",
+        lastActivitySig: "",
+        lastActivitySyncAt: 0,
+        activitySyncInFlight: false,
         captureInFlight: false,
         postInputCaptureTimer: null,
         lastFrame: null,
@@ -472,11 +771,21 @@ export class SlotTaskBrowserController {
       clearInterval(state.fallbackTimer);
       state.fallbackTimer = null;
     }
+    if (state.clipTimer) {
+      clearTimeout(state.clipTimer);
+      state.clipTimer = null;
+    }
+    if (state.surfaceProbeTimer) {
+      clearInterval(state.surfaceProbeTimer);
+      state.surfaceProbeTimer = null;
+    }
     if (state.postInputCaptureTimer) {
       clearTimeout(state.postInputCaptureTimer);
       state.postInputCaptureTimer = null;
     }
     state.cdpReceivedFirstFrame = false;
+    state.activeCropRect = null;
+    state.lastFrameSig = "";
 
     const cdp = state.cdpSession;
     const handler = state.cdpFrameHandler;
@@ -499,6 +808,250 @@ export class SlotTaskBrowserController {
         await cdp.detach();
       } catch {}
     }
+  }
+
+  _maybeNotifyConversationActivity(state, runtime, page, surfaceInfo) {
+    if (state.disposing || state.observers.size === 0) return;
+    const sig = String(surfaceInfo?.activitySig || "").trim();
+    if (!sig) return;
+    const now = this._nowFn();
+    if (!state.lastActivitySig) {
+      // Seed baseline fingerprint; if upstream is already actively generating, trigger an immediate sync too
+      state.lastActivitySig = sig;
+      if (!surfaceInfo.isUpstreamGenerating) {
+        return;
+      }
+    } else if (sig === state.lastActivitySig) {
+      return;
+    }
+    if (state.activitySyncInFlight || now - state.lastActivitySyncAt < DEFAULT_ACTIVITY_SYNC_THROTTLE_MS) {
+      return;
+    }
+
+    state.lastActivitySig = sig;
+    state.lastActivitySyncAt = now;
+    state.activitySyncInFlight = true;
+
+    const observersSnapshot = Array.from(state.observers).filter(
+      (obs) => obs && !obs.closed && typeof obs.onConversationActivity === "function"
+    );
+    if (observersSnapshot.length === 0) {
+      state.activitySyncInFlight = false;
+      return;
+    }
+
+    void (async () => {
+      try {
+        const seenKeys = new Set();
+        for (const obs of observersSnapshot) {
+          if (state.disposing || obs.closed) continue;
+          const targetCid = String(obs.cid || surfaceInfo.pageCid || "").trim();
+          const dedupKey = `${obs.userId}:${targetCid}`;
+          if (!targetCid || seenKeys.has(dedupKey)) continue;
+          seenKeys.add(dedupKey);
+          const syncPayload = await obs.onConversationActivity({
+            runtime,
+            page,
+            userId: obs.userId,
+            cid: targetCid,
+            isUpstreamGenerating: Boolean(surfaceInfo.isUpstreamGenerating),
+            planStatusText: String(surfaceInfo.planStatusText || ""),
+          });
+          if (!syncPayload || state.disposing) continue;
+          for (const targetObs of Array.from(state.observers)) {
+            if (targetObs.closed) continue;
+            if (targetObs.userId === obs.userId && (!targetObs.cid || targetObs.cid === targetCid)) {
+              this._writeObserverEvent(targetObs, "conversation_sync", {
+                ...syncPayload,
+                cid: targetCid,
+                timestamp: this._nowFn(),
+              });
+            }
+          }
+        }
+      } catch {
+        // Activity sync failure must never disrupt live remote browser streaming
+      } finally {
+        state.activitySyncInFlight = false;
+      }
+    })();
+  }
+
+  _scheduleNextClipTick(state, runtime, delayMs) {
+    if (state.disposing || state.observers.size === 0 || state.mode !== "remote_browser_clip") return;
+    if (state.clipTimer) {
+      clearTimeout(state.clipTimer);
+      state.clipTimer = null;
+    }
+    state.clipTimer = setTimeout(() => {
+      state.clipTimer = null;
+      if (state.disposing || state.observers.size === 0 || state.mode !== "remote_browser_clip") return;
+      this._captureRemoteBrowserClipFrame(state, runtime).catch(() => {});
+    }, Math.max(80, Number(delayMs) || DEFAULT_CLIP_ACTIVE_INTERVAL_MS));
+    state.clipTimer.unref?.();
+  }
+
+  async _captureRemoteBrowserClipFrame(state, runtime, { forceBroadcast = false } = {}) {
+    if (state.disposing || state.observers.size === 0 || state.mode !== "remote_browser_clip") return;
+    if (state.captureInFlight) {
+      this._scheduleNextClipTick(state, runtime, DEFAULT_CLIP_TAKEOVER_INTERVAL_MS);
+      return;
+    }
+    const page = this._resolveTargetPage(state, runtime);
+    if (!page) return;
+
+    state.captureInFlight = true;
+    let nextDelay = DEFAULT_CLIP_IDLE_INTERVAL_MS;
+    try {
+      const surface = await inspectRemoteBrowserSurface(page);
+      if (state.disposing || state.observers.size === 0 || state.mode !== "remote_browser_clip") return;
+
+      this._maybeNotifyConversationActivity(state, runtime, page, surface);
+
+      const lease = this._getActiveLease(runtime);
+      if (lease) {
+        nextDelay = DEFAULT_CLIP_TAKEOVER_INTERVAL_MS;
+      } else if (surface.isUpstreamGenerating) {
+        nextDelay = DEFAULT_CLIP_ACTIVE_INTERVAL_MS;
+      } else {
+        nextDelay = DEFAULT_CLIP_IDLE_INTERVAL_MS;
+      }
+
+      if (!surface.rect) {
+        // Remote browser closed or temporarily hidden — seamlessly degrade to full-page capture until it reappears
+        state.activeCropRect = null;
+        state.captureInFlight = false;
+        await this._startFallbackCapture(state, runtime);
+        return;
+      }
+
+      const rect = surface.rect;
+      state.activeCropRect = { ...rect, targetKind: surface.targetKind };
+
+      let base64 = "";
+      if (state.cdpSession && typeof state.cdpSession.send === "function") {
+        try {
+          const shot = await state.cdpSession.send("Page.captureScreenshot", {
+            format: "jpeg",
+            quality: DEFAULT_REMOTE_BROWSER_QUALITY,
+            clip: { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 },
+          });
+          if (shot?.data) base64 = String(shot.data);
+        } catch {
+          base64 = "";
+        }
+      }
+      if (!base64 && typeof page.screenshot === "function") {
+        const buf = await page.screenshot({
+          type: "jpeg",
+          quality: DEFAULT_REMOTE_BROWSER_QUALITY,
+          clip: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+          animations: "disabled",
+        });
+        if (buf) {
+          base64 = Buffer.isBuffer(buf) ? buf.toString("base64") : String(buf);
+        }
+      }
+
+      if (!base64 || state.disposing || state.observers.size === 0) return;
+      const now = this._nowFn();
+      const frameSig = computeFastFrameSignature(base64);
+      if (!forceBroadcast && frameSig && frameSig === state.lastFrameSig && now - state.lastBroadcastAt < 8000) {
+        return;
+      }
+
+      state.lastFrameSig = frameSig;
+      state.lastBroadcastAt = now;
+      const { url } = safeReadPageMeta(page);
+      const frame = {
+        slotId: state.slotId,
+        cid: lease?.cid || surface.pageCid || "",
+        dataUrl: base64.startsWith("data:") ? base64 : `data:image/jpeg;base64,${base64}`,
+        mimeType: "image/jpeg",
+        viewport: { width: rect.width, height: rect.height },
+        width: rect.width,
+        height: rect.height,
+        url,
+        title: "Remote browser",
+        mode: "remote_browser_clip",
+        cropMode: "remote_browser",
+        targetKind: surface.targetKind,
+        nativeInControl: surface.nativeInControl,
+        timestamp: now,
+      };
+      state.lastFrame = frame;
+      this._broadcastEvent(state, "frame", frame, { isFrame: true });
+    } catch {
+      // Transient capture errors retry on next adaptive tick
+    } finally {
+      state.captureInFlight = false;
+      if (!state.disposing && state.observers.size > 0 && state.mode === "remote_browser_clip") {
+        this._scheduleNextClipTick(state, runtime, nextDelay);
+      }
+    }
+  }
+
+  async _startRemoteBrowserClipCapture(state, runtime, initialSurface) {
+    await this._stopCapture(state);
+    if (state.disposing || state.observers.size === 0) return;
+
+    const page = this._resolveTargetPage(state, runtime);
+    const context = runtime?.context;
+    if (page && context && typeof context.newCDPSession === "function") {
+      try {
+        state.cdpSession = await context.newCDPSession(page);
+      } catch {
+        state.cdpSession = null;
+      }
+    }
+
+    state.mode = "remote_browser_clip";
+    state.activeCropRect = initialSurface?.rect
+      ? { ...initialSurface.rect, targetKind: initialSurface.targetKind || "vnc_canvas" }
+      : null;
+
+    const lease = this._getActiveLease(runtime);
+    this._broadcastEvent(state, "status", {
+      slotId: state.slotId,
+      cid: lease?.cid || initialSurface?.pageCid || "",
+      mode: "remote_browser_clip",
+      cropMode: "remote_browser",
+      connected: true,
+      takeoverActive: Boolean(lease),
+      leaseOwner: lease?.userId || null,
+      statusText: "已直连 Gemini 原生云端浏览器",
+    });
+
+    await this._captureRemoteBrowserClipFrame(state, runtime, { forceBroadcast: true });
+  }
+
+  _startSurfaceUpgradeProbe(state, runtime) {
+    if (state.disposing || state.surfaceProbeTimer || state.mode === "remote_browser_clip") return;
+    state.surfaceProbeTimer = setInterval(async () => {
+      if (state.disposing || state.observers.size === 0 || state.mode === "remote_browser_clip") {
+        if (state.surfaceProbeTimer) {
+          clearInterval(state.surfaceProbeTimer);
+          state.surfaceProbeTimer = null;
+        }
+        return;
+      }
+      const page = this._resolveTargetPage(state, runtime);
+      if (!page) return;
+      const info = await inspectRemoteBrowserSurface(page);
+      if (!info.activitySig && !info.rect && !info.canOpenRemoteBrowser) {
+        // Synthetic test mock or non-Gemini page — stop probing cleanly with zero overhead
+        if (state.surfaceProbeTimer) {
+          clearInterval(state.surfaceProbeTimer);
+          state.surfaceProbeTimer = null;
+        }
+        return;
+      }
+      this._maybeNotifyConversationActivity(state, runtime, page, info);
+      if (info.rect) {
+        await this._startRemoteBrowserClipCapture(state, runtime, info);
+      }
+    }, 1500);
+    state.surfaceProbeTimer.unref?.();
   }
 
   _resolveTargetPage(state, runtime) {
@@ -596,6 +1149,16 @@ export class SlotTaskBrowserController {
         return;
       }
 
+      // Auto-open & directly connect to Gemini's native cloud Chrome (<vnc-viewer> canvas) when present!
+      const initialSurface = await ensureGeminiRemoteBrowserOpen(page);
+      if (state.disposing || state.observers.size === 0) {
+        return;
+      }
+      if (initialSurface?.rect) {
+        await this._startRemoteBrowserClipCapture(state, runtime, initialSurface);
+        return;
+      }
+
       if (context && typeof context.newCDPSession === "function") {
         try {
           const cdp = await context.newCDPSession(page);
@@ -690,6 +1253,7 @@ export class SlotTaskBrowserController {
             }
           }, this._cdpStartupTimeoutMs);
           state.cdpStartupTimer.unref?.();
+          this._startSurfaceUpgradeProbe(state, runtime);
           return;
         } catch {
           // Seamless auto-degradation when CDP session or Page.startScreencast fails
@@ -699,6 +1263,7 @@ export class SlotTaskBrowserController {
 
       if (!state.disposing) {
         await this._startFallbackCapture(state, runtime, fallbackCaptureIntervalMs);
+        this._startSurfaceUpgradeProbe(state, runtime);
       }
     } finally {
       state.startingCapture = false;
@@ -711,6 +1276,15 @@ export class SlotTaskBrowserController {
       clearTimeout(state.postInputCaptureTimer);
     }
     const triggerAt = this._nowFn();
+    if (state.mode === "remote_browser_clip") {
+      state.postInputCaptureTimer = setTimeout(() => {
+        state.postInputCaptureTimer = null;
+        if (state.disposing || state.observers.size === 0 || state.mode !== "remote_browser_clip") return;
+        this._captureRemoteBrowserClipFrame(state, runtime, { forceBroadcast: true }).catch(() => {});
+      }, 80);
+      state.postInputCaptureTimer.unref?.();
+      return;
+    }
     state.postInputCaptureTimer = setTimeout(() => {
       state.postInputCaptureTimer = null;
       if (state.disposing || state.observers.size === 0) return;
@@ -731,6 +1305,7 @@ export class SlotTaskBrowserController {
       heartbeatIntervalMs,
       fallbackCaptureIntervalMs,
       disconnectReleaseGraceMs,
+      onConversationActivity = null,
     } = {}
   ) {
     assertRuntime(runtime);
@@ -777,6 +1352,7 @@ export class SlotTaskBrowserController {
       cid: normalizedCid,
       req,
       res,
+      onConversationActivity: typeof onConversationActivity === "function" ? onConversationActivity : null,
       closed: false,
       backpressured: false,
       drainAttached: false,
@@ -971,6 +1547,29 @@ export class SlotTaskBrowserController {
 
     state.activeLeaseTtlMs = effectiveTtlMs;
     this._clearDisconnectGraceTimer(state);
+
+    // Automatically activate Gemini's native cloud-browser takeover ("Take over task" -> scrim-free Remote computer canvas)
+    const targetPage = this._resolveTargetPage(state, runtime);
+    let nativeTakeover = false;
+    const targetUrl = typeof targetPage?.url === "function" ? String(targetPage.url() || "") : "";
+    if (targetPage && (state.activeCropRect || targetUrl.includes("gemini.google.com"))) {
+      const surfaceAfterTakeover = await activateNativeGeminiTakeover(targetPage);
+      if (surfaceAfterTakeover?.rect) {
+        nativeTakeover = Boolean(surfaceAfterTakeover.nativeInControl);
+        state.activeCropRect = {
+          ...surfaceAfterTakeover.rect,
+          targetKind: surfaceAfterTakeover.targetKind || "vnc_canvas",
+        };
+        if (state.observers.size > 0) {
+          if (state.mode !== "remote_browser_clip") {
+            await this._startRemoteBrowserClipCapture(state, runtime, surfaceAfterTakeover);
+          } else {
+            this._captureRemoteBrowserClipFrame(state, runtime, { forceBroadcast: true }).catch(() => {});
+          }
+        }
+      }
+    }
+
     this._armIdleTimer(state, runtime, { userId: uid, cid: resolvedCid, ttlMs: effectiveTtlMs });
 
     const payload = {
@@ -978,6 +1577,7 @@ export class SlotTaskBrowserController {
       slotId: state.slotId,
       cid: resolvedCid,
       takeoverActive: true,
+      nativeTakeover,
       active: true,
       status: "active",
       leaseOwner: uid,
@@ -1005,11 +1605,21 @@ export class SlotTaskBrowserController {
       this._clearIdleTimer(state);
       this._clearDisconnectGraceTimer(state);
       state.activeLeaseTtlMs = null;
+      let relinquishedNative = false;
+      if (!state.disposing && reason !== "slot_suspended" && reason !== "conversation_changed") {
+        const targetPage = this._resolveTargetPage(state, runtime);
+        const pageUrl = typeof targetPage?.url === "function" ? String(targetPage.url() || "") : "";
+        if (targetPage && (state.activeCropRect || pageUrl.includes("gemini.google.com"))) {
+          const relRes = await relinquishNativeGeminiControl(targetPage);
+          relinquishedNative = Boolean(relRes?.relinquishedNative);
+        }
+      }
       return {
         ok: true,
         slotId: state.slotId,
         cid: normalizedCid,
         released: true,
+        relinquishedNative,
         alreadyReleased: true,
         takeoverActive: false,
         active: false,
@@ -1029,12 +1639,35 @@ export class SlotTaskBrowserController {
     const resolvedCid = String(rawLease.cid || normalizedCid || "").trim();
     const effectiveReason = isExpired && reason === "user" ? "idle_timeout" : String(reason || "user");
 
+    let relinquishedNative = false;
+    const shouldRelinquishNative =
+      !state.disposing &&
+      effectiveReason !== "slot_suspended" &&
+      effectiveReason !== "conversation_changed";
+    if (shouldRelinquishNative) {
+      const targetPage = this._resolveTargetPage(state, runtime);
+      const pageUrl = typeof targetPage?.url === "function" ? String(targetPage.url() || "") : "";
+      if (targetPage && (state.activeCropRect || pageUrl.includes("gemini.google.com"))) {
+        const relRes = await relinquishNativeGeminiControl(targetPage);
+        relinquishedNative = Boolean(relRes?.relinquishedNative);
+      }
+    }
+
     this._clearIdleTimer(state);
     this._clearDisconnectGraceTimer(state);
     state.activeLeaseTtlMs = null;
 
     if (typeof runtime.releaseTaskLease === "function") {
       await runtime.releaseTaskLease(rawLease.userId, resolvedCid, Boolean(force || isExpired));
+    }
+
+    if (relinquishedNative && state.mode === "remote_browser_clip" && state.observers.size > 0) {
+      const t = setTimeout(() => {
+        if (!state.disposing && state.observers.size > 0 && state.mode === "remote_browser_clip") {
+          this._captureRemoteBrowserClipFrame(state, runtime, { forceBroadcast: true }).catch(() => {});
+        }
+      }, 300);
+      t.unref?.();
     }
 
     const isTimeout = effectiveReason === "idle_timeout";
@@ -1044,6 +1677,7 @@ export class SlotTaskBrowserController {
       active: false,
       takeoverActive: false,
       released: true,
+      relinquishedNative,
       expired: isTimeout,
       status: isTimeout ? "expired" : "released",
       leaseOwner: null,
@@ -1057,6 +1691,7 @@ export class SlotTaskBrowserController {
       slotId: state.slotId,
       cid: resolvedCid,
       released: true,
+      relinquishedNative,
       alreadyReleased: isExpired && !force,
       takeoverActive: false,
       active: false,
@@ -1096,10 +1731,29 @@ export class SlotTaskBrowserController {
     }
 
     const pageMeta = safeReadPageMeta(page);
-    const realViewport = pageMeta.hasExplicitViewport
-      ? pageMeta.viewport
-      : state.lastFrame?.viewport || DEFAULT_TASK_VIEWPORT;
+    const activeCrop =
+      state.activeCropRect && state.activeCropRect.width > 0 && state.activeCropRect.height > 0
+        ? state.activeCropRect
+        : null;
+    const realViewport = activeCrop
+      ? { width: activeCrop.width, height: activeCrop.height }
+      : pageMeta.hasExplicitViewport
+        ? pageMeta.viewport
+        : state.lastFrame?.viewport || DEFAULT_TASK_VIEWPORT;
     const normalizedInput = normalizeTaskInputPayload(inputPayload, realViewport);
+
+    // Translate cropped Remote-Browser frame coordinates into real page viewport coordinates!
+    if (activeCrop) {
+      if (normalizedInput.type === "drag") {
+        normalizedInput.fromX += activeCrop.x;
+        normalizedInput.fromY += activeCrop.y;
+        normalizedInput.toX += activeCrop.x;
+        normalizedInput.toY += activeCrop.y;
+      } else if (typeof normalizedInput.x === "number" && typeof normalizedInput.y === "number") {
+        normalizedInput.x += activeCrop.x;
+        normalizedInput.y += activeCrop.y;
+      }
+    }
 
     // Renew lease & reset idle timeout on every authorized input, preserving custom takeover ttlMs
     const leaseCid = activeLease.cid || normalizedCid;
@@ -1172,10 +1826,12 @@ export class SlotTaskBrowserController {
           break;
         }
         case "key": {
+          if (activeCrop) await focusRemoteBrowserCanvas(page);
           await keyboard.press(normalizedInput.chord);
           break;
         }
         case "type": {
+          if (activeCrop) await focusRemoteBrowserCanvas(page);
           const isPureAscii = /^[\x20-\x7E\r\n\t]*$/.test(normalizedInput.text);
           if (isPureAscii && typeof keyboard.type === "function") {
             await keyboard.type(normalizedInput.text);
@@ -1187,6 +1843,7 @@ export class SlotTaskBrowserController {
           break;
         }
         case "paste": {
+          if (activeCrop) await focusRemoteBrowserCanvas(page);
           if (typeof keyboard.insertText === "function") {
             await keyboard.insertText(normalizedInput.text);
           } else {
@@ -1223,6 +1880,7 @@ export class SlotTaskBrowserController {
       slotId: String(runtime.slotId).trim(),
       streaming: Boolean(state && state.mode !== "idle" && state.observers.size > 0),
       mode: state ? state.mode : "idle",
+      cropMode: state?.activeCropRect ? "remote_browser" : "full_page",
       observerCount: state ? state.observers.size : 0,
       takeoverActive: Boolean(lease),
       leaseOwner: lease?.userId || null,
@@ -1269,10 +1927,19 @@ export class SlotTaskBrowserController {
       clearInterval(state.fallbackTimer);
       state.fallbackTimer = null;
     }
+    if (state.clipTimer) {
+      clearTimeout(state.clipTimer);
+      state.clipTimer = null;
+    }
+    if (state.surfaceProbeTimer) {
+      clearInterval(state.surfaceProbeTimer);
+      state.surfaceProbeTimer = null;
+    }
     if (state.postInputCaptureTimer) {
       clearTimeout(state.postInputCaptureTimer);
       state.postInputCaptureTimer = null;
     }
+    state.activeCropRect = null;
     state.activeLeaseTtlMs = null;
     this._slots.delete(slotId);
   }

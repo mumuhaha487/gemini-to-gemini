@@ -2160,11 +2160,19 @@ export function createApiClient({
       body: { cid: String(cid ?? "") },
       context: "mutation",
     });
-  const releaseTask = ({ cid = "" } = {}) =>
+  const releaseTask = ({ cid = "", reason = "" } = {}) =>
     requestJson("/api/gemini/task/release", {
       method: "POST",
-      body: { cid: String(cid ?? "") },
+      body: {
+        cid: String(cid ?? ""),
+        ...(reason ? { reason: String(reason) } : {}),
+      },
       context: "mutation",
+    });
+  const watchConversation = (cid) =>
+    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? "").trim())}/watch`, {
+      method: "POST",
+      body: {},
     });
   const sendTaskInput = (payload = {}) =>
     requestJson("/api/gemini/task/input", {
@@ -2418,6 +2426,7 @@ export function createApiClient({
     openTaskStream,
     takeoverTask,
     releaseTask,
+    watchConversation,
     sendTaskInput,
     getAdminOverview,
     testAdminProxy,

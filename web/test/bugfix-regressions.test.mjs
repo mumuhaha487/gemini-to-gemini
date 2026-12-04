@@ -985,3 +985,87 @@ test("Audit #16: Android WebView 下 CSV 导出优先通过原生 __geminiAndroi
   assert.equal(saved[0].fileName, "gemini-table-1.csv");
   assert.ok(saved[0].text.includes("项目"));
 });
+
+test("Native Remote Browser & Live Sync: taskPanel 透传 conversation_sync 且 release 回传 watchRequestId", async () => {
+  const { doc, win } = createMinimalDom();
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: { user: { id: "u-sync", role: "user" }, cid: "cid-task-live-1" },
+  });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+
+  let streamOpts = null;
+  const syncEvents = [];
+  const releaseEvents = [];
+
+  const taskPanel = createTaskPanel({
+    container: host,
+    store,
+    overlays,
+    api: {
+      openTaskStream(_cid, opts) {
+        streamOpts = opts;
+        opts.onStatus?.("open", {});
+        return { abort() {}, done: Promise.resolve() };
+      },
+      takeoverTask: async ({ cid }) => ({ ok: true, cid, leaseOwner: "u-sync", nativeTakeover: true }),
+      releaseTask: async ({ cid }) => ({
+        ok: true,
+        cid,
+        released: true,
+        relinquishedNative: true,
+        watchRequestId: "watch_resumed_1",
+        isUpstreamGenerating: true,
+      }),
+      stopGeneration: async () => ({ ok: true }),
+    },
+    onConversationSync: (payload) => syncEvents.push(payload),
+    onRelease: (info) => releaseEvents.push(info),
+    doc,
+    win,
+  });
+
+  taskPanel.open({ cid: "cid-task-live-1" });
+  streamOpts.onEvent({
+    event: "frame",
+    data: {
+      dataUrl: "data:image/jpeg;base64,CLOUD_CHROME",
+      width: 936,
+      height: 749,
+      cropMode: "remote_browser",
+    },
+  });
+  assert.deepEqual(taskPanel.getState().viewport, { width: 936, height: 749 });
+
+  streamOpts.onEvent({
+    event: "conversation_sync",
+    data: {
+      cid: "cid-task-live-1",
+      isUpstreamGenerating: true,
+      turns: [
+        { turnIndex: 0, role: "user", markdown: "Resume" },
+        { turnIndex: 1, role: "model", markdown: "继续分析公众号文章样式…", isStreaming: true },
+      ],
+    },
+  });
+  assert.equal(syncEvents.length, 1);
+  assert.equal(syncEvents[0].cid, "cid-task-live-1");
+  assert.equal(syncEvents[0].isUpstreamGenerating, true);
+  assert.equal(syncEvents[0].turns.length, 2);
+
+  await taskPanel.takeover();
+  const relRes = await taskPanel.release({ reason: "user" });
+  assert.equal(relRes.ok, true);
+  assert.equal(relRes.watchRequestId, "watch_resumed_1");
+  assert.equal(relRes.relinquishedNative, true);
+  assert.equal(releaseEvents.length, 1);
+  assert.equal(releaseEvents[0].response.watchRequestId, "watch_resumed_1");
+
+  taskPanel.destroy();
+  overlays.destroy();
+  store.destroy();
+});

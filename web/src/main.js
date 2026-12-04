@@ -243,6 +243,9 @@ function createAppController() {
 
   // Chat streaming & conversation load state
   let activeChatStream = null; // { handle, requestId, cid, modelTurnIndex, prompt, lastPayload }
+  let activeWatchStream = null; // { handle, requestId, cid }
+  let lastVisibilitySyncAt = 0;
+  let lastTaskPanelObservedGenerating = false;
   let activeGemName = "";
   let activeConvTaskMeta = null;
   let lastRenderedMobileAvatarUrl = null;
@@ -538,7 +541,19 @@ function createAppController() {
     }
   }
 
+  function abortActiveWatchStream() {
+    const prev = activeWatchStream;
+    if (prev?.handle) {
+      try {
+        prev.handle.abort("WATCH_CLEANUP");
+      } catch {}
+    }
+    activeWatchStream = null;
+    lastTaskPanelObservedGenerating = false;
+  }
+
   function abortActiveChatStreamOnly({ keepRunningInBackground = false } = {}) {
+    abortActiveWatchStream();
     const prev = activeChatStream;
     if (keepRunningInBackground && prev && prev.requestId) {
       detachedPendingJobs.set(prev.requestId, {
@@ -2099,13 +2114,17 @@ function createAppController() {
       // 若该会话仍在服务端后台运行（例如发布后关闭/刷新浏览器再重新打开），自动重连只读 SSE 续收实时进度！
       const resumeReqId = String(data?.activeRequestId || "").trim();
       if (resumeReqId && data?.isUpstreamGenerating && typeof api.resumeChatStream === "function") {
-        attachToBackgroundStream({
-          cid: cleanCid,
-          requestId: resumeReqId,
-          existingTurns: turns,
-          mode: detectedMode || appStore.getState().mode || "chat",
-          model: detectedModel || appStore.getState().model || "",
-        });
+        if (resumeReqId.startsWith("watch_")) {
+          attachToWatchStream(cleanCid, resumeReqId);
+        } else {
+          attachToBackgroundStream({
+            cid: cleanCid,
+            requestId: resumeReqId,
+            existingTurns: turns,
+            mode: detectedMode || appStore.getState().mode || "chat",
+            model: detectedModel || appStore.getState().model || "",
+          });
+        }
       } else {
         // Ensure stale sidebar spinner clears if backend confirmed this conversation is no longer generating
         clearSidebarGeneratingState({ cid: cleanCid, removeOrphanPending: false });
@@ -2271,6 +2290,148 @@ function createAppController() {
     });
   }
 
+  function applyLiveConversationSync(syncData = {}) {
+    if (!syncData || typeof syncData !== "object" || !turnRenderer) return;
+    const st = appStore.getState();
+    const targetCid = String(syncData.cid || "").trim();
+    if (!targetCid || st.view !== "chat" || String(st.cid || "") !== targetCid) return;
+
+    const incomingTurns = Array.isArray(syncData.turns) ? syncData.turns : null;
+    if (incomingTurns && incomingTurns.length > 0) {
+      turnRenderer.setTurns(incomingTurns, { cid: targetCid });
+      appStore.setActiveTurns(incomingTurns);
+    }
+
+    const rawTaskMeta = syncData.taskMeta && typeof syncData.taskMeta === "object" ? syncData.taskMeta : null;
+    const isGenerating = Boolean(syncData.isUpstreamGenerating);
+    lastTaskPanelObservedGenerating = isGenerating;
+
+    const turnsForMeta = incomingTurns || turnRenderer.getTurns() || [];
+    const hasPendingCard = computeAwaitingConfirmation(turnsForMeta);
+    const hasSteps = turnsForMeta.some(
+      (t) => t?.role === "model" && Array.isArray(t?.thinking?.steps) && t.thinking.steps.length > 0,
+    );
+    const planStatusText = String(
+      rawTaskMeta?.planStatusText ||
+        syncData.planStatusText ||
+        (isGenerating ? activeConvTaskMeta?.planStatusText || "Thinking..." : activeConvTaskMeta?.planStatusText || ""),
+    ).trim();
+    const hasComputerUse = Boolean(
+      rawTaskMeta?.hasComputerUse || activeConvTaskMeta?.hasComputerUse || hasSteps || hasPendingCard,
+    );
+    if (hasComputerUse || planStatusText || hasPendingCard) {
+      activeConvTaskMeta = {
+        ...(activeConvTaskMeta || {}),
+        ...(rawTaskMeta || {}),
+        hasComputerUse,
+        planStatusText: hasPendingCard
+          ? planStatusText || "Waiting for your input"
+          : isGenerating
+            ? planStatusText || "Getting started"
+            : planStatusText || "Complete",
+        pendingConfirmation: Boolean(rawTaskMeta?.pendingConfirmation || hasPendingCard),
+      };
+    }
+
+    if (isGenerating) {
+      upsertSidebarOptimisticItem({
+        cid: targetCid,
+        title: String(syncData.title || "").trim(),
+        isGenerating: true,
+        activeRequestId: String(syncData.requestId || activeWatchStream?.requestId || "").trim(),
+        moveToTop: false,
+      });
+    } else {
+      clearSidebarGeneratingState({
+        cid: targetCid,
+        requestId: String(syncData.requestId || "").trim(),
+        removeOrphanPending: false,
+      });
+    }
+
+    syncChatEmptyState(turnsForMeta);
+    syncViewVisibility(appStore.getState());
+    scrollChatToBottom({ force: false });
+  }
+
+  function attachToWatchStream(cid, watchRequestId) {
+    const cleanCid = String(cid || "").trim();
+    const reqId = String(watchRequestId || "").trim();
+    if (!cleanCid || !reqId || typeof api.resumeChatStream !== "function") return;
+    if (activeWatchStream?.requestId === reqId && activeWatchStream?.cid === cleanCid) return;
+    if (activeChatStream?.requestId === reqId) return;
+
+    abortActiveWatchStream();
+    const watchRecord = { handle: null, requestId: reqId, cid: cleanCid };
+    activeWatchStream = watchRecord;
+    lastTaskPanelObservedGenerating = true;
+
+    upsertSidebarOptimisticItem({
+      cid: cleanCid,
+      isGenerating: true,
+      activeRequestId: reqId,
+      moveToTop: false,
+    });
+
+    const handle = api.resumeChatStream(reqId, {
+      afterSeq: 0,
+      validateEvent: (data) => {
+        if (activeWatchStream?.requestId !== reqId) return false;
+        const st = appStore.getState();
+        if (st.view !== "chat" || String(st.cid || "") !== cleanCid) return false;
+        if (data?.cid && String(data.cid).trim() !== cleanCid) return false;
+        return true;
+      },
+      onEvent: (frame) => {
+        if (activeWatchStream?.requestId !== reqId) return;
+        const ev = String(frame?.event || "").toLowerCase();
+        const data = frame?.data && typeof frame.data === "object" ? frame.data : {};
+        if (ev === "conversation_sync") {
+          applyLiveConversationSync({ ...data, cid: cleanCid, requestId: reqId });
+          return;
+        }
+        if (ev === "done") {
+          activeWatchStream = null;
+          lastTaskPanelObservedGenerating = false;
+          clearSidebarGeneratingState({ cid: cleanCid, requestId: reqId, removeOrphanPending: false });
+          const curTurns = turnRenderer?.getTurns?.() || [];
+          const hasPending = computeAwaitingConfirmation(curTurns);
+          if (activeConvTaskMeta) {
+            activeConvTaskMeta = {
+              ...activeConvTaskMeta,
+              planStatusText: data?.stopped
+                ? ""
+                : hasPending
+                  ? "Waiting for your input"
+                  : activeConvTaskMeta.planStatusText && !/^getting started$|^thinking/i.test(activeConvTaskMeta.planStatusText)
+                    ? activeConvTaskMeta.planStatusText
+                    : "Complete",
+              pendingConfirmation: hasPending && !data?.stopped,
+            };
+          }
+          syncChatEmptyState(curTurns);
+          syncViewVisibility(appStore.getState());
+          void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
+        }
+      },
+      onError: () => {
+        if (activeWatchStream?.requestId === reqId) {
+          activeWatchStream = null;
+          lastTaskPanelObservedGenerating = false;
+          clearSidebarGeneratingState({ cid: cleanCid, requestId: reqId, removeOrphanPending: false });
+        }
+      },
+      onDone: () => {
+        if (activeWatchStream?.requestId === reqId) {
+          activeWatchStream = null;
+          lastTaskPanelObservedGenerating = false;
+          clearSidebarGeneratingState({ cid: cleanCid, requestId: reqId, removeOrphanPending: false });
+        }
+      },
+    });
+    watchRecord.handle = handle;
+  }
+
   function attachToBackgroundStream({
     cid = "",
     requestId = "",
@@ -2397,6 +2558,10 @@ function createAppController() {
             syncViewVisibility(appStore.getState());
           }
         }
+        if (ev === "conversation_sync") {
+          applyLiveConversationSync({ ...data, cid: currentStreamCid, requestId: reqId });
+          return;
+        }
         if (ev === "error") {
           handleChatStreamFailure(reqId, modelTurnIndex, String(data?.message || data?.error || "生成中断"));
           return;
@@ -2474,7 +2639,8 @@ function createAppController() {
     const st = appStore.getState();
     if (st.activeStream?.active) return false;
 
-    // Cancel any in-flight conversation load so it can never overwrite the newly submitted turn
+    // Cancel any in-flight conversation load or background watch so it can never overwrite the newly submitted turn
+    abortActiveWatchStream();
     abortConvLoad();
 
     const userId = String(st.user?.id || "").trim();
@@ -2690,6 +2856,10 @@ function createAppController() {
             }
           }
 
+          if (ev === "conversation_sync") {
+            applyLiveConversationSync({ ...data, cid: currentStreamCid, requestId });
+            return;
+          }
           if (ev === "error") {
             const rawServerMsg = String(data?.message || data?.error || "").trim();
             const translated = translateError(
@@ -2978,10 +3148,12 @@ function createAppController() {
 
   async function stopActiveChatStream() {
     const active = activeChatStream;
+    const watch = activeWatchStream;
     const st = appStore.getState();
-    const requestId = active?.requestId || st.activeStream?.requestId || "";
-    const cid = st.cid || active?.cid || "";
+    const requestId = active?.requestId || watch?.requestId || st.activeStream?.requestId || "";
+    const cid = st.cid || active?.cid || watch?.cid || "";
 
+    abortActiveWatchStream();
     if (active?.handle) {
       try {
         active.handle.abort("USER_STOP");
@@ -3232,8 +3404,41 @@ function createAppController() {
         overlays: overlayManager,
         api,
         onPauseTask: () => stopActiveChatStream(),
-        onClose: () => {
+        onConversationSync: (syncData) => {
+          applyLiveConversationSync(syncData);
+        },
+        onRelease: ({ cid, reason, response } = {}) => {
+          const targetCid = String(cid || "").trim();
+          if (
+            reason !== "conversation_changed" &&
+            targetCid &&
+            targetCid === appStore.getState().cid &&
+            response?.watchRequestId
+          ) {
+            attachToWatchStream(targetCid, response.watchRequestId);
+          }
+        },
+        onClose: ({ cid, reason } = {}) => {
           syncPanelHostVisibility();
+          const targetCid = String(cid || "").trim();
+          if (
+            reason !== "conversation_changed" &&
+            lastTaskPanelObservedGenerating &&
+            targetCid &&
+            targetCid === appStore.getState().cid &&
+            !activeChatStream &&
+            !activeWatchStream &&
+            typeof api.watchConversation === "function"
+          ) {
+            void api
+              .watchConversation(targetCid)
+              .then((r) => {
+                if (r?.watchRequestId && appStore.getState().cid === targetCid && !activeChatStream) {
+                  attachToWatchStream(targetCid, r.watchRequestId);
+                }
+              })
+              .catch(() => {});
+          }
         },
       });
 
@@ -3496,6 +3701,42 @@ function createAppController() {
     };
     window.addEventListener("hashchange", handleBrowserHistoryNavigation);
     window.addEventListener("popstate", handleBrowserHistoryNavigation);
+
+    // Zero-cost tab-return sync: if user completed verification in another window/official Gemini tab
+    // and switches back to an open Task conversation, gently sync latest turns and attach watch if still running.
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible") return;
+      if (currentMode !== "workspace" || activeChatStream || activeWatchStream || convLoading) return;
+      const st = appStore.getState();
+      const targetCid = String(st.cid || "").trim();
+      if (st.view !== "chat" || !targetCid || st.isTemporary) return;
+      if (!activeConvTaskMeta?.hasComputerUse && st.mode !== "task") return;
+      const now = Date.now();
+      if (now - lastVisibilitySyncAt < 4000) return;
+      lastVisibilitySyncAt = now;
+      void api
+        .getConversation(targetCid, { force: true })
+        .then((data) => {
+          const cur = appStore.getState();
+          if (currentMode !== "workspace" || cur.view !== "chat" || String(cur.cid || "") !== targetCid) return;
+          if (activeChatStream) return;
+          if (data && Array.isArray(data.turns) && data.turns.length > 0) {
+            applyLiveConversationSync({
+              cid: targetCid,
+              title: data.title || "",
+              turns: data.turns,
+              taskMeta: data.taskMeta || null,
+              isUpstreamGenerating: Boolean(data.isUpstreamGenerating),
+              requestId: String(data.activeRequestId || "").trim(),
+            });
+          }
+          const resumeReqId = String(data?.activeRequestId || "").trim();
+          if (resumeReqId && data?.isUpstreamGenerating && !activeWatchStream) {
+            attachToWatchStream(targetCid, resumeReqId);
+          }
+        })
+        .catch(() => {});
+    });
 
     // 非阻塞探测服务健康、节点角色（master / slave）与代理态
     void api

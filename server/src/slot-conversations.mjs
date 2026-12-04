@@ -3120,3 +3120,154 @@ export function getConversationMediaUrls(runtime, cid) {
   }
   return map;
 }
+
+/**
+ * Ultra-low-overhead live DOM snapshot from an ALREADY-OPEN conversation page.
+ * Zero navigation, zero slot-queue blocking — used by task remote browser sync and
+ * post-takeover background watch jobs so resumed Gemini tasks stream into our UI in real time.
+ */
+export async function extractLiveConversationFromOpenPage(
+  runtime,
+  page,
+  { userId = "", cid = "" } = {}
+) {
+  if (!runtime || !page || typeof page.evaluate !== "function") return null;
+  if (typeof page.isClosed === "function" && page.isClosed()) return null;
+
+  const normCid = normalizeCid(cid);
+  const normUserId = String(userId ?? "").trim();
+  if (!normCid || !normUserId) return null;
+
+  const state = getSlotState(runtime);
+  let extracted = null;
+  try {
+    extracted = await page.evaluate((extractorScript) => {
+      const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+      const pageCid = m ? m[1] : "";
+      const extractor = new Function(`return (${extractorScript});`)();
+      const rawTurns = extractor.extractConversationDocument(document);
+      const isVisible = (el) => {
+        if (!el) return false;
+        const cs = window.getComputedStyle(el);
+        if (!cs || cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const stopCandidates = Array.from(
+        document.querySelectorAll(
+          'input-area-v2 button[aria-label*="Stop" i], input-area-v2 button[aria-label*="停止"], .send-button-container button[aria-label*="Stop" i], button.stop-button, button[data-test-id="stop-button"], button.stop-task-button'
+        )
+      );
+      const stopVisible = stopCandidates.some(isVisible);
+      const compBtn = document.querySelector(
+        'computer-use-action-menu button, [data-test-id="remy-combined-metadata-button"], [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
+      );
+      const planPillEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
+      const planStatusText = planPillEl
+        ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
+        : "";
+      const modeBtn =
+        document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
+        document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn");
+      const rawModelText = modeBtn
+        ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
+            .replace(/\s+/g, " ")
+            .trim()
+        : "";
+      let activeModel = "";
+      if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
+      else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
+      else if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
+      else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
+      const rawTitle = String(document.title || "")
+        .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
+        .replace(/\s*[-–—]\s*Gemini$/i, "")
+        .trim();
+      return {
+        __g2gLiveExtract: true,
+        pageCid,
+        title: rawTitle || "Gemini",
+        isUpstreamGenerating: stopVisible,
+        hasComputerUse: Boolean(compBtn),
+        planStatusText,
+        activeModel,
+        rawTurns: Array.isArray(rawTurns) ? rawTurns : [],
+      };
+    }, BROWSER_TURN_EXTRACTOR_SCRIPT);
+  } catch {
+    return null;
+  }
+
+  if (!extracted || extracted.__g2gLiveExtract !== true) return null;
+  const pageCid = normalizeCid(extracted.pageCid || "");
+  if (pageCid && pageCid !== normCid) {
+    return null;
+  }
+
+  const rawTurns = Array.isArray(extracted.rawTurns) ? extracted.rawTurns : [];
+  if (rawTurns.length === 0) return null;
+
+  const isTemp = isTempCid(runtime, state, normCid);
+  const title = sanitizeConversationTitle(
+    extracted.title && extracted.title !== "Gemini" ? extracted.title : state.knownTitles.get(normCid) || extracted.title,
+    "Gemini"
+  );
+  if (!isTemp && title !== "Gemini") {
+    state.knownTitles.set(normCid, title);
+  }
+
+  const pendingConfirmation = rawTurns.some(
+    (rt) =>
+      rt?.actionConfirmation?.status === "pending" ||
+      (Array.isArray(rt?.interactiveCards) && rt.interactiveCards.some((c) => c?.status === "pending")) ||
+      Boolean(rt?.waitingForUser?.active)
+  );
+  const planStatusStr = String(extracted.planStatusText || "").trim();
+  const isUpstreamGenerating = Boolean(extracted.isUpstreamGenerating && !pendingConfirmation);
+  const hasTaskSignals = Boolean(extracted.hasComputerUse || planStatusStr || pendingConfirmation);
+  const activeModel = String(extracted.activeModel || "").trim();
+  const detectedMode = hasTaskSignals ? "task" : "chat";
+  const taskMeta = {
+    hasComputerUse: hasTaskSignals,
+    planStatusText: planStatusStr,
+    pendingConfirmation,
+    ...(activeModel ? { model: activeModel } : {}),
+    mode: detectedMode,
+  };
+
+  const turns = normalizeAndRegisterTurns(runtime, state, {
+    userId: normUserId,
+    cid: normCid,
+    isTemp,
+    rawTurns,
+  });
+
+  if (isUpstreamGenerating && turns.length > 0) {
+    const last = turns[turns.length - 1];
+    if (last && last.role === "model") {
+      last.isStreaming = true;
+    }
+  }
+
+  if (!isTemp && !isUpstreamGenerating && !pendingConfirmation) {
+    setConvCacheEntry(runtime, state, normCid, {
+      title,
+      pinned: state.lastPinnedItems.some((p) => p.cid === normCid),
+      model: activeModel,
+      mode: detectedMode,
+      taskMeta,
+      rawTurns,
+    });
+  }
+
+  return {
+    cid: normCid,
+    slotId: String(runtime.slotId || ""),
+    title,
+    isUpstreamGenerating,
+    ...(activeModel ? { model: activeModel } : {}),
+    mode: detectedMode,
+    taskMeta,
+    turns,
+  };
+}

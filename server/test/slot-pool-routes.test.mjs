@@ -2553,3 +2553,240 @@ test("Audit #06 & #10 & #18: 上游401区分authScope、站内分享只读放行
     await pool.shutdownAll().catch(() => {});
   }
 });
+
+test("Native Gemini Remote Browser: 自动打开并仅裁剪 <vnc-viewer> canvas、偏移映射坐标、自动接管/Give back 并触发实时 conversation_sync", async () => {
+  const { chromium } = await import("playwright");
+  seedIsolatedFixture();
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: [
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      ...(process.platform === "linux" && process.arch === "arm64" ? ["--no-zygote"] : []),
+    ],
+  });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+
+  // Serve a faithful mock of Gemini's native Computer / <vnc-viewer> / Take over / Give back / Resume DOM
+  await page.route("https://gemini.google.com/app/cid_vnc_1", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: `<!doctype html>
+<html>
+<head><title>微信文章风格复刻分析 - Google Gemini</title>
+<style>
+  body { margin: 0; font-family: sans-serif; width: 1280px; height: 800px; position: relative; }
+  .sidebar { position: fixed; left: 0; top: 0; width: 220px; height: 800px; background: #eee; }
+  .chat { position: fixed; left: 220px; top: 0; width: 320px; height: 800px; background: #fff; }
+  computer-use-action-menu { position: fixed; right: 20px; top: 16px; }
+  .remy-computer-use-menu { position: fixed; right: 20px; top: 56px; background: #fff; border: 1px solid #ccc; display: none; }
+  .remy-computer-use-menu.open { display: block; }
+  computer-use-panel { display: none; position: fixed; left: 560px; top: 80px; width: 680px; height: 560px; background: #fafafa; }
+  computer-use-panel.open { display: block; }
+  computer-use-panel.fullscreen-panel { left: 0; top: 0; width: 1280px; height: 800px; }
+  vnc-viewer canvas { display: block; position: absolute; left: 40px; top: 60px; width: 600px; height: 480px; background: #1a73e8; }
+  computer-use-panel.fullscreen-panel vnc-viewer canvas { left: 200px; top: 100px; width: 880px; height: 640px; }
+  button[data-test-id="relinquish-control-button"] { display: none; position: fixed; right: 24px; top: 16px; width: 100px; height: 36px; }
+  computer-use-panel.fullscreen-panel button[data-test-id="relinquish-control-button"] { display: inline-block; }
+  button[data-test-id="stop-button"] { display: none; width: 32px; height: 32px; }
+  body.generating button[data-test-id="stop-button"] { display: inline-block; }
+</style>
+</head>
+<body>
+  <div class="sidebar">Sidebar</div>
+  <div class="chat">
+    <user-query><p class="query-text-line">看看这篇文章</p></user-query>
+    <model-response><div class="markdown">请先完成人机验证</div></model-response>
+    <div id="resumed-turns"></div>
+    <input-area-v2><button data-test-id="stop-button" aria-label="Stop response">Stop</button></input-area-v2>
+  </div>
+  <remy-plan-pill><button class="remy-plan-pill">Waiting</button></remy-plan-pill>
+  <computer-use-action-menu>
+    <button data-test-id="remy-combined-metadata-button" aria-label="Open remote browser and remote computer menu">Computer</button>
+  </computer-use-action-menu>
+  <div class="remy-computer-use-menu" role="menu">
+    <button role="menuitem" id="open-rb">View remote browser</button>
+  </div>
+  <computer-use-panel id="cup">
+    <div class="container is-remy" id="cup-inner">
+      <div class="floating-container">
+        <div class="iframe-container">
+          <vnc-viewer>
+            <div data-test-id="vnc-viewer-screen">
+              <canvas id="vnc-canvas" width="600" height="480" tabindex="-1"></canvas>
+            </div>
+          </vnc-viewer>
+        </div>
+      </div>
+      <div data-test-id="scrim" class="scrim">
+        <button data-test-id="take-control-button">Take over task</button>
+      </div>
+      <button data-test-id="relinquish-control-button">Give back</button>
+    </div>
+  </computer-use-panel>
+  <script>
+    window.__canvasClicks = [];
+    window.__takeoverClicked = false;
+    window.__giveBackClicked = false;
+    const canvas = document.getElementById("vnc-canvas");
+    const ctx2d = canvas.getContext("2d");
+    ctx2d.fillStyle = "#1060b8";
+    ctx2d.fillRect(0, 0, 600, 480);
+    canvas.addEventListener("click", (e) => {
+      window.__canvasClicks.push({ clientX: Math.round(e.clientX), clientY: Math.round(e.clientY) });
+    });
+    document.querySelector('[data-test-id="remy-combined-metadata-button"]').addEventListener("click", () => {
+      document.querySelector(".remy-computer-use-menu").classList.add("open");
+    });
+    document.getElementById("open-rb").addEventListener("click", () => {
+      document.querySelector(".remy-computer-use-menu").classList.remove("open");
+      document.getElementById("cup").classList.add("open");
+    });
+    document.querySelector('[data-test-id="take-control-button"]').addEventListener("click", () => {
+      window.__takeoverClicked = true;
+      document.getElementById("cup").classList.add("fullscreen-panel");
+      document.getElementById("cup-inner").classList.add("in-control");
+    });
+    document.querySelector('[data-test-id="relinquish-control-button"]').addEventListener("click", () => {
+      window.__giveBackClicked = true;
+      document.getElementById("cup").classList.remove("fullscreen-panel");
+      document.getElementById("cup-inner").classList.remove("in-control");
+      document.body.classList.add("generating");
+      document.querySelector(".remy-plan-pill").textContent = "Thinking";
+      document.getElementById("resumed-turns").innerHTML =
+        '<user-query><p class="query-text-line">Resume</p></user-query>' +
+        '<model-response><div class="markdown">验证通过，已继续分析公众号文章样式！</div></model-response>';
+      setTimeout(() => {
+        document.body.classList.remove("generating");
+        document.querySelector(".remy-plan-pill").textContent = "Complete";
+      }, 900);
+    });
+  </script>
+</body>
+</html>`,
+    });
+  });
+
+  await page.goto("https://gemini.google.com/app/cid_vnc_1", { waitUntil: "domcontentloaded" });
+
+  const taskCtrl = createTaskBrowserController({ heartbeatIntervalMs: 5000 });
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    launchContextFn: async () => context,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+    taskBrowser: taskCtrl,
+  });
+  const rt = pool.getSlotRuntime("slot-alpha");
+  rt.context = context;
+  rt.page = page;
+  rt.getPageForCid = () => page;
+  pool.registerConversationOwner("cid_vnc_1", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
+
+  const app = express();
+  app.use(
+    createWorkspaceRouter({
+      db,
+      slotPool: pool,
+      requireAuth: makeTestAuthMiddleware(),
+      taskBrowserMod: taskCtrl,
+      sseHeartbeatIntervalMs: 5000,
+    })
+  );
+  const srv = await startTestServer(app);
+
+  try {
+    // 1. Open GET /api/gemini/task/stream?cid=cid_vnc_1 -> auto-opens Remote browser and crops ONLY <vnc-viewer> canvas (600x480)!
+    const streamAbort = new AbortController();
+    const sseRes = await fetch(`${srv.baseUrl}/api/gemini/task/stream?cid=cid_vnc_1`, {
+      headers: { Authorization: "Bearer tok-alice" },
+      signal: streamAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let firstCroppedFrame = null;
+    const deadline = Date.now() + 8000;
+    while (!firstCroppedFrame && Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop() || "";
+      for (const block of parts) {
+        if (block.includes("event: frame")) {
+          const dataLine = block.split("\n").find((l) => l.startsWith("data: "));
+          if (dataLine) {
+            const parsed = JSON.parse(dataLine.slice(6));
+            if (parsed.cropMode === "remote_browser") {
+              firstCroppedFrame = parsed;
+              break;
+            }
+          }
+        }
+      }
+    }
+    assert.ok(firstCroppedFrame, "必须自动打开 Gemini 原生 Remote browser 并推送裁剪后的 remote_browser 帧");
+    assert.equal(firstCroppedFrame.mode, "remote_browser_clip");
+    assert.equal(firstCroppedFrame.width, 600, "裁剪宽度必须精确等于 <vnc-viewer> canvas 宽度 (600)，而非整页 1280");
+    assert.equal(firstCroppedFrame.height, 480, "裁剪高度必须精确等于 <vnc-viewer> canvas 高度 (480)，而非整页 800");
+
+    // 2. POST /api/gemini/task/takeover -> automatically clicks Gemini native "Take over task" (fullscreen canvas at 200,100 880x640)
+    const tkRes = await fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ cid: "cid_vnc_1" }),
+    });
+    assert.equal(tkRes.status, 200);
+    const tkBody = await tkRes.json();
+    assert.equal(tkBody.nativeTakeover, true, "接管时必须自动触发 Gemini 原生 Take over task");
+    assert.equal(await page.evaluate(() => window.__takeoverClicked), true);
+
+    // 3. POST /api/gemini/task/input click at center (nx: 0.5, ny: 0.5) -> maps to (200 + 440 = 640, 100 + 320 = 420) on canvas!
+    const inRes = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ cid: "cid_vnc_1", type: "click", nx: 0.5, ny: 0.5 }),
+    });
+    assert.equal(inRes.status, 200);
+    const clicks = await page.evaluate(() => window.__canvasClicks);
+    assert.equal(clicks.length, 1, "点击必须精确命中原生云端浏览器 <vnc-viewer> canvas");
+    assert.ok(Math.abs(clicks[0].clientX - 640) <= 2 && Math.abs(clicks[0].clientY - 420) <= 2, `Expected ~(640,420), got ${JSON.stringify(clicks[0])}`);
+
+    // 4. POST /api/gemini/task/release (while panel open) -> automatically clicks Gemini native "Give back", triggers Resume & returns watchRequestId!
+    const relRes = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ cid: "cid_vnc_1", reason: "user" }),
+    });
+    assert.equal(relRes.status, 200);
+    const relBody = await relRes.json();
+    assert.equal(relBody.relinquishedNative, true, "交还 AI 继续时必须自动点击 Gemini 原生 Give back");
+    assert.equal(await page.evaluate(() => window.__giveBackClicked), true);
+    assert.ok(relBody.watchRequestId && relBody.watchRequestId.startsWith("watch_"), "交还后必须返回 watchRequestId 以低开销实时同步后续对话");
+
+    // Now close task/stream (simulating user closing right panel after clicking 交还 AI 继续)
+    streamAbort.abort();
+    await reader.cancel().catch(() => {});
+
+    // 5. Subscribe to GET /api/gemini/chat/stream/:watchRequestId -> receives live conversation_sync with resumed turn and finishes with done!
+    const watchRes = await fetch(`${srv.baseUrl}/api/gemini/chat/stream/${encodeURIComponent(relBody.watchRequestId)}?afterSeq=0`, {
+      headers: { Authorization: "Bearer tok-alice" },
+    });
+    assert.equal(watchRes.status, 200);
+    const watchText = await watchRes.text();
+    assert.ok(watchText.includes("event: conversation_sync"), "后台监听流必须推送 conversation_sync 实时更新");
+    assert.ok(watchText.includes("验证通过，已继续分析公众号文章样式"), "conversation_sync 必须包含续跑后的新回复内容");
+    assert.ok(watchText.includes("event: done"), "生成结束后监听流必须自动终止并推送 done（零常驻负载）");
+  } finally {
+    await taskCtrl.disposeTaskBrowser("slot-alpha").catch(() => {});
+    await srv.close().catch(() => {});
+    await pool.shutdownAll().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+});
