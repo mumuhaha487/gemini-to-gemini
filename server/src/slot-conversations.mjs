@@ -1608,7 +1608,15 @@ async function extractRawConversationFromUpstream(
         const alreadyOnTarget = currentUrl.includes(`/app/${cid}`);
         if (!alreadyOnTarget || reloadIfSameUrl) {
           let spaOpened = false;
-          if (!alreadyOnTarget && !reloadIfSameUrl && /^https:\/\/gemini\.google\.com\//i.test(currentUrl) && typeof page.evaluate === "function") {
+          // Disable SPA sidebar click in Native X11 mode (avoids colliding with foreground X11 window)
+          // and always require actual DOM turn swap before trusting SPA navigation!
+          if (
+            !alreadyOnTarget &&
+            !reloadIfSameUrl &&
+            !rt?.nativeX11Display &&
+            /^https:\/\/gemini\.google\.com\//i.test(currentUrl) &&
+            typeof page.evaluate === "function"
+          ) {
             spaOpened = await raceWithSignal(
               page
                 .evaluate(async (targetCid) => {
@@ -1617,16 +1625,29 @@ async function extractRawConversationFromUpstream(
                     String(el.getAttribute("href") || "").includes(`/app/${targetCid}`)
                   );
                   if (!link) return false;
+                  const prevNodes = new Set(Array.from(document.querySelectorAll("model-response, user-query")));
+                  const prevFirstText = (document.querySelector("user-query, model-response")?.textContent || "").trim().slice(0, 120);
+                  const prevLastText = (() => {
+                    const all = document.querySelectorAll("model-response, user-query");
+                    return all.length > 0 ? (all[all.length - 1]?.textContent || "").trim().slice(0, 120) : "";
+                  })();
                   link.click();
-                  const deadline = Date.now() + 1800;
+                  const deadline = Date.now() + 2200;
                   while (Date.now() < deadline) {
-                    if (
-                      String(location.pathname || "").includes(`/app/${targetCid}`) &&
-                      document.querySelector("model-response, user-query")
-                    ) {
-                      return true;
+                    if (String(location.pathname || "").includes(`/app/${targetCid}`)) {
+                      const curNodes = Array.from(document.querySelectorAll("model-response, user-query"));
+                      if (curNodes.length > 0) {
+                        const hasNewNode = prevNodes.size === 0 || curNodes.some((n) => !prevNodes.has(n));
+                        const curFirstText = (curNodes[0]?.textContent || "").trim().slice(0, 120);
+                        const curLastText = (curNodes[curNodes.length - 1]?.textContent || "").trim().slice(0, 120);
+                        const textChanged = !prevFirstText || curFirstText !== prevFirstText || curLastText !== prevLastText;
+                        if (hasNewNode && textChanged) {
+                          await wait(120);
+                          return true;
+                        }
+                      }
                     }
-                    await wait(40);
+                    await wait(50);
                   }
                   return false;
                 }, cid)
@@ -1761,7 +1782,7 @@ async function extractRawConversationFromUpstream(
           await raceWithSignal(page.waitForTimeout(250), signal);
         }
 
-        const extracted = await raceWithSignal(
+        let extracted = await raceWithSignal(
           page.evaluate((extractorScript) => {
             const extractor = new Function(`return (${extractorScript});`)();
             const rawTurns = extractor.extractConversationDocument(document);
@@ -1812,6 +1833,93 @@ async function extractRawConversationFromUpstream(
           }, BROWSER_TURN_EXTRACTOR_SCRIPT),
           signal
         );
+
+        // Hard anti-cross-contamination check: verify the browser tab ACTUALLY landed on `/app/${cid}`
+        // before trusting or caching any extracted turns!
+        const checkPageCidMismatch = (ex) => {
+          if (isTemp) return false;
+          const landedCid = normalizeCid(ex?.pageCid || "");
+          if (landedCid && landedCid !== cid) return true;
+          const curHref = String(page.url?.() || "");
+          if (!landedCid && /^https:\/\/gemini\.google\.com\/app\/?([?#]|$)/i.test(curHref)) {
+            return true;
+          }
+          return false;
+        };
+        let cidMismatch = checkPageCidMismatch(extracted);
+        if (cidMismatch && typeof page.goto === "function") {
+          await raceWithSignal(
+            page.goto(`${GEMINI_APP_URL}/${cid}`, { waitUntil: "domcontentloaded", timeout: 28_000 }),
+            signal
+          );
+          inspectPageUrlForErrors(page.url?.());
+          if (typeof page.waitForSelector === "function") {
+            await raceWithSignal(
+              page
+                .waitForSelector(
+                  "model-response, user-query, .conversation-turn, [data-role='model'], [data-role='user']",
+                  { timeout: 14_000 }
+                )
+                .catch(() => {}),
+              signal
+            );
+          }
+          throwIfAborted(signal);
+          extracted = await raceWithSignal(
+            page.evaluate((extractorScript) => {
+              const extractor = new Function(`return (${extractorScript});`)();
+              const rawTurns = extractor.extractConversationDocument(document);
+              const stopVisible = Boolean(
+                document.querySelector(
+                  'input-area-v2 button[aria-label*="Stop"], input-area-v2 button[aria-label*="停止"], .send-button-container button[aria-label*="Stop"], button.stop-button, button[data-test-id="stop-button"]'
+                )
+              );
+              const compBtn = document.querySelector(
+                'computer-use-action-menu button, [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
+              );
+              const planPillEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
+              const planStatusText = planPillEl
+                ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
+                : "";
+              const modeBtn =
+                document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
+                document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
+                Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button")).find((b) => {
+                  const t = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
+                  return /^(auto|hydrogen|neon|carbon)(\s|$)/i.test(t);
+                });
+              const rawModelText = modeBtn
+                ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
+                    .replace(/\s+/g, " ")
+                    .trim()
+                : "";
+              let activeModel = "";
+              if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
+              else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
+              else if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
+              else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
+              const rawTitle = String(document.title || "")
+                .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
+                .replace(/\s*[-–—]\s*Gemini$/i, "")
+                .trim();
+              const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+              return {
+                pageCid: m ? m[1] : "",
+                title: rawTitle || "Gemini",
+                isUpstreamGenerating: stopVisible,
+                hasComputerUse: Boolean(compBtn),
+                planStatusText,
+                activeModel,
+                rawTurns: Array.isArray(rawTurns) ? rawTurns : [],
+              };
+            }, BROWSER_TURN_EXTRACTOR_SCRIPT),
+            signal
+          );
+          cidMismatch = checkPageCidMismatch(extracted);
+        }
+        if (cidMismatch) {
+          throw createRelayError(503, "UPSTREAM_BUSY", "上游会话页面尚未切换至目标对话，请重试");
+        }
 
         const rawTurns = Array.isArray(extracted?.rawTurns) ? extracted.rawTurns : [];
 

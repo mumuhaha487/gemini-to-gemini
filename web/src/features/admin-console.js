@@ -1205,7 +1205,7 @@ export function createAdminConsole({
       id: ADMIN_SLOT_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       meta: { kind: "admin_slot_modal", slotId: editingSlot?.id || null },
       onClose: () => {
@@ -1475,7 +1475,7 @@ export function createAdminConsole({
       id: ADMIN_USER_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       meta: { kind: "admin_user_modal", userId: editingUser?.id || null },
       onClose: () => {
@@ -1828,7 +1828,7 @@ export function createAdminConsole({
       id: ADMIN_NODE_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       meta: { kind: "admin_node_modal", nodeId: editingNode?.id || null },
       onClose: () => {

@@ -809,7 +809,13 @@ export class GeminiSlotRuntime {
     // 3. Open a fresh concurrent tab inside the same authenticated BrowserContext (zero queueing!)
     const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
     if (this._checkedOutPages.size < maxTabs && this.context && typeof this.context.newPage === "function") {
-      const tab = await this.context.newPage();
+      // In Native X11 Chrome mode, creating a new tab activates it in the OS window; serialize with X11 input lock
+      // so background tab creation never steals focus mid-typing/click/clipboard paste!
+      const createTab = () => this.context.newPage();
+      const tab =
+        this.nativeX11Display && typeof this.withX11InputLock === "function"
+          ? await this.withX11InputLock(createTab, { signal })
+          : await createTab();
       if (typeof tab.setDefaultTimeout === "function") {
         tab.setDefaultTimeout(30_000);
       }
@@ -923,8 +929,18 @@ export class GeminiSlotRuntime {
       let timer = null;
       let onAbort = null;
       let recycle = true;
+      let taskSettled = false;
+      const taskPromise = Promise.resolve().then(() => taskFn(scopedRuntime));
+      const settledPromise = taskPromise.then(
+        () => {
+          taskSettled = true;
+        },
+        () => {
+          taskSettled = true;
+        }
+      );
       try {
-        const racers = [Promise.resolve().then(() => taskFn(scopedRuntime))];
+        const racers = [taskPromise];
         if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
           racers.push(
             new Promise((_, reject) => {
@@ -966,7 +982,30 @@ export class GeminiSlotRuntime {
           } catch {}
         }
         this.lastActivityAt = this.pool.nowFn();
-        this._releasePooledPage(page, { recycle });
+        if (taskSettled) {
+          this._releasePooledPage(page, { recycle });
+        } else {
+          // Do NOT double-check-out a page whose aborted/timed-out taskFn is still navigating or evaluating!
+          // Extra tabs are closed immediately to cancel in-flight CDP work; primary this.page stays held until
+          // taskPromise settles (with bounded safety cap) while other callers cleanly use extra tabs.
+          let released = false;
+          const finishRelease = () => {
+            if (released) return;
+            released = true;
+            this._releasePooledPage(page, { recycle: false });
+          };
+          if (page !== this.page) {
+            try {
+              void page.close?.().catch?.(() => {});
+            } catch {}
+          }
+          const safetyTimer = setTimeout(finishRelease, page === this.page ? 4000 : 1500);
+          safetyTimer.unref?.();
+          settledPromise.then(() => {
+            clearTimeout(safetyTimer);
+            finishRelease();
+          });
+        }
       }
     };
 
@@ -3883,6 +3922,11 @@ export class SlotPoolManager extends EventEmitter {
         listRes = await this.modules.conversations.listConversations(rt, { limit: 40 }).catch(() => null);
         if (listRes && Array.isArray(listRes.items)) {
           this.localTextCache.saveConversationList(sid, listRes);
+          if (typeof this.onLocalListSynced === "function") {
+            try {
+              this.onLocalListSynced(sid);
+            } catch {}
+          }
         }
       }
 
@@ -3919,13 +3963,22 @@ export class SlotPoolManager extends EventEmitter {
           const conv = await this.modules.conversations
             .getConversation(rt, { userId: uid, cid, force: true })
             .catch(() => null);
-          if (conv && Array.isArray(conv.turns) && conv.turns.length > 0) {
+          if (
+            conv &&
+            !conv.isTemporary &&
+            !conv.isUpstreamGenerating &&
+            !conv.taskMeta?.pendingConfirmation &&
+            Array.isArray(conv.turns) &&
+            conv.turns.length > 0
+          ) {
             const mediaUrls = getConversationMediaUrls(rt, cid);
             this.localTextCache.saveConversationText(sid, cid, {
               userId: uid,
               title: conv.title || "",
               turns: conv.turns,
               taskMeta: conv.taskMeta || null,
+              model: conv.model || "",
+              mode: conv.mode || "",
               mediaUrlMap: mediaUrls,
             });
             syncedConvs += 1;

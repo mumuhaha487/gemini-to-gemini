@@ -2235,3 +2235,166 @@ test("same-slot website accounts (alice & alice2 on slot-alpha) strictly isolate
     if (pool2) await pool2.shutdownAll().catch(() => {});
   }
 });
+
+test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade, /chat/stream/:reqId/status isolation, and __pending__ stop", async () => {
+  seedIsolatedFixture();
+  const fakeBrowser = createFakeBrowserContext();
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    launchContextFn: async () => fakeBrowser.context,
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+    strictCidIsolation: false,
+  });
+
+  let emitCidNow = null;
+  let finishJobNow = null;
+  const stoppedCalls = [];
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    createWorkspaceRouter({
+      db,
+      slotPool: pool,
+      requireAuth: makeTestAuthMiddleware(),
+      sseHeartbeatIntervalMs: 30,
+      conversationsMod: {
+        listConversations: async () => ({
+          items: [{ cid: "old_cid_1", id: "old_cid_1", title: "已有会话", pinned: false }],
+          pinnedItems: [{ cid: "pin_cid_1", id: "pin_cid_1", title: "置顶会话", pinned: true }],
+          hasMore: false,
+          nextCursor: null,
+        }),
+        getConversation: async (_r, opts) => ({
+          cid: opts.cid,
+          title: "详情",
+          turns: [{ turnIndex: 0, role: "user", markdown: "hi" }, { turnIndex: 1, role: "model", markdown: "ok" }],
+        }),
+      },
+      chatActionsMod: {
+        streamChatMessage: async (_r, opts, emit) => {
+          emit("status", { phase: "submitting", message: "正在提交…" });
+          const assignedCid = await new Promise((resolve) => {
+            emitCidNow = resolve;
+          });
+          emit("delta", { cid: assignedCid, delta: "正在生成冒泡排序…" });
+          await new Promise((resolve) => {
+            finishJobNow = resolve;
+          });
+          emit("done", { cid: assignedCid, turn: { role: "model", markdown: "冒泡排序完成" } });
+          return { cid: assignedCid, turn: { role: "model", markdown: "冒泡排序完成" }, stopped: false };
+        },
+        stopGeneration: async (_r, opts) => {
+          stoppedCalls.push(opts);
+          return { stopped: true, cid: opts.cid || "" };
+        },
+      },
+    })
+  );
+
+  const srv = await startTestServer(app);
+  try {
+    // 1. Start a new Task stream (no cid yet!) and immediately abort client socket as if user switched window
+    const clientAbort = new AbortController();
+    const streamPromise = fetch(`${srv.baseUrl}/api/gemini/chat/stream`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requestId: "req_pending_live_1",
+        prompt: "帮我查询资料写一个冒泡排序",
+        mode: "task",
+        model: "neon",
+      }),
+      signal: clientAbort.signal,
+    }).catch(() => null);
+
+    // Wait briefly until server registered streamJob (still cid === "")
+    await new Promise((r) => setTimeout(r, 60));
+    clientAbort.abort();
+    await streamPromise;
+
+    // 2. GET /conversations must surface __pending__req_pending_live_1 while job has no cid yet
+    const listPending = await (
+      await fetch(`${srv.baseUrl}/api/gemini/conversations`, {
+        headers: { Authorization: "Bearer tok-alice" },
+      })
+    ).json();
+    const pendingRow = listPending.items.find((it) => it.cid === "__pending__req_pending_live_1");
+    assert.ok(pendingRow, "Pending pre-cid job must be visible in GET /conversations");
+    assert.equal(pendingRow.isGenerating, true);
+    assert.equal(pendingRow.isPending, true);
+    assert.equal(pendingRow.mode, "task");
+    assert.equal(pendingRow.model, "neon");
+
+    // 3. GET /chat/stream/:reqId/status returns cid="" & isGenerating=true for owner, 403 for other user, 404 for unknown
+    const statusPending = await (
+      await fetch(`${srv.baseUrl}/api/gemini/chat/stream/req_pending_live_1/status`, {
+        headers: { Authorization: "Bearer tok-alice" },
+      })
+    ).json();
+    assert.equal(statusPending.ok, true);
+    assert.equal(statusPending.cid, "");
+    assert.equal(statusPending.isGenerating, true);
+    assert.equal(statusPending.mode, "task");
+    assert.equal(statusPending.model, "neon");
+
+    const statusForbidden = await fetch(`${srv.baseUrl}/api/gemini/chat/stream/req_pending_live_1/status`, {
+      headers: { Authorization: "Bearer tok-alice2" },
+    });
+    assert.equal(statusForbidden.status, 403);
+
+    const statusMissing = await fetch(`${srv.baseUrl}/api/gemini/chat/stream/req_does_not_exist/status`, {
+      headers: { Authorization: "Bearer tok-alice" },
+    });
+    assert.equal(statusMissing.status, 404);
+
+    // 4. Once Gemini assigns real cid, /status AND GET /conversations resolvedJobs immediately expose it!
+    emitCidNow("real_bubble_cid_42");
+    await new Promise((r) => setTimeout(r, 40));
+
+    const statusResolved = await (
+      await fetch(`${srv.baseUrl}/api/gemini/chat/stream/req_pending_live_1/status`, {
+        headers: { Authorization: "Bearer tok-alice" },
+      })
+    ).json();
+    assert.equal(statusResolved.cid, "real_bubble_cid_42");
+    assert.equal(statusResolved.isGenerating, true);
+
+    const listResolved = await (
+      await fetch(`${srv.baseUrl}/api/gemini/conversations`, {
+        headers: { Authorization: "Bearer tok-alice" },
+      })
+    ).json();
+    assert.ok(
+      listResolved.resolvedJobs.some(
+        (j) => j.requestId === "req_pending_live_1" && j.cid === "real_bubble_cid_42" && j.isGenerating === true
+      ),
+      "resolvedJobs must map req_pending_live_1 -> real_bubble_cid_42"
+    );
+    assert.equal(
+      listResolved.items.some((it) => it.cid === "__pending__req_pending_live_1"),
+      false,
+      "Once cid resolves, synthetic __pending__ row must be replaced by real cid"
+    );
+    assert.ok(listResolved.items.some((it) => it.cid === "real_bubble_cid_42" && it.isGenerating === true));
+
+    // 5. POST /chat/stop handles __pending__<reqId> gracefully without 400 invalid cid error
+    const stopRes = await fetch(`${srv.baseUrl}/api/gemini/chat/stop`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ cid: "__pending__req_pending_live_1" }),
+    });
+    assert.equal(stopRes.status, 200);
+    assert.equal(stoppedCalls.length, 1);
+    assert.equal(stoppedCalls[0].requestId, "req_pending_live_1");
+
+    finishJobNow();
+    await new Promise((r) => setTimeout(r, 30));
+  } finally {
+    if (emitCidNow) emitCidNow("cleanup_cid");
+    if (finishJobNow) finishJobNow();
+    await srv.close().catch(() => {});
+    await pool.shutdownAll().catch(() => {});
+  }
+});

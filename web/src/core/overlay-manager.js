@@ -91,7 +91,7 @@ export function createOverlayManager({
     type,
     onClose = null,
     closeOnEsc = true,
-    closeOnBackdrop = true,
+    closeOnBackdrop = undefined,
     backdropEl = null,
     meta = null,
   } = {}) {
@@ -100,6 +100,10 @@ export function createOverlayManager({
       throw new RangeError(`不支持的浮层类型: ${normalizedType}`);
     }
     const resolvedId = String(id || "").trim() || nextId(`ov_${normalizedType}`);
+    const defaultCloseOnBackdrop =
+      normalizedType !== OVERLAY_TYPES.MODAL && normalizedType !== OVERLAY_TYPES.CONFIRM;
+    const resolvedCloseOnBackdrop =
+      closeOnBackdrop === undefined ? defaultCloseOnBackdrop : closeOnBackdrop !== false;
     seqCounter += 1;
     entries.set(resolvedId, {
       id: resolvedId,
@@ -108,7 +112,7 @@ export function createOverlayManager({
       seq: seqCounter,
       onClose: typeof onClose === "function" ? onClose : null,
       closeOnEsc: closeOnEsc !== false,
-      closeOnBackdrop: closeOnBackdrop !== false,
+      closeOnBackdrop: resolvedCloseOnBackdrop,
       backdropEl: backdropEl ?? null,
       meta: meta ?? null,
     });
@@ -283,6 +287,7 @@ export function createOverlayManager({
     dialog.setAttribute("role", "alertdialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.style.cssText = [
+      "position:relative",
       "width:100%",
       "max-width:420px",
       "background:var(--surface-bright, #ffffff)",
@@ -293,19 +298,49 @@ export function createOverlayManager({
       "border:1px solid var(--outline-low, #e5e7eb)",
     ].join(";");
 
+    const closeBtn = doc.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "gem-confirm-close";
+    closeBtn.setAttribute("data-confirm-close", "true");
+    closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
+    closeBtn.textContent = "×";
+    closeBtn.style.cssText = [
+      "position:absolute",
+      "top:14px",
+      "right:14px",
+      "width:32px",
+      "height:32px",
+      "border-radius:9999px",
+      "border:none",
+      "background:transparent",
+      "color:var(--on-surface-muted, #5f6368)",
+      "font-size:20px",
+      "line-height:1",
+      "display:inline-flex",
+      "align-items:center",
+      "justify-content:center",
+      "cursor:pointer",
+    ].join(";");
+    closeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      onCancel();
+    });
+    dialog.appendChild(closeBtn);
+
     if (title) {
       const titleEl = doc.createElement("h3");
       titleEl.className = "gem-confirm-title";
       titleEl.textContent = title;
-      titleEl.style.cssText = "margin:0 0 10px;font-size:17px;font-weight:600;line-height:1.4;";
+      titleEl.style.cssText = "margin:0 0 10px;padding-right:32px;font-size:17px;font-weight:600;line-height:1.4;";
       dialog.appendChild(titleEl);
     }
 
     const msgEl = doc.createElement("p");
     msgEl.className = "gem-confirm-message";
     msgEl.textContent = message;
-    msgEl.style.cssText =
-      "margin:0 0 22px;font-size:14.5px;line-height:1.6;color:var(--on-surface-variant, #444746);";
+    msgEl.style.cssText = title
+      ? "margin:0 0 22px;font-size:14.5px;line-height:1.6;color:var(--on-surface-variant, #444746);"
+      : "margin:0 0 22px;padding-right:32px;font-size:14.5px;line-height:1.6;color:var(--on-surface-variant, #444746);";
     dialog.appendChild(msgEl);
 
     const actions = doc.createElement("div");
@@ -372,7 +407,7 @@ export function createOverlayManager({
     cancelText = UI_COPY.confirmToast.cancel,
     danger = true,
     closeOnEsc = true,
-    closeOnBackdrop = true,
+    closeOnBackdrop = false,
   } = {}) {
     let resolvedMessage = String(message ?? "").trim();
     let resolvedConfirmText = String(confirmText || UI_COPY.confirmToast.confirm);

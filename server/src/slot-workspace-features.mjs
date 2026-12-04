@@ -27,7 +27,7 @@ import {
   buildStreamGenerateRequest,
   executeStreamGenerateRpc,
 } from "./stream-rpc-parser.mjs";
-import { x11SubmitPromptOnPage, x11AttachFilesOnPage } from "./x11-native-input.mjs";
+import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
 
 /**
  * Gemini Official Secondary Workspace Features Engine (M05):
@@ -1210,10 +1210,12 @@ export async function getLibrary(
   const normalizedFilter = normalizeLibraryFilter(filter);
   assertWorkspaceNavigationAllowed(runtime, { userId: uid });
 
-  return runtime.enqueue(
-    async () => {
+  return runInWorkspaceQueue(
+    runtime,
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
       try {
-        const page = await navigateFeaturePage(runtime, GEMINI_FEATURE_URLS.library, { signal });
+        const page = await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.library, { signal });
         if (typeof page.waitForSelector === "function") {
           await page
             .waitForSelector(
@@ -2208,7 +2210,7 @@ async function readStudioTurnSnapshot(page, { beforeModelCount = 0 } = {}) {
       const targetEl =
         modelNodes.length > beforeCount
           ? modelNodes[modelNodes.length - 1]
-          : cid && modelNodes.length > 0
+          : beforeCount === 0 && cid && modelNodes.length > 0
             ? modelNodes[modelNodes.length - 1]
             : null;
 
@@ -2296,21 +2298,27 @@ function buildNativeStudioPrompt(normalized, hasFiles = false) {
   return `${base} (${hints.join(", ")})`;
 }
 
-async function clickStudioStopIfVisible(page) {
+async function clickStudioStopIfVisible(page, runtime = null) {
   if (!page || typeof page.evaluate !== "function") return;
+  const stopSelector =
+    'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button';
+  const nativeX11Display = String(runtime?.nativeX11Display || "").trim();
+  if (nativeX11Display && typeof x11ClickElementOnPage === "function") {
+    const clicked = await x11ClickElementOnPage(page, stopSelector, {
+      display: nativeX11Display,
+      withLock: typeof runtime?.withX11InputLock === "function" ? (fn, opts) => runtime.withX11InputLock(fn, opts) : null,
+    }).catch(() => ({ ok: false }));
+    if (clicked?.ok) return;
+  }
   await page
-    .evaluate(() => {
-      const btn = Array.from(
-        document.querySelectorAll(
-          'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
-        )
-      ).find((b) => {
+    .evaluate((sel) => {
+      const btn = Array.from(document.querySelectorAll(sel)).find((b) => {
         if (b.disabled) return false;
         const r = b.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       });
       if (btn) btn.click();
-    })
+    }, stopSelector)
     .catch(() => {});
 }
 
@@ -2585,9 +2593,12 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
           // Real browser /images studio generation (Native X11 Chrome + Playwright fallback + scripted mock test fallback)
           const currentSnap = tracker.getSnapshot();
           if (!stopped && currentSnap.media.length === 0 && hasRealBrowserPage) {
-            const page = await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.images, {
+            const targetStudioUrl = resolvedCid
+              ? `https://gemini.google.com/app/${encodeURIComponent(resolvedCid)}`
+              : GEMINI_FEATURE_URLS.images;
+            const page = await navigateFeaturePage(activeRt, targetStudioUrl, {
               signal: controller.signal,
-              forceReload: true,
+              forceReload: !resolvedCid,
             });
 
             const hasPlaywrightControls = Boolean(
@@ -2675,7 +2686,10 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   phase: "retrying",
                   message: "上游生图通道响应较慢，正在自动重试…",
                 });
-                await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.images, {
+                const retryStudioUrl = resolvedCid
+                  ? `https://gemini.google.com/app/${encodeURIComponent(resolvedCid)}`
+                  : GEMINI_FEATURE_URLS.images;
+                await navigateFeaturePage(activeRt, retryStudioUrl, {
                   signal: controller.signal,
                   forceReload: true,
                 });
@@ -2762,7 +2776,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
               while (Date.now() < attemptDeadline) {
                 if (controller.signal.aborted) {
                   stopped = true;
-                  await clickStudioStopIfVisible(page);
+                  await clickStudioStopIfVisible(page, activeRt);
                   break;
                 }
 
@@ -2868,7 +2882,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   !resolvedCid &&
                   Date.now() - attemptStartedAt >= 35_000
                 ) {
-                  await clickStudioStopIfVisible(page);
+                  await clickStudioStopIfVisible(page, activeRt);
                   stalled = true;
                   break;
                 }

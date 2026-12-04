@@ -2561,7 +2561,7 @@ export function createTurnRenderer(options = {}) {
       id: SHARE_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       meta: { turnIndex },
       onClose: () => {

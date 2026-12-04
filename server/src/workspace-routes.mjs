@@ -439,12 +439,64 @@ export function createWorkspaceRouter({
     const sid = String(slotId || "").trim();
     if (sid) slotListSwrCache.delete(sid);
   };
+  if (slotPool && typeof slotPool === "object") {
+    slotPool.onLocalListSynced = (sid) => invalidateSlotListSwr(sid);
+  }
 
   // Resumable in-memory SSE stream job ring buffer (zero disk writes, survives CDN/EdgeOne 30s disconnects)
   const streamJobs = new Map(); // requestId -> job
   const MAX_STREAM_JOBS = 128;
   const STREAM_JOB_TTL_MS = 5 * 60_000;
   const MAX_JOB_EVENTS = 600;
+
+  const updateJobSnapshot = (job, eventName, data = {}) => {
+    if (!job || !data || typeof data !== "object") return;
+    if (!job.snapshot) {
+      job.snapshot = {
+        markdown: "",
+        thinking: null,
+        media: null,
+        canvases: null,
+        citations: null,
+        richCards: null,
+        generatedFiles: null,
+        actionConfirmation: null,
+        interactiveCards: null,
+        statusFrame: null,
+      };
+    }
+    const snap = job.snapshot;
+    if (eventName === "delta") {
+      const piece = String(data.delta ?? data.text ?? "");
+      if (data.reset) {
+        snap.markdown = piece;
+      } else if (Number.isInteger(data.replaceFrom) && data.replaceFrom >= 0) {
+        snap.markdown = snap.markdown.slice(0, data.replaceFrom) + piece;
+      } else {
+        snap.markdown += piece;
+      }
+    } else if (eventName === "thinking") {
+      snap.thinking = data;
+    } else if (eventName === "media") {
+      snap.media = data;
+    } else if (eventName === "canvas" || eventName === "canvases") {
+      snap.canvases = data;
+    } else if (eventName === "citations") {
+      snap.citations = data;
+    } else if (eventName === "rich_cards") {
+      snap.richCards = data;
+    } else if (eventName === "generated_files") {
+      snap.generatedFiles = data;
+    } else if (eventName === "action_confirmation") {
+      snap.actionConfirmation = data;
+    } else if (eventName === "interactive_cards") {
+      snap.interactiveCards = data;
+    } else if (eventName === "status") {
+      snap.statusFrame = data;
+    } else if (eventName === "done" && data.turn && typeof data.turn === "object") {
+      if (typeof data.turn.markdown === "string") snap.markdown = data.turn.markdown;
+    }
+  };
 
   const pruneStreamJobs = () => {
     const now = Date.now();
@@ -555,6 +607,54 @@ export function createWorkspaceRouter({
     res.once("close", detach);
 
     const floor = Math.max(0, Math.floor(Number(afterSeq) || 0));
+    // If ring buffer evicted earlier frames (e.g. long >600-event Task), emit a reset snapshot first so resuming clients never lose early text/steps!
+    const firstBufferedSeq = job.events.length > 0 ? Number(job.events[0]?.seq || 0) : 0;
+    if (firstBufferedSeq > 1 && floor < firstBufferedSeq - 1 && job.snapshot) {
+      const baseMeta = {
+        seq: Math.max(1, firstBufferedSeq - 1),
+        userId: job.userId,
+        cid: normalizeCid(job.cid),
+        requestId: job.requestId,
+      };
+      const catchUpFrames = [];
+      if (job.snapshot.statusFrame) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "status", data: { ...job.snapshot.statusFrame, ...baseMeta } });
+      }
+      if (job.snapshot.thinking) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "thinking", data: { ...job.snapshot.thinking, ...baseMeta } });
+      }
+      if (job.snapshot.markdown) {
+        catchUpFrames.push({
+          seq: baseMeta.seq,
+          event: "delta",
+          data: { ...baseMeta, delta: job.snapshot.markdown, reset: true, replaceFrom: 0 },
+        });
+      }
+      if (job.snapshot.media) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "media", data: { ...job.snapshot.media, ...baseMeta } });
+      }
+      if (job.snapshot.canvases) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "canvas", data: { ...job.snapshot.canvases, ...baseMeta } });
+      }
+      if (job.snapshot.citations) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "citations", data: { ...job.snapshot.citations, ...baseMeta } });
+      }
+      if (job.snapshot.richCards) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "rich_cards", data: { ...job.snapshot.richCards, ...baseMeta } });
+      }
+      if (job.snapshot.generatedFiles) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "generated_files", data: { ...job.snapshot.generatedFiles, ...baseMeta } });
+      }
+      if (job.snapshot.actionConfirmation) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "action_confirmation", data: { ...job.snapshot.actionConfirmation, ...baseMeta } });
+      }
+      if (job.snapshot.interactiveCards) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "interactive_cards", data: { ...job.snapshot.interactiveCards, ...baseMeta } });
+      }
+      for (const cf of catchUpFrames) {
+        if (!subscriber.send(cf)) return subscriber;
+      }
+    }
     for (const ev of job.events) {
       if (ev.seq > floor) {
         if (!subscriber.send(ev)) return subscriber;
@@ -1020,13 +1120,15 @@ export function createWorkspaceRouter({
         if (!it || typeof it !== "object") return it;
         const cid = normalizeCid(it.cid || it.id);
         const curTitle = String(it.title || "").trim();
+        let nextTitle = curTitle;
         if (isGenericConversationTitle(curTitle) && localCache) {
           const better = localCache.resolveBetterTitle(slotId, cid, curTitle);
           if (better && better !== curTitle) {
-            return { ...it, title: better };
+            nextTitle = better;
           }
         }
-        return it;
+        // Always return a shallow clone so downstream overlays NEVER mutate slotListSwrCache in place!
+        return { ...it, title: nextTitle, isGenerating: false };
       };
 
       const filteredItems = (
@@ -1036,19 +1138,62 @@ export function createWorkspaceRouter({
         ownedSet ? rawPinned.filter((it) => ownedSet.has(normalizeCid(it?.cid))) : rawPinned
       ).map(healTitle);
 
-      // Merge any currently running background jobs for this user/slot so refreshing or reopening
-      // immediately displays active Chat / Task / Image conversations with a live spinner!
+      // Build resolvedJobs mapping (requestId -> real cid) for recent user jobs so frontend deterministically
+      // upgrades any optimistic __pending__<requestId> rows even if user switched away before data.cid arrived!
+      const resolvedJobs = [];
+      const userSlotJobs = Array.from(streamJobs.values())
+        .filter((j) => !j.isTemporary && j.userId === userId && j.slotId === slotId)
+        .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+
+      for (const job of userSlotJobs) {
+        const jobCid = normalizeCid(job.cid);
+        if (jobCid) {
+          resolvedJobs.push({
+            requestId: job.requestId,
+            cid: jobCid,
+            done: Boolean(job.done),
+            stopping: Boolean(job.stopping),
+            isGenerating: !job.done && !job.stopping,
+            title: job.provisionalTitle || "新对话",
+            mode: job.mode || "chat",
+            model: job.model || "",
+          });
+        }
+      }
+
+      // Merge any currently running background jobs for this user/slot so refreshing or switching
+      // immediately displays active Chat / Task / Image conversations (including pre-cid pending jobs!)
       if (!cursor && !q) {
-        const activeJobs = Array.from(streamJobs.values())
-          .filter((j) => !j.done && !j.stopping && !j.isTemporary && j.userId === userId && j.slotId === slotId)
-          .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+        const activeJobs = userSlotJobs.filter((j) => !j.done && !j.stopping);
         for (const job of activeJobs) {
           const jobCid = normalizeCid(job.cid);
-          if (!jobCid) continue;
-          const pinnedMatch = filteredPinned.find((p) => normalizeCid(p?.cid) === jobCid);
-          if (pinnedMatch) {
-            pinnedMatch.isGenerating = true;
-            pinnedMatch.activeRequestId = job.requestId;
+          if (!jobCid) {
+            const pendingId = `__pending__${job.requestId}`;
+            if (!filteredItems.some((i) => i?.cid === pendingId)) {
+              filteredItems.unshift({
+                cid: pendingId,
+                id: pendingId,
+                title: job.provisionalTitle || "新对话",
+                pinned: false,
+                updatedAt: job.startedAt || Date.now(),
+                url: "",
+                isTemp: false,
+                isPending: true,
+                isGenerating: true,
+                activeRequestId: job.requestId,
+                mode: job.mode || "chat",
+                model: job.model || "",
+              });
+            }
+            continue;
+          }
+          const pinnedIdx = filteredPinned.findIndex((p) => normalizeCid(p?.cid) === jobCid);
+          if (pinnedIdx >= 0) {
+            filteredPinned[pinnedIdx] = {
+              ...filteredPinned[pinnedIdx],
+              isGenerating: true,
+              activeRequestId: job.requestId,
+            };
             continue;
           }
           const idx = filteredItems.findIndex((i) => normalizeCid(i?.cid) === jobCid);
@@ -1073,6 +1218,8 @@ export function createWorkspaceRouter({
               isTemp: false,
               isGenerating: true,
               activeRequestId: job.requestId,
+              mode: job.mode || "chat",
+              model: job.model || "",
             });
           }
         }
@@ -1084,6 +1231,7 @@ export function createWorkspaceRouter({
         items: filteredItems,
         ...(result?.pinnedItems !== undefined ? { pinnedItems: filteredPinned } : {}),
         ...(enforceCidFilter ? { ownedCids } : {}),
+        resolvedJobs,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -1106,6 +1254,12 @@ export function createWorkspaceRouter({
         const cachedConv = localCache.getConversationForUser(slotId, cid, { userId, runtime });
         if (cachedConv) {
           const ageMs = Date.now() - Number(cachedConv.syncedAt || 0);
+          // Never serve an incomplete pending placeholder ([userTurn] only or "Getting started") when no job is running!
+          const isIncompletePendingCache =
+            !activeJob &&
+            Array.isArray(cachedConv.turns) &&
+            ((cachedConv.turns.length === 1 && cachedConv.turns[0]?.role === "user") ||
+              /^getting started$/i.test(String(cachedConv.taskMeta?.planStatusText || "").trim()));
           // Ephemeral Google /rd-gg/ image URLs expire after ~20-30 min; if cached media is >15 min old
           // and the slot is idle, fall through to live extraction so images load immediately on first paint!
           const staleCachedMedia =
@@ -1117,7 +1271,7 @@ export function createWorkspaceRouter({
             !runtime.isLoginLocked?.() &&
             !runtime.getTaskLease?.();
 
-          if (!staleCachedMedia) {
+          if (!isIncompletePendingCache && !staleCachedMedia) {
             // Cap background cache refresh to at most 1 in-flight per slot so rapid sidebar clicks NEVER pile up zombie navigations!
             if (
               !activeJob &&
@@ -1160,7 +1314,14 @@ export function createWorkspaceRouter({
             res.json({
               ok: true,
               ...cachedConv,
-              ...(activeJob ? { isUpstreamGenerating: true, activeRequestId: activeJob.requestId } : {}),
+              ...(activeJob
+                ? {
+                    isUpstreamGenerating: true,
+                    activeRequestId: activeJob.requestId,
+                    ...(activeJob.model ? { model: activeJob.model } : {}),
+                    ...(activeJob.mode ? { mode: activeJob.mode } : {}),
+                  }
+                : {}),
             });
             return;
           }
@@ -1196,7 +1357,14 @@ export function createWorkspaceRouter({
       res.json({
         ok: true,
         ...result,
-        ...(activeJob ? { isUpstreamGenerating: true, activeRequestId: activeJob.requestId } : {}),
+        ...(activeJob
+          ? {
+              isUpstreamGenerating: true,
+              activeRequestId: activeJob.requestId,
+              ...(activeJob.model ? { model: activeJob.model } : {}),
+              ...(activeJob.mode ? { mode: activeJob.mode } : {}),
+            }
+          : {}),
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -1421,14 +1589,16 @@ export function createWorkspaceRouter({
               isTemp: isTemporary,
             });
           }
-          if (!isTemporary && slotPool?.localTextCache?.enabled) {
-            slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
-              userId: ctx.userId,
-              prompt: body.prompt,
-              mode: body.mode || "chat",
-              model: body.model || "",
-            });
+          if (!isTemporary) {
             invalidateSlotListSwr(ctx.slotId);
+            if (slotPool?.localTextCache?.enabled) {
+              slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
+                userId: ctx.userId,
+                prompt: body.prompt,
+                mode: body.mode || "chat",
+                model: body.model || "",
+              });
+            }
           }
         }
       }
@@ -1440,6 +1610,7 @@ export function createWorkspaceRouter({
         cid: nextCid,
         requestId,
       };
+      updateJobSnapshot(job, safeEvent, enriched);
       const frame = { seq: job.seq, event: safeEvent, data: enriched };
       job.events.push(frame);
       if (job.events.length > MAX_JOB_EVENTS) {
@@ -1539,6 +1710,10 @@ export function createWorkspaceRouter({
         }
       }
     } catch (err) {
+      if (!isTemporary && job.cid && slotPool?.localTextCache?.enabled) {
+        slotPool.localTextCache.markConversationStopped?.(ctx.slotId, job.cid);
+      }
+      invalidateSlotListSwr(ctx.slotId);
       if (!job.terminalEmitted) {
         const mapped = classifySlotError(err);
         broadcastEvent("error", {
@@ -1562,6 +1737,37 @@ export function createWorkspaceRouter({
         slotPool.clearRequestOwner(requestId);
       }
       ctx.runtime?.clearAbort?.(requestId);
+    }
+  });
+
+  // Lightweight O(1) RAM status check for an active/recent stream job (resolves __pending__<requestId> -> real cid cleanly!)
+  geminiSubRouter.get("/chat/stream/:requestId/status", (req, res) => {
+    try {
+      const reqId = String(req.params.requestId || "").trim();
+      const ctx = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
+      const job = streamJobs.get(reqId);
+      if (!job) {
+        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "流式会话已结束或不存在"));
+        return;
+      }
+      if (job.userId && job.userId !== ctx.userId && !isAdminUser(req.user)) {
+        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "无权访问其他用户的流式任务"));
+        return;
+      }
+      res.json({
+        ok: true,
+        requestId: job.requestId,
+        cid: normalizeCid(job.cid),
+        done: Boolean(job.done),
+        stopping: Boolean(job.stopping),
+        isGenerating: !job.done && !job.stopping,
+        mode: job.mode || "chat",
+        model: job.model || "",
+        provisionalTitle: job.provisionalTitle || "",
+        startedAt: job.startedAt || 0,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
     }
   });
 
@@ -1590,7 +1796,13 @@ export function createWorkspaceRouter({
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
       let requestId = String(body.requestId ?? "").trim();
-      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid, allowDuringLogin: true });
+      let rawBodyCid = String(body.cid ?? "").trim();
+      if (rawBodyCid.startsWith("__pending__")) {
+        const extractedReqId = rawBodyCid.slice("__pending__".length).trim();
+        if (!requestId && extractedReqId) requestId = extractedReqId;
+        rawBodyCid = "";
+      }
+      const ctx = resolveIsolatedSlotContext(req, { cid: rawBodyCid, allowDuringLogin: true });
 
       if (requestId && typeof slotPool.getRequestOwner === "function") {
         const owner = slotPool.getRequestOwner(requestId);
@@ -1681,7 +1893,7 @@ export function createWorkspaceRouter({
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
             userId: ctx.userId,
-            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
       },
@@ -1706,6 +1918,8 @@ export function createWorkspaceRouter({
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -1738,7 +1952,7 @@ export function createWorkspaceRouter({
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
             userId: ctx.userId,
-            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
       },
@@ -1761,6 +1975,7 @@ export function createWorkspaceRouter({
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -1820,7 +2035,7 @@ export function createWorkspaceRouter({
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
             userId: ctx.userId,
-            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
       },
@@ -1844,6 +2059,7 @@ export function createWorkspaceRouter({
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -1976,7 +2192,7 @@ export function createWorkspaceRouter({
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
             userId: ctx.userId,
-            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
       },
@@ -2001,6 +2217,8 @@ export function createWorkspaceRouter({
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -2035,7 +2253,7 @@ export function createWorkspaceRouter({
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
             userId: ctx.userId,
-            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
       },
@@ -2060,6 +2278,8 @@ export function createWorkspaceRouter({
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -2129,6 +2349,8 @@ export function createWorkspaceRouter({
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -2188,7 +2410,7 @@ export function createWorkspaceRouter({
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
             userId: ctx.userId,
-            isTemp: typeof isTemporary === "boolean" ? isTemporary : false,
+            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
       },
@@ -2218,6 +2440,7 @@ export function createWorkspaceRouter({
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -2280,11 +2503,21 @@ export function createWorkspaceRouter({
         if (!itemCid) return !isSharedSlot;
         return ownedSet.has(itemCid);
       };
+      const filteredItems = Array.isArray(result?.items) ? result.items.filter(filterItemByOwner) : undefined;
+      let filteredCounts = result?.counts;
+      if (Array.isArray(filteredItems) && result?.counts && typeof result.counts === "object" && ownedSet) {
+        const nextCounts = { all: filteredItems.length, image: 0, video: 0, audio: 0, document: 0, canvas: 0 };
+        for (const it of filteredItems) {
+          if (nextCounts[it?.kind] !== undefined) nextCounts[it.kind] += 1;
+        }
+        filteredCounts = nextCounts;
+      }
       const filteredResult =
         result && typeof result === "object"
           ? {
               ...result,
-              ...(Array.isArray(result.items) ? { items: result.items.filter(filterItemByOwner) } : {}),
+              ...(filteredItems !== undefined ? { items: filteredItems, total: filteredItems.length } : {}),
+              ...(filteredCounts !== undefined ? { counts: filteredCounts } : {}),
               ...(Array.isArray(result.canvases) ? { canvases: result.canvases.filter(filterItemByOwner) } : {}),
               ...(Array.isArray(result.media) ? { media: result.media.filter(filterItemByOwner) } : {}),
             }
@@ -2326,11 +2559,14 @@ export function createWorkspaceRouter({
         if (!itemCid) return !isSharedSlot;
         return ownedSet.has(itemCid);
       };
+      const filteredStudioItems = Array.isArray(result?.items) ? result.items.filter(filterItemByOwner) : undefined;
       const filteredResult =
         result && typeof result === "object"
           ? {
               ...result,
-              ...(Array.isArray(result.items) ? { items: result.items.filter(filterItemByOwner) } : {}),
+              ...(filteredStudioItems !== undefined
+                ? { items: filteredStudioItems, total: filteredStudioItems.length }
+                : {}),
             }
           : result;
       res.json({
@@ -2379,11 +2615,13 @@ export function createWorkspaceRouter({
       prompt: String(body.prompt || "").trim(),
       provisionalTitle,
       mode: "chat",
+      model: String(body.model || "").trim(),
       isTemporary: false,
       startedAt: Date.now(),
       seq: 0,
       events: [],
       done: false,
+      stopping: false,
       doneAt: 0,
       terminalEmitted: false,
       subscribers: new Set(),
@@ -2414,13 +2652,14 @@ export function createWorkspaceRouter({
               isTemp: false,
             });
           }
+          invalidateSlotListSwr(ctx.slotId);
           if (slotPool?.localTextCache?.enabled) {
             slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
               userId: ctx.userId,
               prompt: body.prompt,
               mode: "chat",
+              model: body.model || "",
             });
-            invalidateSlotListSwr(ctx.slotId);
           }
         }
       }
@@ -2432,6 +2671,7 @@ export function createWorkspaceRouter({
         cid: nextCid,
         requestId,
       };
+      updateJobSnapshot(job, safeEvent, enriched);
       const frame = { seq: job.seq, event: safeEvent, data: enriched };
       job.events.push(frame);
       if (job.events.length > MAX_JOB_EVENTS) {
@@ -2500,17 +2740,36 @@ export function createWorkspaceRouter({
         });
       }
       invalidateSlotListSwr(ctx.slotId);
-      if (finalCid && slotPool?.localTextCache?.enabled && result?.turn) {
-        const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, ctx.runtime, finalCid);
-        slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
-          userId: ctx.userId,
-          prompt: body.prompt,
-          modelTurn: result.turn,
-          mediaUrlMap,
-        });
-        scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
+      const hasTurnContent = Boolean(
+        result?.turn &&
+          (String(result.turn.markdown || "").trim() ||
+            (Array.isArray(result.turn.media) && result.turn.media.length > 0) ||
+            (Array.isArray(result.turn.generatedFiles) && result.turn.generatedFiles.length > 0) ||
+            (Array.isArray(result.turn.canvases) && result.turn.canvases.length > 0))
+      );
+      if (finalCid && slotPool?.localTextCache?.enabled) {
+        if (result?.turn && (!result?.stopped || hasTurnContent)) {
+          const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, ctx.runtime, finalCid);
+          slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
+            userId: ctx.userId,
+            prompt: body.prompt,
+            modelTurn: result.turn,
+            model: body.model || "",
+            mode: "chat",
+            stopped: Boolean(result?.stopped),
+            isContinuation: Boolean(ctx.cid),
+            mediaUrlMap,
+          });
+          scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
+        } else if (result?.stopped) {
+          slotPool.localTextCache.markConversationStopped?.(ctx.slotId, finalCid);
+        }
       }
     } catch (err) {
+      if (job.cid && slotPool?.localTextCache?.enabled) {
+        slotPool.localTextCache.markConversationStopped?.(ctx.slotId, job.cid);
+      }
+      invalidateSlotListSwr(ctx.slotId);
       if (!job.terminalEmitted) {
         const mapped = classifySlotError(err);
         broadcastEvent("error", {
@@ -2523,6 +2782,10 @@ export function createWorkspaceRouter({
     } finally {
       job.done = true;
       job.doneAt = Date.now();
+      if (job.orphanTimer) {
+        clearTimeout(job.orphanTimer);
+        job.orphanTimer = null;
+      }
       for (const sub of Array.from(job.subscribers)) {
         sub.close();
       }

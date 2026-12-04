@@ -588,7 +588,7 @@ export function createPersonalizationViews(options = {}) {
       id: GEM_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       onClose: () => {
         activeModalOverlayId = "";
@@ -941,7 +941,7 @@ export function createPersonalizationViews(options = {}) {
       id: SAVED_INFO_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       onClose: () => {
         activeModalOverlayId = "";
@@ -1350,7 +1350,7 @@ export function createPersonalizationViews(options = {}) {
       id: NOTEBOOK_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       onClose: () => {
         activeModalOverlayId = "";

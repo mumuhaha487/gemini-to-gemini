@@ -678,6 +678,150 @@ test("SlotRuntime multi-tab concurrent pool executes distinct chats in parallel 
     const listAfterStop = cache.getConversationList("slot-mt");
     const stoppedRow = listAfterStop.items.find((i) => i.cid === "conv-cache-regression");
     assert.equal(stoppedRow.isGenerating, false);
+
+    // 7. saveConversationList must NEVER persist isGenerating:true into SQLite disk cache
+    cache.saveConversationList("slot-mt", {
+      items: [{ cid: "conv-no-spin", title: "测试", isGenerating: true }],
+      pinnedItems: [{ cid: "conv-pin-1", title: "置顶", pinned: true, isGenerating: true }],
+    });
+    const hydratedList = cache.getConversationList("slot-mt");
+    assert.equal(hydratedList.items.find((i) => i.cid === "conv-no-spin").isGenerating, false);
+    assert.equal(hydratedList.pinnedItems.find((i) => i.cid === "conv-pin-1").isGenerating, false);
+
+    // 8. markConversationStopped must delete incomplete 1-turn [userTurn] placeholders so live fetch heals cleanly
+    cache.upsertPendingConversation("slot-mt", "conv-pending-only", {
+      userId: "u-cache-1",
+      prompt: "写一个冒泡排序",
+      mode: "task",
+      model: "neon",
+    });
+    assert.ok(cache.getRawConversationRecord("slot-mt", "conv-pending-only"));
+    cache.markConversationStopped("slot-mt", "conv-pending-only");
+    assert.equal(cache.getRawConversationRecord("slot-mt", "conv-pending-only"), null);
+
+    // 9. appendChatTurnText must update pinned item title & keep isGenerating:false
+    cache.appendChatTurnText("slot-mt", "conv-pin-1", {
+      userId: "u-cache-1",
+      prompt: "测试置顶追问",
+      modelTurn: { role: "model", markdown: "置顶回复完成" },
+      model: "neon",
+      mode: "chat",
+    });
+    const listAfterPinnedAppend = cache.getConversationList("slot-mt");
+    assert.equal(listAfterPinnedAppend.pinnedItems.find((i) => i.cid === "conv-pin-1").isGenerating, false);
+  } finally {
+    await pool.shutdownAll();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("SlotRuntime.runConcurrentPageTask never double-checks-out primary page when an aborted task is still in-flight", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "g2g-tab-race-"));
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE gemini_slots (
+      id TEXT PRIMARY KEY, name TEXT, description TEXT, proxy_override TEXT,
+      enabled INTEGER DEFAULT 1, profile_dir TEXT, created_at TEXT, updated_at TEXT
+    );
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY, username TEXT, role TEXT, slot_id TEXT
+    );
+    CREATE TABLE user_conversations (
+      slot_id TEXT NOT NULL, cid TEXT NOT NULL, user_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (slot_id, cid)
+    );
+  `);
+  const now = new Date().toISOString();
+  const prof = path.join(tmpDir, "slot-race", "profile");
+  fs.mkdirSync(prof, { recursive: true });
+  db.prepare("INSERT INTO gemini_slots VALUES (?, ?, '', '', 1, ?, ?, ?)").run("slot-race", "RaceSlot", prof, now, now);
+
+  let extraTabsCreated = 0;
+  let primaryPageRef = null;
+  const makeMockPage = (name) => ({
+    _name: name,
+    isClosed: () => false,
+    setDefaultTimeout: () => {},
+    url: () => "https://gemini.google.com/app",
+    goto: async () => {},
+    evaluate: async () => ({}),
+    on: () => {},
+    close: async () => {},
+  });
+  primaryPageRef = makeMockPage("primary");
+  const fakeCtx = {
+    pages: () => [primaryPageRef],
+    newPage: async () => {
+      extraTabsCreated += 1;
+      return makeMockPage(`extra-${extraTabsCreated}`);
+    },
+    addInitScript: async () => {},
+    cookies: async () => [],
+    storageState: async () => ({ cookies: [], origins: [] }),
+    close: async () => {},
+    on: () => {},
+  };
+
+  const pool = createSlotPool({
+    db,
+    sharedBrowserMode: false,
+    maxConcurrentTabs: 4,
+    cacheBaseDir: path.join(tmpDir, "shm"),
+    configStore: {
+      getConfig: (k) => (k === "default_proxy" ? "direct" : null),
+      setConfig: () => {},
+      getAllConfig: () => ({ default_proxy: "direct" }),
+    },
+    launchContextFn: async () => fakeCtx,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 5, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+
+  try {
+    const rt = await pool.getSlotRuntime("slot-race");
+    await rt.ensureReady();
+
+    let releaseTaskA;
+    const taskACtrl = new AbortController();
+    const taskAPromise = rt.runConcurrentPageTask(
+      async (scoped) => {
+        assert.equal(scoped.page, primaryPageRef);
+        await new Promise((r) => {
+          releaseTaskA = r;
+        });
+        return "A-done";
+      },
+      { signal: taskACtrl.signal, cid: "cid-a" }
+    );
+
+    // Wait a tick so Task A has acquired primaryPageRef
+    await new Promise((r) => setTimeout(r, 20));
+    taskACtrl.abort("USER_SWITCH");
+    await assert.rejects(taskAPromise, /USER_SWITCH|aborted/i);
+
+    // Immediately launch Task B while Task A is STILL unsettled on primaryPageRef!
+    let pageSeenByB = null;
+    await rt.runConcurrentPageTask(
+      async (scoped) => {
+        pageSeenByB = scoped.page;
+        return "B-done";
+      },
+      { cid: "cid-b" }
+    );
+
+    assert.notEqual(
+      pageSeenByB,
+      primaryPageRef,
+      "Task B must NOT collide on primaryPageRef while aborted Task A is still mid-flight"
+    );
+    assert.ok(extraTabsCreated >= 1, "Task B should transparently get an isolated extra tab");
+
+    // Once Task A finally settles, primaryPageRef becomes reusable again
+    releaseTaskA();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(rt._primaryPageInUse, false);
   } finally {
     await pool.shutdownAll();
     db.close();

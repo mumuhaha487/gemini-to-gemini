@@ -363,12 +363,14 @@ export class LocalTextCacheStore {
         return String(titleFallbacks.get(cid) || incoming || "新对话").slice(0, 200);
       };
 
+      // NEVER persist ephemeral isGenerating:true into SQLite disk cache;
+      // live generating state is always overlaid from in-memory streamJobs / live upstream scrapes!
       const safeItems = (Array.isArray(items) ? items : []).slice(0, 200).map((it) => ({
         cid: normalizeCid(it?.cid || it?.id),
         id: normalizeCid(it?.cid || it?.id),
         title: resolveItemTitle(it),
         pinned: Boolean(it?.pinned),
-        isGenerating: Boolean(it?.isGenerating),
+        isGenerating: false,
         hasTask: Boolean(it?.hasTask),
         updatedAt: it?.updatedAt ?? null,
         url: String(it?.url || ""),
@@ -379,7 +381,7 @@ export class LocalTextCacheStore {
         id: normalizeCid(it?.cid || it?.id),
         title: resolveItemTitle(it),
         pinned: true,
-        isGenerating: Boolean(it?.isGenerating),
+        isGenerating: false,
         hasTask: Boolean(it?.hasTask),
         updatedAt: it?.updatedAt ?? null,
         url: String(it?.url || ""),
@@ -506,10 +508,11 @@ export class LocalTextCacheStore {
       const heal = (arr) =>
         (Array.isArray(arr) ? arr : []).map((it) => {
           const cid = normalizeCid(it?.cid || it?.id);
-          if (fallbacks && isGenericConversationTitle(it?.title) && fallbacks.has(cid)) {
-            return { ...it, title: fallbacks.get(cid) };
-          }
-          return it;
+          const nextTitle =
+            fallbacks && isGenericConversationTitle(it?.title) && fallbacks.has(cid)
+              ? fallbacks.get(cid)
+              : it?.title;
+          return { ...it, title: nextTitle, isGenerating: false };
         });
       return {
         items: heal(rawItems),
@@ -583,18 +586,26 @@ export class LocalTextCacheStore {
       let updatedAny = false;
       const rec = this.getRawConversationRecord(sid, normCid);
       if (rec) {
-        const prevMeta = rec.taskMeta && typeof rec.taskMeta === "object" ? rec.taskMeta : {};
-        const nextMeta = {
-          ...prevMeta,
-          planStatusText: /complete|done|已完成|完成/i.test(String(prevMeta.planStatusText || ""))
-            ? prevMeta.planStatusText
-            : "",
-          pendingConfirmation: false,
-        };
-        this.db
-          .prepare("UPDATE cached_conversation_texts SET task_meta_json = ?, updated_at = ? WHERE slot_id = ? AND cid = ?")
-          .run(JSON.stringify(nextMeta), this.nowFn(), sid, normCid);
-        updatedAny = true;
+        const isOnlyPendingUserTurn =
+          Array.isArray(rec.turns) && rec.turns.length === 1 && rec.turns[0]?.role === "user";
+        if (isOnlyPendingUserTurn) {
+          // Stopped before any model output arrived: drop the empty 1-turn placeholder so live fetch heals cleanly
+          this.db.prepare("DELETE FROM cached_conversation_texts WHERE slot_id = ? AND cid = ?").run(sid, normCid);
+          updatedAny = true;
+        } else {
+          const prevMeta = rec.taskMeta && typeof rec.taskMeta === "object" ? rec.taskMeta : {};
+          const nextMeta = {
+            ...prevMeta,
+            planStatusText: /complete|done|已完成|完成/i.test(String(prevMeta.planStatusText || ""))
+              ? prevMeta.planStatusText
+              : "",
+            pendingConfirmation: false,
+          };
+          this.db
+            .prepare("UPDATE cached_conversation_texts SET task_meta_json = ?, updated_at = ? WHERE slot_id = ? AND cid = ?")
+            .run(JSON.stringify(nextMeta), this.nowFn(), sid, normCid);
+          updatedAny = true;
+        }
       }
       const list = this.getConversationList(sid);
       if (list) {
@@ -707,8 +718,15 @@ export class LocalTextCacheStore {
       // Ensure the conversation immediately exists at the top of cached_conversation_lists with a non-Untitled title
       if (saved) {
         const list = this.getConversationList(sid) || { items: [], pinnedItems: [] };
-        const inPinned = list.pinnedItems.find((i) => normalizeCid(i?.cid) === normCid);
-        if (!inPinned) {
+        const inPinnedIdx = list.pinnedItems.findIndex((i) => normalizeCid(i?.cid) === normCid);
+        if (inPinnedIdx >= 0) {
+          const prevPinned = list.pinnedItems[inPinnedIdx];
+          const nextPinnedTitle = !isGenericConversationTitle(prevPinned?.title) ? prevPinned.title : resolvedTitle;
+          const nextPinned = list.pinnedItems.map((it, idx) =>
+            idx === inPinnedIdx ? { ...it, title: nextPinnedTitle, isGenerating: false, updatedAt: this.nowFn() } : it
+          );
+          this.saveConversationList(sid, { items: list.items, pinnedItems: nextPinned });
+        } else {
           const existingListItem = list.items.find((i) => normalizeCid(i?.cid) === normCid);
           const listTitle = !isGenericConversationTitle(existingListItem?.title) ? existingListItem.title : resolvedTitle;
           const rest = list.items.filter((i) => normalizeCid(i?.cid) !== normCid);
@@ -717,6 +735,7 @@ export class LocalTextCacheStore {
             id: normCid,
             title: listTitle,
             pinned: false,
+            isGenerating: false,
             updatedAt: this.nowFn(),
             url: `https://gemini.google.com/app/${normCid}`,
             isTemp: false,

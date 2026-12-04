@@ -887,13 +887,17 @@ test("4. 重置槽位 / 删除用户 / 重新生成密钥全走 M07 二次确认
     assert.equal(escRes.confirmed, false);
     assert.equal(api.calls.filter((x) => x.name === c.apiName).length, 0, `${c.name} 按 Esc 取消不得调用后端`);
 
-    // 4b. 点击遮罩取消：零网络副作用
+    // 4b. 点击遮罩不得关闭弹窗，必须通过关闭按钮（×）/取消按钮取消且零网络副作用
     const pBg = c.invoke();
     const topBg = overlays.getTop();
-    await overlays.handleBackdropClick(topBg.id);
+    assert.equal(await overlays.handleBackdropClick(topBg.id), false, `${c.name} 点击遮罩不得关闭弹窗`);
+    assert.equal(overlays.getTop()?.id, topBg.id, `${c.name} 点击遮罩后弹窗应保持打开`);
+    const closeBtn = doc.body.querySelector("[data-confirm-close='true']");
+    assert.ok(closeBtn, `${c.name} 确认弹窗必须提供右上角关闭按钮（×）`);
+    closeBtn.click();
     const bgRes = await pBg;
     assert.equal(bgRes.confirmed, false);
-    assert.equal(api.calls.filter((x) => x.name === c.apiName).length, 0, `${c.name} 点遮罩取消不得调用后端`);
+    assert.equal(api.calls.filter((x) => x.name === c.apiName).length, 0, `${c.name} 点关闭按钮取消不得调用后端`);
 
     // 4c. 确认执行：精确调用 1 次后端
     const pOk = c.invoke();

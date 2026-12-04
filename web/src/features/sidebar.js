@@ -209,6 +209,7 @@ export function createSidebar(options = {}) {
     onNavigateView = null,
     onBeforeLeaveConversation = null,
     onTempChatDisposed = null,
+    onPendingCidResolved = null,
     onLogout = null,
     onStateChange = null,
   } = options || {};
@@ -259,37 +260,80 @@ export function createSidebar(options = {}) {
   let activeRenameBackdropEl = null;
   let unsubscribeStore = null;
   let lastSidebarStoreSig = "";
+  let lastSidebarStructureSig = "";
   let pagehideBound = false;
   let resizeBound = false;
   let searchExpanded = false;
   let moreExpanded = false;
 
-  function computeSidebarStoreSignature(st) {
+  function computeSidebarStructureSignature(st) {
     if (!st || typeof st !== "object") return "";
     const u = st.user && typeof st.user === "object"
       ? `${st.user.id || ""}|${st.user.username || ""}|${st.user.role || ""}|${st.user.displayName || ""}|${st.user.avatarUrl || ""}|${st.user.tier || ""}`
       : "";
+    const slot = st.slotStatus && typeof st.slotStatus === "object"
+      ? `${st.slotStatus.googleDisplayName || ""}|${st.slotStatus.googleTier || ""}|${st.slotStatus.googleAvatarStreamUrl || ""}`
+      : "||";
     const packList = (arr) =>
       Array.isArray(arr)
         ? arr
-            .map((c) => `${c?.cid || ""}:${c?.title || ""}:${c?.pinned ? 1 : 0}:${c?.isGenerating ? 1 : 0}:${c?.hasTask ? 1 : 0}`)
+            .map(
+              (c) =>
+                `${c?.cid || ""}:${c?.title || ""}:${c?.pinned ? 1 : 0}:${c?.isGenerating ? 1 : 0}:${c?.pendingConfirmation ? 1 : 0}:${c?.hasTask ? 1 : 0}:${c?.activeRequestId || ""}`,
+            )
             .join(",")
         : "";
+    const hasAnyConversations =
+      (Array.isArray(st.pinnedConversations) && st.pinnedConversations.length > 0) ||
+      (Array.isArray(st.conversations) && st.conversations.length > 0);
     return [
-      st.view || "",
-      st.cid || "",
       st.isTemporary ? 1 : 0,
       st.tempId || "",
       st.sidebarCollapsed ? 1 : 0,
       st.mobileDrawerOpen ? 1 : 0,
-      st.theme || "",
+      st.themeMode || "",
+      st.resolvedTheme || "",
       st.conversationsQuery || "",
-      st.conversationsLoading ? 1 : 0,
+      hasAnyConversations ? 0 : st.conversationsLoading ? 1 : 0,
       st.conversationsHasMore ? 1 : 0,
       u,
+      slot,
       packList(st.pinnedConversations),
       packList(st.conversations),
     ].join("||");
+  }
+
+  function computeSidebarStoreSignature(st) {
+    if (!st || typeof st !== "object") return "";
+    return `${st.view || ""}||${st.cid || ""}||${computeSidebarStructureSignature(st)}`;
+  }
+
+  function syncActiveHighlightsInPlace(state) {
+    if (!rootEl || !rootEl.children || rootEl.children.length === 0 || typeof rootEl.querySelectorAll !== "function") {
+      return false;
+    }
+    const isNewChatActive = state.view === "chat" && !state.cid && !state.isTemporary;
+    const newChatEl = rootEl.querySelector?.('[data-sidebar-action="new-chat"]');
+    if (newChatEl) {
+      newChatEl.className = isNewChatActive ? "gem-ws-new-chat-btn is-active" : "gem-ws-new-chat-btn";
+    }
+    const tempChatEl = rootEl.querySelector?.('[data-sidebar-action="temp-chat"]');
+    if (tempChatEl) {
+      tempChatEl.className = state.isTemporary ? "gem-ws-temp-chat-btn is-active" : "gem-ws-temp-chat-btn";
+    }
+    const navButtons = rootEl.querySelectorAll(".gem-ws-nav-item");
+    for (const btn of navButtons) {
+      const targetView = btn.getAttribute?.("data-target-view") || "";
+      const active = Boolean(targetView && state.view === targetView);
+      btn.className = active ? "gem-ws-nav-item is-active" : "gem-ws-nav-item";
+    }
+    const convRows = rootEl.querySelectorAll(".gem-ws-conv-item");
+    for (const row of convRows) {
+      const rowCid = row.getAttribute?.("data-cid") || "";
+      const active = !state.isTemporary && state.view === "chat" && Boolean(rowCid && rowCid === state.cid);
+      row.className = active ? "gem-ws-conv-item is-active" : "gem-ws-conv-item";
+    }
+    return true;
   }
 
   function getRole() {
@@ -475,7 +519,7 @@ export function createSidebar(options = {}) {
     return target;
   }
 
-  async function loadConversations({ force = false, query } = {}) {
+  async function loadConversations({ force = false, query, silent = false } = {}) {
     if (destroyed) {
       return { ok: false, items: [], pinnedItems: [], hasMore: false, nextCursor: null };
     }
@@ -485,14 +529,23 @@ export function createSidebar(options = {}) {
       store.setConversationsQuery(resolvedQuery);
     }
 
+    const hadItems =
+      (Array.isArray(state.conversations) && state.conversations.length > 0) ||
+      (Array.isArray(state.pinnedConversations) && state.pinnedConversations.length > 0);
+    const shouldShowLoading = !silent && (!hadItems || query !== undefined);
+
     const seq = ++listRequestSeq;
     paginationSeq += 1;
     inFlightPagination = false;
     loadingMore = false;
     listError = null;
     paginationError = null;
-    store.setConversationsLoading(true, null);
-    render();
+    if (shouldShowLoading) {
+      store.setConversationsLoading(true, null);
+      if (!unsubscribeStore) {
+        render();
+      }
+    }
 
     try {
       const res = await api.listConversations({
@@ -509,12 +562,68 @@ export function createSidebar(options = {}) {
         store.syncOwnedCids?.(res.ownedCids);
       }
 
-      const rawPinned = Array.isArray(res?.pinnedItems) ? res.pinnedItems : [];
+      const rawPinned = Array.isArray(res?.pinnedItems) ? [...res.pinnedItems] : [];
       const rawItems = Array.isArray(res?.items)
-        ? res.items
+        ? [...res.items]
         : Array.isArray(res?.conversations)
-          ? res.conversations
+          ? [...res.conversations]
           : [];
+      const resolvedJobs = Array.isArray(res?.resolvedJobs) ? res.resolvedJobs : [];
+
+      if (!resolvedQuery) {
+        const resolvedByReqId = new Map();
+        const serverCidSet = new Set(
+          [...rawPinned, ...rawItems].map((it) => normalizeText(it?.cid || it?.id)).filter(Boolean),
+        );
+        for (const rj of resolvedJobs) {
+          const reqId = normalizeText(rj?.requestId);
+          const realCid = normalizeText(rj?.cid);
+          if (!reqId || !realCid) continue;
+          resolvedByReqId.set(reqId, rj);
+          if (!serverCidSet.has(realCid)) {
+            serverCidSet.add(realCid);
+            rawItems.unshift({
+              cid: realCid,
+              id: realCid,
+              title: normalizeText(rj.title) || "新对话",
+              pinned: false,
+              updatedAt: Date.now(),
+              isTemp: false,
+              isGenerating: Boolean(rj.isGenerating),
+              activeRequestId: rj.isGenerating ? reqId : "",
+              mode: rj.mode || "chat",
+              model: rj.model || "",
+            });
+          }
+        }
+
+        // Reconcile local optimistic __pending__<reqId> items against resolvedJobs & server items
+        const curItems = Array.isArray(store.getState().conversations) ? store.getState().conversations : [];
+        const now = Date.now();
+        for (const localItem of curItems) {
+          const lCid = normalizeText(localItem?.cid);
+          if (!lCid.startsWith("__pending__")) continue;
+          const reqId = lCid.slice("__pending__".length).trim() || normalizeText(localItem?.activeRequestId);
+          if (reqId && resolvedByReqId.has(reqId)) {
+            const jobInfo = resolvedByReqId.get(reqId);
+            if (typeof onPendingCidResolved === "function") {
+              try {
+                onPendingCidResolved({ requestId: reqId, cid: normalizeText(jobInfo.cid), job: jobInfo });
+              } catch {}
+            }
+            continue;
+          }
+          // If server did not return this pending item yet (e.g. POST /chat/stream just left client <15s ago), preserve it briefly
+          const alreadyInServer = rawItems.some(
+            (it) => normalizeText(it?.cid) === lCid || (reqId && normalizeText(it?.activeRequestId) === reqId),
+          );
+          const ageMs = now - Number(localItem?.updatedAt || 0);
+          if (!alreadyInServer && localItem?.isGenerating && ageMs >= 0 && ageMs < 15_000) {
+            rawItems.unshift(localItem);
+          }
+        }
+      }
+
       const partitioned = partitionConversations(rawPinned, rawItems, { query: "" });
       const nextCursor = res?.nextCursor ? String(res.nextCursor) : null;
       const hasMore = Boolean(res?.hasMore && nextCursor);
@@ -526,11 +635,15 @@ export function createSidebar(options = {}) {
         hasMore,
         append: false,
       });
-      store.setConversationsLoading(false, null);
+      if (store.getState().conversationsLoading || store.getState().conversationsError) {
+        store.setConversationsLoading(false, null);
+      }
       listError = null;
       paginationError = null;
       lastFailedMode = "";
-      render();
+      if (!unsubscribeStore) {
+        render();
+      }
       emitStateChange();
 
       return {
@@ -539,6 +652,7 @@ export function createSidebar(options = {}) {
         pinnedItems: partitioned.pinned,
         hasMore,
         nextCursor,
+        resolvedJobs,
       };
     } catch (err) {
       if (destroyed || seq !== listRequestSeq) {
@@ -550,7 +664,9 @@ export function createSidebar(options = {}) {
       lastFailedMode = "initial";
       // 保留既有列表与置顶分区，绝不清空已展示会话
       store.setConversationsLoading(false, translated);
-      render();
+      if (!unsubscribeStore || silent) {
+        render();
+      }
       emitStateChange();
       return {
         ok: false,
@@ -815,6 +931,8 @@ export function createSidebar(options = {}) {
   async function selectConversation(cid) {
     const targetCid = normalizeText(cid);
     if (!targetCid || targetCid === "__pending__") return;
+    const isPendingWithReq = targetCid.startsWith("__pending__");
+    const pendingRequestId = isPendingWithReq ? targetCid.slice("__pending__".length).trim() : "";
     const seq = ++selectSeq;
     closeConversationMenu();
     closeSettingsMenu();
@@ -832,6 +950,24 @@ export function createSidebar(options = {}) {
       latestState.pinnedConversations.find((c) => c.cid === targetCid) ||
       latestState.conversations.find((c) => c.cid === targetCid) ||
       null;
+
+    // Never write a synthetic __pending__<reqId> into store.cid (that breaks adoptActiveStreamCid & URL hash!).
+    // Delegate directly to onSelectConversation so the host resolves real cid / re-attaches cleanly.
+    if (isPendingWithReq) {
+      if (!pendingRequestId) return;
+      closeMobileDrawerInternal();
+      if (typeof onSelectConversation === "function") {
+        await onSelectConversation({
+          cid: targetCid,
+          item,
+          isPending: true,
+          requestId: pendingRequestId,
+        });
+        if (destroyed || seq !== selectSeq) return;
+      }
+      emitStateChange();
+      return;
+    }
 
     if (latestState.view !== "chat") {
       store.setView("chat");
@@ -1317,7 +1453,7 @@ export function createSidebar(options = {}) {
       id: SIDEBAR_RENAME_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       meta: { cid: targetCid },
       onClose: () => {
@@ -1706,6 +1842,7 @@ export function createSidebar(options = {}) {
     rootEl.setAttribute("data-collapsed", collapsed ? "true" : "false");
     rootEl.innerHTML = "";
     lastSidebarStoreSig = computeSidebarStoreSignature(state);
+    lastSidebarStructureSig = computeSidebarStructureSignature(state);
 
     // 顶部栏：展开态左侧 Gemini + 右侧搜索/折叠；折叠态顶部展示星标按钮（点击展开，1:1 对齐 off_desk_sidebar_collapsed.png）
     const topBar = doc.createElement("div");
@@ -2224,10 +2361,15 @@ export function createSidebar(options = {}) {
         prevStoreIsTemporary = nowTemp && nextState.view === "chat";
         prevStoreTempId = nowTemp && nextState.view === "chat" ? newTempId : "";
 
-        // 仅在侧边栏真正关心的状态发生变化时重绘，避免流式/正文更新时频繁重建 DOM 打断点击
+        // 仅在侧边栏真正关心的状态发生变化时更新；若仅 view/cid 高亮变化则原地切换 .is-active，严禁重建 DOM 吞掉快速点击
         const nextSig = computeSidebarStoreSignature(nextState);
         if (nextSig !== lastSidebarStoreSig) {
-          render();
+          const nextStructSig = computeSidebarStructureSignature(nextState);
+          if (nextStructSig === lastSidebarStructureSig && syncActiveHighlightsInPlace(nextState)) {
+            lastSidebarStoreSig = nextSig;
+          } else {
+            render();
+          }
         }
       });
     }

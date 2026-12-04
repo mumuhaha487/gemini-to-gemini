@@ -426,7 +426,9 @@ function isAbortLikeError(err) {
   return (
     err.name === "AbortError" ||
     err.code === "ABORT_ERR" ||
-    err.cancelled === true
+    err.code === "ABORTED" ||
+    err.cancelled === true ||
+    err.isAbort === true
   );
 }
 
@@ -659,6 +661,7 @@ export function createApiClient({
       const response = await fetchFn(resolveUrl(path), {
         method: String(method || "GET").toUpperCase(),
         credentials: "include",
+        cache: "no-store",
         headers: reqHeaders,
         body: serializedBody,
         signal: controller.signal,
@@ -1447,11 +1450,11 @@ export function createApiClient({
     }
     if (!signal) return inFlight;
     if (signal.aborted) {
-      throw new ApiError("请求已取消", { status: 0, code: "ABORTED", isAbort: true, retriable: false });
+      throw new ApiError("请求已取消", { status: 0, code: "ABORT_ERR", cancelled: true, retriable: false });
     }
     return await new Promise((resolve, reject) => {
       const onAbort = () => {
-        reject(new ApiError("请求已取消", { status: 0, code: "ABORTED", isAbort: true, retriable: false }));
+        reject(new ApiError("请求已取消", { status: 0, code: "ABORT_ERR", cancelled: true, retriable: false }));
       };
       signal.addEventListener("abort", onAbort, { once: true });
       inFlight.then(
@@ -1795,6 +1798,18 @@ export function createApiClient({
           `/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}?afterSeq=${Math.max(0, Number(nextSeq) || 0)}`,
       },
     );
+  };
+
+  const getChatStreamStatus = (requestId, { signal = null, timeoutMs = 8000 } = {}) => {
+    const resolvedReqId = String(requestId ?? "").trim();
+    if (!resolvedReqId) {
+      throw new ApiError("缺少流式任务编号", { status: 400, code: "FORBIDDEN" });
+    }
+    return requestJson(`/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}/status`, {
+      method: "GET",
+      signal,
+      timeoutMs,
+    });
   };
 
   const stopGeneration = ({ requestId = "", cid = "" } = {}) =>
@@ -2286,6 +2301,7 @@ export function createApiClient({
     refreshMediaTokens,
     streamChat,
     resumeChatStream,
+    getChatStreamStatus,
     stopGeneration,
     editTurn,
     regenerateTurn,

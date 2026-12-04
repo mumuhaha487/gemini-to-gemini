@@ -509,3 +509,174 @@ test("Bug #5: 侧边栏无关状态更新不重建列表 DOM，__pending__ 点�
   overlays.destroy();
   store.destroy();
 });
+
+test("Bug #6: __pending__<reqId> 点击不污染 store.cid，切换会话原地更新高亮零 DOM 销毁，resolvedJobs 正常升级，非 chat 视图拦截 adoptActiveStreamCid", async () => {
+  const { doc, win } = createMinimalDom();
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: {
+      user: { id: "u6", username: "tester", role: "user" },
+      view: "chat",
+      cid: "c2",
+      conversations: [
+        { cid: "__pending__req_abc", title: "帮我写冒泡排序...", isGenerating: true, activeRequestId: "req_abc", updatedAt: Date.now() },
+        { cid: "c2", title: "AI热点资讯" },
+        { cid: "c3", title: "历史对话三" },
+      ],
+    },
+  });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+
+  const selectedEvents = [];
+  const resolvedEvents = [];
+  const sidebar = createSidebar({
+    container: host,
+    store,
+    drafts: createDraftStore({ storage: createMemoryStorage() }),
+    overlays,
+    api: {
+      listConversations: async () => ({
+        items: [
+          { cid: "real_cid_999", title: "冒泡排序算法实现", isGenerating: true, activeRequestId: "req_abc" },
+          { cid: "c2", title: "AI热点资讯" },
+          { cid: "c3", title: "历史对话三" },
+        ],
+        pinnedItems: [],
+        resolvedJobs: [
+          { requestId: "req_abc", cid: "real_cid_999", done: false, stopping: false, isGenerating: true, title: "冒泡排序算法实现", mode: "task", model: "neon" },
+        ],
+        hasMore: false,
+      }),
+    },
+    autoLoad: false,
+    doc,
+    win,
+    onSelectConversation: (payload) => {
+      selectedEvents.push(payload);
+    },
+    onPendingCidResolved: (info) => {
+      resolvedEvents.push(info);
+    },
+  });
+  await sidebar.mount(host);
+
+  // 1. 点击 __pending__req_abc 绝不能写入 store.cid，必须透传 isPending + requestId 给宿主
+  await sidebar.selectConversation("__pending__req_abc");
+  assert.equal(store.getState().cid, "c2", "点击 __pending__<reqId> 绝不可把合成 ID 写入 store.cid");
+  assert.equal(selectedEvents.length, 1);
+  assert.equal(selectedEvents[0].isPending, true);
+  assert.equal(selectedEvents[0].requestId, "req_abc");
+
+  // 2. 切换普通会话 c2 -> c3 必须原地更新 .is-active，严禁销毁重建行 DOM（防止快速点击吞事件）
+  const rowC2Before = host.querySelector('[data-cid="c2"]');
+  const rowC3Before = host.querySelector('[data-cid="c3"]');
+  assert.ok(rowC2Before && rowC3Before);
+  await sidebar.selectConversation("c3");
+  assert.equal(store.getState().cid, "c3");
+  assert.equal(host.querySelector('[data-cid="c2"]'), rowC2Before, "切换会话时 c2 节点引用必须原地保留");
+  assert.equal(host.querySelector('[data-cid="c3"]'), rowC3Before, "切换会话时 c3 节点引用必须原地保留");
+  assert.ok(rowC3Before.className.includes("is-active"), "c3 应原地获得 is-active");
+  assert.ok(!rowC2Before.className.includes("is-active"), "c2 应原地移除 is-active");
+
+  // 3. 静默后台轮询收到 resolvedJobs 时，触发 onPendingCidResolved 并升级为 real_cid_999
+  await sidebar.loadConversations({ force: true, silent: true });
+  assert.equal(resolvedEvents.length, 1);
+  assert.equal(resolvedEvents[0].requestId, "req_abc");
+  assert.equal(resolvedEvents[0].cid, "real_cid_999");
+  assert.ok(host.querySelector('[data-cid="real_cid_999"]'), "侧边栏应升级为服务端真实 cid");
+  assert.equal(host.querySelector('[data-cid="__pending__req_abc"]'), null, "旧 pending 占位项应被清理");
+
+  // 4. 用户切至图像创作等非 chat 视图后，adoptActiveStreamCid 必须拒绝，绝不可劫持 URL
+  store.startNewConversation({ temporary: false });
+  store.beginStream({ userId: "u6", cid: "", requestId: "req_img_1" });
+  store.setView("images");
+  assert.equal(
+    store.adoptActiveStreamCid("u6", "new_cid_hijack", "req_img_1"),
+    false,
+    "非 chat 视图下严禁认领 cid 导致 URL 劫持",
+  );
+  assert.equal(store.getState().view, "images");
+  assert.equal(store.getState().cid, "");
+
+  sidebar.destroy();
+  overlays.destroy();
+  store.destroy();
+});
+
+test("Bug #7: 所有 MODAL 与 CONFIRM 弹窗默认禁用点击外部空白关闭，仅允许点击叉号/取消关闭", async () => {
+  const { doc, win } = createMinimalDom();
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+
+  // 1. MODAL 类型默认 closeOnBackdrop === false
+  let modalClosed = false;
+  overlays.register({
+    id: "test-settings-modal",
+    type: "modal",
+    onClose: () => {
+      modalClosed = true;
+    },
+  });
+  const modalBackdropResult = await overlays.handleBackdropClick("test-settings-modal");
+  assert.equal(modalBackdropResult, false, "点击弹窗外部空白绝不可关闭 MODAL");
+  assert.equal(modalClosed, false);
+  assert.equal(overlays.has("test-settings-modal"), true);
+  await overlays.close("test-settings-modal", { reason: "close_button" });
+  assert.equal(modalClosed, true);
+
+  // 2. confirmAction 渲染右上角叉号按钮，点击外部空白不关闭，点击叉号关闭并返回 false
+  const confirmPromise = overlays.confirmAction({
+    title: "确认删除节点",
+    message: "此操作不可撤销",
+    confirmLabel: "确认删除",
+    cancelLabel: "取消",
+    danger: true,
+  });
+  const top = overlays.getTop();
+  assert.ok(top);
+  assert.equal(await overlays.handleBackdropClick(top.id), false, "确认框点击空白遮罩不得关闭");
+  assert.equal(overlays.has(top.id), true);
+  const closeBtn = doc.body.querySelector("[data-confirm-close='true']");
+  assert.ok(closeBtn, "确认框必须提供右上角叉号关闭按钮");
+  closeBtn.click();
+  const confirmed = await confirmPromise;
+  assert.equal(confirmed, false);
+
+  // 3. 侧边栏重命名弹窗注册为 closeOnBackdrop: false
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: {
+      user: { id: "u7", username: "tester", role: "user" },
+      conversations: [{ cid: "c1", title: "测试会话" }],
+    },
+  });
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+  const sidebar = createSidebar({
+    container: host,
+    store,
+    drafts: createDraftStore({ storage: createMemoryStorage() }),
+    overlays,
+    api: { listConversations: async () => ({ items: [], pinnedItems: [] }) },
+    autoLoad: false,
+    doc,
+    win,
+  });
+  await sidebar.mount(host);
+  sidebar.openRenameModal("c1");
+  const renameTop = overlays.getTop();
+  assert.ok(renameTop);
+  assert.equal(await overlays.handleBackdropClick(renameTop.id), false, "重命名弹窗点击外部空白不得关闭");
+  assert.equal(overlays.has(renameTop.id), true);
+  sidebar.closeRenameModal();
+  assert.equal(overlays.has(renameTop.id), false);
+
+  sidebar.destroy();
+  overlays.destroy();
+  store.destroy();
+});

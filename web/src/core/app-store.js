@@ -813,6 +813,7 @@ export function createAppStore(options = {}) {
   function adoptActiveStreamCid(userId, newCid, requestId) {
     const trimmedNewCid = normalizeId(newCid);
     if (!trimmedNewCid) return false;
+    if (state.view !== "chat") return false;
     const active = state.activeStream;
     if (!active || !active.active) return false;
     if (normalizeId(active.cid) !== "" || normalizeId(state.cid) !== "") return false;

@@ -426,6 +426,7 @@ export function createSecondaryViews(options = {}) {
     onJumpToChat = null,
     onSubmitToChat = null,
     onOpenCanvas = null,
+    onNewChat = null,
     onBack = null,
     onStateChange = null,
   } = options || {};
@@ -442,12 +443,15 @@ export function createSecondaryViews(options = {}) {
     "daily-brief": 0,
   };
 
+  const SECONDARY_CACHE_TTL_MS = 90_000;
+
   const libraryState = {
     filter: "all",
     pendingFilter: "",
     lastFailedFilter: "",
     items: [],
     loaded: false,
+    loadedAt: 0,
     loading: false,
     error: null,
   };
@@ -463,6 +467,7 @@ export function createSecondaryViews(options = {}) {
     references: [],
     items: [],
     loaded: false,
+    loadedAt: 0,
     loading: false,
     error: null,
     generating: false,
@@ -594,6 +599,18 @@ export function createSecondaryViews(options = {}) {
     store.openCanvasPanel(canvasPayload);
   }
 
+  function invalidateCaches({ library = true, images = true } = {}) {
+    if (library) {
+      libraryState.loaded = false;
+      libraryState.loadedAt = 0;
+    }
+    if (images) {
+      studioState.loaded = false;
+      studioState.loadedAt = 0;
+      pickerLibraryLoaded = false;
+    }
+  }
+
   // ===== 1. 我的内容（library） =====
   async function loadLibrary({ filter, force = false } = {}) {
     if (destroyed) return { ok: false, items: [] };
@@ -601,8 +618,12 @@ export function createSecondaryViews(options = {}) {
     const nextFilter =
       filter !== undefined ? normalizeLibraryFilter(filter) : prevFilter;
     const filterChanged = nextFilter !== prevFilter;
+    const cacheFresh =
+      libraryState.loaded &&
+      libraryState.loadedAt > 0 &&
+      Date.now() - libraryState.loadedAt < SECONDARY_CACHE_TTL_MS;
 
-    if (libraryState.loaded && !force && !filterChanged && !libraryState.error) {
+    if (cacheFresh && !force && !filterChanged && !libraryState.error) {
       return { ok: true, items: cloneList(libraryState.items) };
     }
 
@@ -627,6 +648,7 @@ export function createSecondaryViews(options = {}) {
       libraryState.lastFailedFilter = "";
       libraryState.items = rawItems.map((it) => ({ ...it }));
       libraryState.loaded = true;
+      libraryState.loadedAt = Date.now();
       libraryState.loading = false;
       libraryState.error = null;
       render();
@@ -656,7 +678,11 @@ export function createSecondaryViews(options = {}) {
   // ===== 2. 图像创作台（images） =====
   async function loadImagesStudio({ force = false } = {}) {
     if (destroyed) return { ok: false, items: [] };
-    if (studioState.loaded && !force && !studioState.error) {
+    const cacheFresh =
+      studioState.loaded &&
+      studioState.loadedAt > 0 &&
+      Date.now() - studioState.loadedAt < SECONDARY_CACHE_TTL_MS;
+    if (cacheFresh && !force && !studioState.error) {
       return { ok: true, items: cloneList(studioState.items) };
     }
 
@@ -696,6 +722,7 @@ export function createSecondaryViews(options = {}) {
       }
       studioState.items = dedupeImageList(normalized, []);
       studioState.loaded = true;
+      studioState.loadedAt = Date.now();
       studioState.loading = false;
       studioState.error = null;
       render();
@@ -1071,7 +1098,7 @@ export function createSecondaryViews(options = {}) {
       id: STUDIO_REF_PICKER_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       onClose: () => {
         activeModalOverlayId = "";
@@ -1143,15 +1170,19 @@ export function createSecondaryViews(options = {}) {
           mimeType: r.mimeType || "image/png",
         })),
       };
-      studioState.prompt = "";
-      studioState.references = [];
-      studioState.selectedTemplateKey = "";
-      studioState.selectedTemplateLabel = "";
-      studioState.generationError = null;
-      studioState.statusText = "";
-      render();
-      emitStateChange();
-      return await onSubmitToChat(handoffPayload);
+      const handoffRes = await onSubmitToChat(handoffPayload);
+      if (handoffRes && handoffRes.ok !== false) {
+        studioState.prompt = "";
+        studioState.references = [];
+        studioState.selectedTemplateKey = "";
+        studioState.selectedTemplateLabel = "";
+        studioState.generationError = null;
+        studioState.statusText = "";
+        invalidateCaches({ library: true, images: true });
+        render();
+        emitStateChange();
+      }
+      return handoffRes;
     }
 
     const requestId = generateRequestId();
@@ -1604,7 +1635,7 @@ export function createSecondaryViews(options = {}) {
       id: SCHEDULED_MODAL_OVERLAY_ID,
       type: OVERLAY_TYPES.MODAL,
       closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnBackdrop: false,
       backdropEl,
       onClose: () => {
         activeModalOverlayId = "";
@@ -2256,6 +2287,14 @@ export function createSecondaryViews(options = {}) {
           libraryState.filter === "canvas" ? Icons.canvas : Icons.library,
           UI_COPY.nav.newChat,
           () => {
+            if (typeof onNewChat === "function") {
+              try {
+                onNewChat({ reason: "empty_new_chat" });
+              } catch {
+                // 忽略回调异常
+              }
+              return;
+            }
             store.startNewConversation({ temporary: false });
             try {
               onBack?.({ reason: "empty_new_chat" });
@@ -3410,6 +3449,7 @@ export function createSecondaryViews(options = {}) {
     mount,
     setView,
     render,
+    invalidateCaches,
     loadLibrary,
     setLibraryFilter,
     loadImagesStudio,

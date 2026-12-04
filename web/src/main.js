@@ -219,8 +219,12 @@ function createAppController() {
   let serverNodeType = "master"; // master | slave
   let pendingPostLoginHash = "";
   let expectedSilentHash = "";
+  let lastSilentHash = "";
+  let lastSilentHashAt = 0;
   const pendingWorkspaceTimers = new Set();
   let bgRunningPollTimer = null;
+  let bgRunningPollIntervalMs = 0;
+  const detachedPendingJobs = new Map(); // requestId -> { requestId, cid, prompt, title, mode, model, startedAt, useStudioImageEndpoint }
 
   // Workspace controller instances
   let sidebarCtrl = null;
@@ -295,36 +299,131 @@ function createAppController() {
     if (bgRunningPollTimer) {
       clearInterval(bgRunningPollTimer);
       bgRunningPollTimer = null;
+      bgRunningPollIntervalMs = 0;
+    }
+  }
+
+  function hasAnyUnresolvedPendingJob() {
+    for (const entry of detachedPendingJobs.values()) {
+      if (entry && !entry.cid) return true;
+    }
+    const st = appStore.getState();
+    const allItems = [...(st.pinnedConversations || []), ...(st.conversations || [])];
+    return allItems.some((c) => {
+      if (!c?.isGenerating) return false;
+      const cidStr = String(c.cid || "");
+      if (!cidStr.startsWith("__pending__")) return false;
+      const reqId = cidStr.slice("__pending__".length).trim();
+      if (activeChatStream && activeChatStream.requestId === reqId) return false;
+      return true;
+    });
+  }
+
+  async function probeDetachedPendingJobs() {
+    if (typeof api.getChatStreamStatus !== "function" || detachedPendingJobs.size === 0) return;
+    const now = Date.now();
+    for (const [reqId, entry] of Array.from(detachedPendingJobs.entries())) {
+      if (!entry) {
+        detachedPendingJobs.delete(reqId);
+        continue;
+      }
+      if (activeChatStream?.requestId === reqId) {
+        detachedPendingJobs.delete(reqId);
+        continue;
+      }
+      if (now - Number(entry.startedAt || 0) > 15 * 60_000) {
+        detachedPendingJobs.delete(reqId);
+        clearSidebarGeneratingState({ cid: entry.cid, requestId: reqId, removeOrphanPending: !entry.cid });
+        continue;
+      }
+      try {
+        const statusRes = await api.getChatStreamStatus(reqId);
+        const realCid = String(statusRes?.cid || "").trim();
+        if (realCid) {
+          entry.cid = realCid;
+          appStore.recordOwnedCid?.(realCid);
+          if (entry.mode || entry.model || statusRes?.mode || statusRes?.model) {
+            appStore.recordConversationPrefs?.(realCid, {
+              mode: statusRes?.mode || entry.mode || "chat",
+              model: statusRes?.model || entry.model || "",
+            });
+          }
+          upsertSidebarOptimisticItem({
+            cid: realCid,
+            replaceCid: `__pending__${reqId}`,
+            title: entry.title || statusRes?.provisionalTitle || "新对话",
+            isGenerating: Boolean(statusRes?.isGenerating),
+            activeRequestId: statusRes?.isGenerating ? reqId : "",
+            moveToTop: false,
+          });
+        }
+        if (statusRes?.done || statusRes?.stopping) {
+          detachedPendingJobs.delete(reqId);
+          clearSidebarGeneratingState({ cid: realCid || entry.cid, requestId: reqId, removeOrphanPending: !realCid && !entry.cid });
+          if (entry.useStudioImageEndpoint) {
+            secondaryViewsCtrl?.invalidateCaches?.({ library: true, images: true });
+          }
+        }
+      } catch (err) {
+        if (Number(err?.status) === 404) {
+          detachedPendingJobs.delete(reqId);
+          clearSidebarGeneratingState({ cid: entry.cid, requestId: reqId, removeOrphanPending: !entry.cid });
+        }
+      }
     }
   }
 
   function ensureBackgroundTaskPoller() {
-    if (bgRunningPollTimer) return;
-    bgRunningPollTimer = setInterval(() => {
+    const desiredInterval = hasAnyUnresolvedPendingJob() ? 2500 : 5000;
+    if (bgRunningPollTimer && bgRunningPollIntervalMs === desiredInterval) return;
+    if (bgRunningPollTimer) {
+      clearInterval(bgRunningPollTimer);
+      bgRunningPollTimer = null;
+      bgRunningPollIntervalMs = 0;
+    }
+    bgRunningPollIntervalMs = desiredInterval;
+    bgRunningPollTimer = setInterval(async () => {
       if (currentMode !== "workspace" || !sidebarCtrl) {
         clearInterval(bgRunningPollTimer);
         bgRunningPollTimer = null;
+        bgRunningPollIntervalMs = 0;
         return;
       }
+      await probeDetachedPendingJobs();
       const st = appStore.getState();
       const allItems = [...(st.pinnedConversations || []), ...(st.conversations || [])];
-      const hasBgRunning = allItems.some((c) => {
-        if (!c?.isGenerating) return false;
-        const cidStr = String(c.cid || "");
-        if (!cidStr || cidStr.startsWith("__pending__")) return false;
-        if (activeChatStream && activeChatStream.cid === cidStr) return false;
-        return true;
-      });
+      const hasBgRunning =
+        detachedPendingJobs.size > 0 ||
+        allItems.some((c) => {
+          if (!c?.isGenerating) return false;
+          const cidStr = String(c.cid || "");
+          if (!cidStr) return false;
+          if (cidStr.startsWith("__pending__")) {
+            const reqId = cidStr.slice("__pending__".length).trim();
+            if (activeChatStream && activeChatStream.requestId === reqId) return false;
+            return true;
+          }
+          if (activeChatStream && activeChatStream.cid === cidStr) return false;
+          return true;
+        });
       if (!hasBgRunning) {
         clearInterval(bgRunningPollTimer);
         bgRunningPollTimer = null;
+        bgRunningPollIntervalMs = 0;
         return;
       }
-      void sidebarCtrl.loadConversations({ force: true });
-    }, 6000);
+      void sidebarCtrl.loadConversations({ force: true, silent: true });
+      const nextDesired = hasAnyUnresolvedPendingJob() ? 2500 : 5000;
+      if (nextDesired !== bgRunningPollIntervalMs) {
+        ensureBackgroundTaskPoller();
+      }
+    }, desiredInterval);
   }
 
   function clearSidebarGeneratingState({ cid = "", requestId = "", removeOrphanPending = true } = {}) {
+    if (requestId) {
+      detachedPendingJobs.delete(String(requestId).trim());
+    }
     const st = appStore.getState();
     const cleanCid = String(cid || "").trim();
     const pendingCid = requestId ? `__pending__${requestId}` : "";
@@ -362,7 +461,7 @@ function createAppController() {
       appStore.setConversations({
         items: nextConvs.out,
         pinnedItems: nextPinned.out,
-        cursor: st.conversationsCursor,
+        nextCursor: st.conversationsCursor,
         hasMore: st.conversationsHasMore,
         append: false,
       });
@@ -371,6 +470,8 @@ function createAppController() {
 
   function updateHashSilently(nextHash) {
     const target = String(nextHash || "#/chat");
+    lastSilentHash = target;
+    lastSilentHashAt = Date.now();
     if (window.location.hash === target) return;
     expectedSilentHash = target;
     try {
@@ -394,10 +495,24 @@ function createAppController() {
     }
   }
 
-  function abortActiveChatStreamOnly() {
-    if (activeChatStream?.handle) {
+  function abortActiveChatStreamOnly({ keepRunningInBackground = false } = {}) {
+    const prev = activeChatStream;
+    if (keepRunningInBackground && prev && prev.requestId) {
+      detachedPendingJobs.set(prev.requestId, {
+        requestId: prev.requestId,
+        cid: String(prev.cid || "").trim(),
+        prompt: String(prev.prompt || "").trim(),
+        title: deriveOptimisticTitle(prev.prompt || ""),
+        mode: String(prev.mode || appStore.getState().mode || "chat"),
+        model: String(prev.model || appStore.getState().model || ""),
+        startedAt: Number(prev.startedAt || Date.now()),
+        useStudioImageEndpoint: Boolean(prev.useStudioImageEndpoint),
+      });
+      ensureBackgroundTaskPoller();
+    }
+    if (prev?.handle) {
       try {
-        activeChatStream.handle.abort("SWITCH_OR_CLEANUP");
+        prev.handle.abort("SWITCH_OR_CLEANUP");
       } catch {}
     }
     activeChatStream = null;
@@ -417,6 +532,7 @@ function createAppController() {
   function destroyWorkspaceShell() {
     closeComputerPopover();
     clearAllWorkspaceTimers();
+    detachedPendingJobs.clear();
     abortActiveChatStreamOnly();
     abortConvLoad();
     if (unsubscribeWorkspaceStore) {
@@ -1671,7 +1787,7 @@ function createAppController() {
   }
 
   function resetToNewChat({ isTemporary = false, tempId = null, keepGem = false } = {}) {
-    abortActiveChatStreamOnly();
+    abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
     abortConvLoad();
     activeConvTaskMeta = null;
     chatErrorState = null;
@@ -1709,16 +1825,113 @@ function createAppController() {
       return;
     }
     if (cleanCid.startsWith("__pending__")) {
-      // Do not clobber URL hash or active stream when clicking a still-pending row
+      const reqId = cleanCid.slice("__pending__".length).trim();
+      if (!reqId) return;
+      // Already attached to this exact pending stream: just ensure chat view + URL
+      if (activeChatStream?.requestId === reqId) {
+        if (appStore.getState().view !== "chat") {
+          appStore.setView("chat");
+        }
+        updateHashSilently(activeChatStream.cid ? buildAppHash("chat", activeChatStream.cid) : "#/chat");
+        syncViewVisibility(appStore.getState());
+        return;
+      }
+
+      const detachedMeta = detachedPendingJobs.get(reqId) || null;
+      if (detachedMeta?.cid) {
+        return await openConversation(detachedMeta.cid);
+      }
+
+      // Query lightweight server job status to either jump to real cid or re-attach live before cid arrives
+      if (typeof api.getChatStreamStatus === "function") {
+        try {
+          const statusRes = await api.getChatStreamStatus(reqId);
+          const resolvedCid = String(statusRes?.cid || "").trim();
+          if (resolvedCid) {
+            if (detachedMeta) detachedMeta.cid = resolvedCid;
+            appStore.recordOwnedCid?.(resolvedCid);
+            if (statusRes?.mode || statusRes?.model || detachedMeta?.mode || detachedMeta?.model) {
+              appStore.recordConversationPrefs?.(resolvedCid, {
+                mode: statusRes?.mode || detachedMeta?.mode || "chat",
+                model: statusRes?.model || detachedMeta?.model || "",
+              });
+            }
+            upsertSidebarOptimisticItem({
+              cid: resolvedCid,
+              replaceCid: cleanCid,
+              title: detachedMeta?.title || statusRes?.provisionalTitle || "新对话",
+              isGenerating: Boolean(statusRes?.isGenerating),
+              activeRequestId: statusRes?.isGenerating ? reqId : "",
+              moveToTop: false,
+            });
+            return await openConversation(resolvedCid);
+          }
+
+          if (statusRes && !statusRes.done && !statusRes.stopping) {
+            abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
+            abortConvLoad();
+            activeConvTaskMeta =
+              (statusRes.mode || detachedMeta?.mode) === "task"
+                ? { hasComputerUse: true, planStatusText: "Getting started", pendingConfirmation: false }
+                : null;
+            chatErrorState = null;
+            lastFailedSubmitPayload = null;
+            appStore.setView("chat");
+            appStore.startNewConversation({ temporary: false });
+            const targetMode = String(statusRes.mode || detachedMeta?.mode || "").trim();
+            const targetModel = String(statusRes.model || detachedMeta?.model || "").trim();
+            if (targetMode && appStore.getState().mode !== targetMode) appStore.setMode(targetMode);
+            if (targetModel && appStore.getState().model !== targetModel) appStore.setModel(targetModel);
+            updateHashSilently("#/chat");
+            const promptText = String(detachedMeta?.prompt || statusRes.provisionalTitle || "").trim();
+            const existingTurns = promptText
+              ? [
+                  {
+                    turnIndex: 0,
+                    role: "user",
+                    markdown: promptText,
+                    userAttachments: [],
+                    turnActions: { canEdit: true },
+                  },
+                ]
+              : [];
+            turnRenderer?.setConversation?.({ cid: "", isTemporary: false, turns: existingTurns });
+            composerCtrl?.syncFromConversation?.({ cid: "", isTemporary: false, tempId: null });
+            renderChatErrorBar();
+            syncViewVisibility(appStore.getState());
+            attachToBackgroundStream({
+              cid: "",
+              requestId: reqId,
+              existingTurns,
+              prompt: promptText,
+              mode: targetMode || "chat",
+              model: targetModel,
+              useStudioImageEndpoint: Boolean(detachedMeta?.useStudioImageEndpoint),
+            });
+            return;
+          }
+
+          // Job done without cid or stopped: clean up orphan pending row & refresh sidebar
+          detachedPendingJobs.delete(reqId);
+          clearSidebarGeneratingState({ requestId: reqId, removeOrphanPending: true });
+          void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
+          return;
+        } catch (err) {
+          if (Number(err?.status) === 404) {
+            detachedPendingJobs.delete(reqId);
+            clearSidebarGeneratingState({ requestId: reqId, removeOrphanPending: true });
+            void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
+          }
+          return;
+        }
+      }
       return;
     }
 
-    // If user switches away while a background stream is running, keep sidebar poller alive so its spinner clears on finish
-    if (activeChatStream?.cid && activeChatStream.cid !== cleanCid) {
-      ensureBackgroundTaskPoller();
-    }
-
-    abortActiveChatStreamOnly();
+    // If user switches away while a background stream is running (EVEN before its cid arrived!),
+    // track it in detachedPendingJobs and keep background poller alive so its real cid & completion sync cleanly!
+    const shouldKeepBg = Boolean(activeChatStream && (!activeChatStream.cid || activeChatStream.cid !== cleanCid));
+    abortActiveChatStreamOnly({ keepRunningInBackground: shouldKeepBg });
     abortConvLoad();
     activeConvTaskMeta = null;
     chatErrorState = null;
@@ -1729,8 +1942,13 @@ function createAppController() {
     convLoadController = ctrl;
     convLoading = true;
 
-    appStore.setView("chat");
-    appStore.setActiveConversation(cleanCid, { isTemporary: false, tempId: null });
+    const curSt = appStore.getState();
+    if (curSt.view !== "chat") {
+      appStore.setView("chat");
+    }
+    if (curSt.cid !== cleanCid || curSt.isTemporary) {
+      appStore.setActiveConversation(cleanCid, { isTemporary: false, tempId: null });
+    }
     updateHashSilently(buildAppHash("chat", cleanCid));
     turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns: [] });
     composerCtrl?.syncFromConversation?.({ cid: cleanCid, isTemporary: false, tempId: null });
@@ -1818,7 +2036,13 @@ function createAppController() {
       // 若该会话仍在服务端后台运行（例如发布后关闭/刷新浏览器再重新打开），自动重连只读 SSE 续收实时进度！
       const resumeReqId = String(data?.activeRequestId || "").trim();
       if (resumeReqId && data?.isUpstreamGenerating && typeof api.resumeChatStream === "function") {
-        attachToBackgroundStream({ cid: cleanCid, requestId: resumeReqId, existingTurns: turns });
+        attachToBackgroundStream({
+          cid: cleanCid,
+          requestId: resumeReqId,
+          existingTurns: turns,
+          mode: detectedMode || appStore.getState().mode || "chat",
+          model: detectedModel || appStore.getState().model || "",
+        });
       } else {
         // Ensure stale sidebar spinner clears if backend confirmed this conversation is no longer generating
         clearSidebarGeneratingState({ cid: cleanCid, removeOrphanPending: false });
@@ -1861,6 +2085,12 @@ function createAppController() {
     }
 
     if (view !== "chat") {
+      // Detach any active chat stream into background poller & abort any pending conversation fetch
+      // so leaving immediately after submitting NEVER allows stale SSE/cid adoption to hijack the URL!
+      abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
+      abortConvLoad();
+      appStore.clearQueueState();
+      appStore.endStream("");
       taskPanel?.handleRouteLeave?.();
     }
 
@@ -1914,6 +2144,7 @@ function createAppController() {
     title = "",
     isGenerating = false,
     activeRequestId = "",
+    moveToTop = true,
   } = {}) {
     const targetCid = String(cid || "").trim();
     if (!targetCid) return;
@@ -1953,14 +2184,21 @@ function createAppController() {
           ? prev.title
           : title || prev?.title || "新对话",
       pinned: false,
-      updatedAt: Date.now(),
+      updatedAt: moveToTop ? Date.now() : (prev?.updatedAt || Date.now()),
       isGenerating: Boolean(isGenerating),
       activeRequestId: isGenerating ? activeRequestId || prev?.activeRequestId || "" : "",
     };
-    const filtered = items.filter((c) => c?.cid !== targetCid && (!oldCid || c?.cid !== oldCid));
-    filtered.unshift(nextItem);
+    let nextItems;
+    if (!moveToTop && existingIdx >= 0) {
+      nextItems = items
+        .map((c, idx) => (idx === existingIdx ? nextItem : c))
+        .filter((c, idx) => idx === existingIdx || (c?.cid !== targetCid && (!oldCid || c?.cid !== oldCid)));
+    } else {
+      nextItems = items.filter((c) => c?.cid !== targetCid && (!oldCid || c?.cid !== oldCid));
+      nextItems.unshift(nextItem);
+    }
     appStore.setConversations({
-      items: filtered,
+      items: nextItems,
       pinnedItems: pinned,
       nextCursor: st.conversationsCursor,
       hasMore: st.conversationsHasMore,
@@ -1968,10 +2206,19 @@ function createAppController() {
     });
   }
 
-  function attachToBackgroundStream({ cid = "", requestId = "", existingTurns = [] } = {}) {
+  function attachToBackgroundStream({
+    cid = "",
+    requestId = "",
+    existingTurns = [],
+    prompt = "",
+    mode = "",
+    model = "",
+    useStudioImageEndpoint = false,
+  } = {}) {
     const cleanCid = String(cid || "").trim();
     const reqId = String(requestId || "").trim();
-    if (!cleanCid || !reqId || !turnRenderer) return;
+    if (!reqId || !turnRenderer) return;
+    detachedPendingJobs.delete(reqId);
     const st = appStore.getState();
     const userId = String(st.user?.id || "").trim();
     const prevTurns = Array.isArray(existingTurns) ? [...existingTurns] : turnRenderer.getTurns();
@@ -1989,7 +2236,7 @@ function createAppController() {
         markdown: "",
         isStreaming: true,
         stopped: false,
-        thinking: activeConvTaskMeta?.hasComputerUse
+        thinking: activeConvTaskMeta?.hasComputerUse || mode === "task"
           ? { title: "Thinking it through...", text: "", steps: [], durationSec: 0, isThinking: true }
           : { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
         citations: [],
@@ -1999,22 +2246,77 @@ function createAppController() {
         turnActions: { canRedo: true, canModify: true, canShare: true, canListen: true },
       });
     }
-    turnRenderer.setTurns(prevTurns, { cid: cleanCid });
+    let currentStreamCid = cleanCid;
+    const pendingSidebarCid = cleanCid || `__pending__${reqId}`;
+    const provisionalTitle = prompt ? deriveOptimisticTitle(prompt) : "";
+    const isTaskStream = Boolean(mode === "task" || activeConvTaskMeta?.hasComputerUse);
+
+    turnRenderer.setTurns(prevTurns, { cid: currentStreamCid });
     appStore.setActiveTurns(prevTurns);
     syncChatEmptyState(prevTurns);
 
     appStore.beginStream({
       userId,
-      cid: cleanCid,
+      cid: currentStreamCid,
       requestId: reqId,
       statusText: UI_COPY.streaming.generatingReply,
     });
-    upsertSidebarOptimisticItem({ cid: cleanCid, isGenerating: true, activeRequestId: reqId });
+    upsertSidebarOptimisticItem({
+      cid: pendingSidebarCid,
+      title: provisionalTitle,
+      isGenerating: true,
+      activeRequestId: reqId,
+      moveToTop: !cleanCid,
+    });
+
+    const streamRecord = {
+      handle: null,
+      requestId: reqId,
+      cid: currentStreamCid,
+      modelTurnIndex,
+      prompt: prompt || "",
+      mode: mode || appStore.getState().mode || "chat",
+      model: model || appStore.getState().model || "",
+      startedAt: Date.now(),
+      useStudioImageEndpoint: Boolean(useStudioImageEndpoint),
+      lastPayload: null,
+    };
+    activeChatStream = streamRecord;
 
     const streamHandle = api.resumeChatStream(reqId, {
       afterSeq: 0,
-      validateEvent: (data) => appStore.isActiveStreamValid(data?.userId, data?.cid, data?.requestId),
+      validateEvent: (data) => {
+        if (activeChatStream?.requestId !== reqId) return false;
+        if (!currentStreamCid && data?.cid) {
+          const adopted = appStore.adoptActiveStreamCid(data.userId || userId, data.cid, data.requestId || reqId);
+          if (adopted) {
+            currentStreamCid = String(data.cid).trim();
+            appStore.recordOwnedCid?.(currentStreamCid);
+            appStore.recordConversationPrefs?.(currentStreamCid, {
+              mode: mode || appStore.getState().mode,
+              model: model || appStore.getState().model,
+            });
+            upsertSidebarOptimisticItem({
+              cid: currentStreamCid,
+              replaceCid: pendingSidebarCid,
+              title: provisionalTitle,
+              isGenerating: true,
+              activeRequestId: reqId,
+              moveToTop: false,
+            });
+            if (activeChatStream && activeChatStream.requestId === reqId) {
+              activeChatStream.cid = currentStreamCid;
+            }
+            turnRenderer?.setTurns?.(turnRenderer.getTurns(), { cid: currentStreamCid });
+            if (appStore.getState().view === "chat" && appStore.getState().cid === currentStreamCid) {
+              updateHashSilently(buildAppHash("chat", currentStreamCid));
+            }
+          }
+        }
+        return appStore.isActiveStreamValid(data?.userId, data?.cid, data?.requestId);
+      },
       onEvent: (frame) => {
+        if (activeChatStream?.requestId !== reqId) return;
         const ev = String(frame?.event || "").toLowerCase();
         const data = frame?.data && typeof frame.data === "object" ? frame.data : {};
         if (ev === "status") {
@@ -2036,43 +2338,69 @@ function createAppController() {
         }
         turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
         if (ev === "action_confirmation" || ev === "interactive_cards") {
+          const hasWaiting =
+            Boolean(data?.waitingForUser?.active) ||
+            data?.actionConfirmation?.status === "pending" ||
+            (Array.isArray(data?.interactiveCards) && data.interactiveCards.some((c) => c?.status === "pending"));
+          if (hasWaiting) {
+            activeConvTaskMeta = {
+              ...(activeConvTaskMeta || {}),
+              hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse || isTaskStream),
+              planStatusText:
+                String(data?.waitingForUser?.message || data?.goalStatus?.label || activeConvTaskMeta?.planStatusText || "Waiting for your input").trim(),
+              pendingConfirmation: true,
+            };
+          }
           syncChatEmptyState();
           syncViewVisibility(appStore.getState());
         }
         if (ev === "done") {
-          finishChatStream(reqId, cleanCid, false);
+          if (isTaskStream || activeConvTaskMeta) {
+            const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
+            const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);
+            const hasSteps = Array.isArray(data?.turn?.thinking?.steps) && data.turn.thinking.steps.length > 0;
+            const prevBadge = String(activeConvTaskMeta?.planStatusText || "").trim();
+            const resolvedDoneBadge = data?.stopped
+              ? ""
+              : finalGoalLabel ||
+                (hasPending
+                  ? "Waiting for your input"
+                  : prevBadge && !/^getting started$/i.test(prevBadge)
+                    ? prevBadge
+                    : "Complete");
+            activeConvTaskMeta = {
+              ...(activeConvTaskMeta || {}),
+              hasComputerUse: Boolean(data?.hasComputer || hasSteps || activeConvTaskMeta?.hasComputerUse || isTaskStream),
+              planStatusText: resolvedDoneBadge,
+              pendingConfirmation: hasPending && !data?.stopped,
+            };
+            syncViewVisibility(appStore.getState());
+          }
+          finishChatStream(reqId, currentStreamCid, false);
         } else {
           scrollChatToBottom({ force: false });
         }
       },
       onError: (err) => {
-        if (activeChatStream?.requestId === reqId) {
-          turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => ({
-            ...prev,
-            isStreaming: false,
-            thinking: { ...(prev.thinking || {}), isThinking: false },
-          }));
-          finishChatStream(reqId, cleanCid, false);
-          // If the background job finished just before resume connected (404), re-fetch completed conversation cleanly!
-          if (Number(err?.status) === 404 && appStore.getState().cid === cleanCid) {
-            void openConversation(cleanCid);
-          }
+        if (activeChatStream?.requestId !== reqId) return;
+        turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => ({
+          ...prev,
+          isStreaming: false,
+          thinking: { ...(prev.thinking || {}), isThinking: false },
+        }));
+        finishChatStream(reqId, currentStreamCid, false);
+        // If the background job finished just before resume connected (404), re-fetch completed conversation cleanly!
+        if (Number(err?.status) === 404 && currentStreamCid && appStore.getState().cid === currentStreamCid) {
+          void openConversation(currentStreamCid);
         }
       },
       onDone: () => {
         if (activeChatStream?.requestId === reqId) {
-          finishChatStream(reqId, cleanCid, false);
+          finishChatStream(reqId, currentStreamCid, false);
         }
       },
     });
-    activeChatStream = {
-      handle: streamHandle,
-      requestId: reqId,
-      cid: cleanCid,
-      modelTurnIndex,
-      prompt: "",
-      lastPayload: null,
-    };
+    streamRecord.handle = streamHandle;
   }
 
   // ==================== CHAT STREAMING ====================
@@ -2203,8 +2531,23 @@ function createAppController() {
             opts,
           );
 
+    const streamRecord = {
+      handle: null,
+      requestId,
+      cid: currentStreamCid,
+      modelTurnIndex,
+      prompt: payload.prompt,
+      mode: payload.mode || appStore.getState().mode || "chat",
+      model: payload.model || appStore.getState().model || "",
+      startedAt: Date.now(),
+      useStudioImageEndpoint: Boolean(payload.useStudioImageEndpoint),
+      lastPayload: { ...payload, requestId },
+    };
+    activeChatStream = streamRecord;
+
     const streamHandle = streamFn({
       validateEvent: (data) => {
+          if (activeChatStream?.requestId !== requestId) return false;
           // 首次新建会话返回服务端真实 cid 时，先执行原子认领再放行三元组校验
           if (!currentStreamCid && data?.cid) {
             const adopted = appStore.adoptActiveStreamCid(data.userId || userId, data.cid, data.requestId || requestId);
@@ -2229,7 +2572,7 @@ function createAppController() {
               }
               composerCtrl?.migrateNewDraftToCid?.(currentStreamCid);
               turnRenderer?.setTurns?.(turnRenderer.getTurns(), { cid: currentStreamCid });
-              if (!isTemporary) {
+              if (!isTemporary && appStore.getState().view === "chat" && appStore.getState().cid === currentStreamCid) {
                 updateHashSilently(buildAppHash("chat", currentStreamCid));
               }
             }
@@ -2237,6 +2580,7 @@ function createAppController() {
           return appStore.isActiveStreamValid(data?.userId, data?.cid, data?.requestId);
         },
         onEvent: (frame) => {
+          if (activeChatStream?.requestId !== requestId) return;
           const ev = String(frame?.event || "").toLowerCase();
           const data = frame?.data && typeof frame.data === "object" ? frame.data : {};
           if (ev === "queue") {
@@ -2346,11 +2690,17 @@ function createAppController() {
           }
         },
         onError: (err) => {
-          if (err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+          if (
+            err?.name === "AbortError" ||
+            err?.code === "ABORT_ERR" ||
+            err?.code === "ABORTED" ||
+            err?.cancelled ||
+            err?.isAbort
+          ) {
             return;
           }
-          // 若 SSE error 帧已由 onEvent 处理并写入了精确诊断文案，避免 onError 二次覆盖
-          if (activeChatStream?.requestId !== requestId && chatErrorState?.message) {
+          // 严禁已切换离开的旧流错误污染当前正在浏览的新对话！
+          if (activeChatStream?.requestId !== requestId) {
             return;
           }
           const rawErrMsg = String(err?.adminDetail || err?.message || "").trim();
@@ -2372,14 +2722,7 @@ function createAppController() {
         },
       });
 
-    activeChatStream = {
-      handle: streamHandle,
-      requestId,
-      cid: currentStreamCid,
-      modelTurnIndex,
-      prompt: payload.prompt,
-      lastPayload: { ...payload, requestId },
-    };
+    streamRecord.handle = streamHandle;
 
     return true;
   }
@@ -2420,9 +2763,19 @@ function createAppController() {
   }
 
   function finishChatStream(requestId, cid, isTemporary) {
-    const finishedPrompt = activeChatStream?.requestId === requestId ? activeChatStream.prompt || "" : "";
+    detachedPendingJobs.delete(String(requestId || "").trim());
+    const isCurrentlyAttached = activeChatStream?.requestId === requestId;
+    const finishedPrompt = isCurrentlyAttached ? activeChatStream.prompt || "" : "";
+    const wasStudioEndpoint = Boolean(isCurrentlyAttached && activeChatStream?.useStudioImageEndpoint);
     const provisionalTitle = finishedPrompt ? deriveOptimisticTitle(finishedPrompt) : "";
-    if (activeChatStream?.requestId === requestId) {
+    if (!isCurrentlyAttached && activeChatStream) {
+      // Another stream is now active; only update sidebar row and never clobber the active view!
+      if (!isTemporary && cid) {
+        clearSidebarGeneratingState({ cid, requestId, removeOrphanPending: false });
+      }
+      return;
+    }
+    if (isCurrentlyAttached) {
       activeChatStream = null;
     }
     appStore.clearQueueState();
@@ -2431,6 +2784,18 @@ function createAppController() {
     appStore.setActiveTurns(finalTurns);
     syncChatEmptyState(finalTurns);
     scrollChatToBottom({ force: false });
+
+    const producedRichArtifacts =
+      wasStudioEndpoint ||
+      finalTurns.some(
+        (t) =>
+          t?.role === "model" &&
+          ((Array.isArray(t?.media) && t.media.length > 0) || (Array.isArray(t?.canvases) && t.canvases.length > 0)),
+      );
+    if (producedRichArtifacts) {
+      secondaryViewsCtrl?.invalidateCaches?.({ library: true, images: true });
+    }
+
     if (!isTemporary && cid) {
       upsertSidebarOptimisticItem({
         cid,
@@ -2438,6 +2803,7 @@ function createAppController() {
         title: provisionalTitle,
         isGenerating: false,
         activeRequestId: "",
+        moveToTop: false,
       });
       const needsTitleRefresh = () => {
         const list = appStore.getState()?.conversations || [];
@@ -2445,16 +2811,16 @@ function createAppController() {
         const t = String(match?.title || "").trim();
         return !t || /^(untitled chat|未命名对话|新对话)$/i.test(t) || (provisionalTitle && t === provisionalTitle);
       };
-      void sidebarCtrl?.loadConversations?.({ force: true })?.then?.(() => {
+      void sidebarCtrl?.loadConversations?.({ force: true, silent: true })?.then?.(() => {
         // 新建对话刚结束时 Google 异步总结标题可能需要几秒，在 4.5s 和 12.5s 轻量回刷自动切换真实标题
         if (needsTitleRefresh()) {
           scheduleWorkspaceTimeout(() => {
             if (!appStore.getState()?.activeStream?.active && needsTitleRefresh()) {
-              void sidebarCtrl?.loadConversations?.({ force: true })?.then?.(() => {
+              void sidebarCtrl?.loadConversations?.({ force: true, silent: true })?.then?.(() => {
                 if (needsTitleRefresh()) {
                   scheduleWorkspaceTimeout(() => {
                     if (!appStore.getState()?.activeStream?.active && needsTitleRefresh()) {
-                      void sidebarCtrl?.loadConversations?.({ force: true });
+                      void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
                     }
                   }, 8000);
                 }
@@ -2467,10 +2833,14 @@ function createAppController() {
   }
 
   function handleChatStreamFailure(requestId, modelTurnIndex, message) {
-    const failedCid = activeChatStream?.requestId === requestId ? activeChatStream.cid : appStore.getState().cid;
-    if (activeChatStream?.requestId === requestId) {
-      activeChatStream = null;
+    detachedPendingJobs.delete(String(requestId || "").trim());
+    const isCurrentlyAttached = activeChatStream?.requestId === requestId;
+    if (!isCurrentlyAttached) {
+      clearSidebarGeneratingState({ requestId, removeOrphanPending: true });
+      return;
     }
+    const failedCid = activeChatStream.cid || appStore.getState().cid;
+    activeChatStream = null;
     appStore.clearQueueState();
     appStore.endStream(requestId);
     clearSidebarGeneratingState({ cid: failedCid, requestId, removeOrphanPending: !failedCid });
@@ -2517,7 +2887,7 @@ function createAppController() {
     renderChatErrorBar();
     syncChatEmptyState();
     syncViewVisibility(appStore.getState());
-    void sidebarCtrl?.loadConversations?.({ force: true });
+    void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
   }
 
   async function stopActiveChatStream() {
@@ -2661,7 +3031,7 @@ function createAppController() {
         autoLoad: false,
         onSelectConversation: (payload) => {
           const targetCid = typeof payload === "string" ? payload : payload?.cid;
-          void openConversation(targetCid);
+          return openConversation(targetCid);
         },
         onNewChat: (payload = {}) => {
           const isTemporary = Boolean(payload?.temporary ?? payload?.isTemporary);
@@ -2675,6 +3045,28 @@ function createAppController() {
         },
         onBeforeLeaveConversation: () => {
           taskPanel?.handleRouteLeave?.();
+        },
+        onPendingCidResolved: ({ requestId = "", cid = "", job = null } = {}) => {
+          const cleanReq = String(requestId || "").trim();
+          const cleanCid = String(cid || "").trim();
+          if (!cleanCid) return;
+          appStore.recordOwnedCid?.(cleanCid);
+          const entry = cleanReq ? detachedPendingJobs.get(cleanReq) : null;
+          if (entry) {
+            entry.cid = cleanCid;
+            if (job?.done || job?.stopping) {
+              detachedPendingJobs.delete(cleanReq);
+              if (entry.useStudioImageEndpoint) {
+                secondaryViewsCtrl?.invalidateCaches?.({ library: true, images: true });
+              }
+            }
+          }
+          if (job?.mode || job?.model || entry?.mode || entry?.model) {
+            appStore.recordConversationPrefs?.(cleanCid, {
+              mode: job?.mode || entry?.mode || "chat",
+              model: job?.model || entry?.model || "",
+            });
+          }
         },
         onLogout: () => {
           handleLogoutComplete();
@@ -2767,6 +3159,9 @@ function createAppController() {
         onSubmitToChat: (studioPayload) => handleStudioSubmitToChat(studioPayload),
         onOpenCanvas: (payload) => {
           void openCanvasFromLibrary(payload);
+        },
+        onNewChat: () => {
+          resetToNewChat();
         },
         onBack: () => {
           activateView("chat");
@@ -2958,16 +3353,32 @@ function createAppController() {
     appStore.subscribe((st) => setThemeMetaColor(st.resolvedTheme));
 
     window.addEventListener("hashchange", () => {
-      if (expectedSilentHash && window.location.hash === expectedSilentHash) {
+      const liveHash = window.location.hash || "";
+      if (expectedSilentHash && liveHash === expectedSilentHash) {
         expectedSilentHash = "";
         return;
       }
       expectedSilentHash = "";
-      if (!appStore.getState().user) {
-        pendingPostLoginHash = window.location.hash || "";
+      if (lastSilentHash && liveHash === lastSilentHash && Date.now() - lastSilentHashAt < 400) {
         return;
       }
-      void routeCurrentHash(window.location.hash);
+      const st = appStore.getState();
+      if (!st.user) {
+        pendingPostLoginHash = liveHash;
+        return;
+      }
+      // Idempotent guard: if workspace is already on the exact view+cid represented by the hash, skip redundant re-open!
+      if (currentMode === "workspace") {
+        const parsed = parseAppHash(liveHash);
+        if (
+          parsed.kind === "workspace" &&
+          parsed.view === st.view &&
+          (parsed.view !== "chat" || (!st.isTemporary && String(parsed.cid || "") === String(st.cid || "")))
+        ) {
+          return;
+        }
+      }
+      void routeCurrentHash(liveHash);
     });
 
     // 非阻塞探测服务健康、节点角色（master / slave）与代理态
