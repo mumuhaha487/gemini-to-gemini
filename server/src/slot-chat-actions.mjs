@@ -26,7 +26,7 @@ import {
   normalizeRpcTools,
   normalizeThinkingLevel,
 } from "./stream-rpc-parser.mjs";
-import { x11SubmitPromptOnPage, x11AttachFilesOnPage } from "./x11-native-input.mjs";
+import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
 
 /**
  * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
@@ -1050,38 +1050,107 @@ function createWakeupChannel() {
   };
 }
 
-async function clickUpstreamStopButton(page, timeoutMs = 1500) {
+async function clickUpstreamStopButton(page, timeoutMs = 1500, runtime = null) {
   if (!page || isPageClosed(page) || typeof page.evaluate !== "function") return false;
-  let timer = null;
-  try {
-    const evalPromise = page.evaluate(() => {
-      const isVis = (el) => {
-        if (!el) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      const candidates = Array.from(
-        document.querySelectorAll(
-          'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button, .send-button-container button.stop'
-        )
-      );
-      const target = candidates.find((b) => !b.disabled && isVis(b));
-      if (target) {
+  const deadline = Date.now() + Math.max(400, Number(timeoutMs) || 1500);
+  let clickedAny = false;
+
+  const findAndClickOnce = async () => {
+    const res = await page
+      .evaluate(() => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const directSelector = [
+          'button[data-test-id="stop-button"]',
+          'button[aria-label*="Stop" i]',
+          'button[aria-label*="停止"]',
+          'button[aria-label*="Cancel task" i]',
+          'button[aria-label*="取消任务"]',
+          "button.stop-button",
+          ".send-button-container button.stop",
+          "input-area-v2 button.stop",
+        ].join(", ");
+        let target = Array.from(document.querySelectorAll(directSelector)).find((b) => !b.disabled && isVis(b));
+        if (!target) {
+          // Icon-only stop button fallback (mat-icon fonticon="stop" / "stop_circle") inside composer or remy controls
+          const areaBtns = Array.from(
+            document.querySelectorAll("input-area-v2 button, .send-button-container button, remy-plan-pill button")
+          ).filter((b) => !b.disabled && isVis(b));
+          target = areaBtns.find((b) => {
+            const icon = b.querySelector('mat-icon, gem-icon, [fonticon]');
+            const fi = String(icon?.getAttribute("fonticon") || icon?.getAttribute("data-mat-icon-name") || icon?.textContent || "")
+              .trim()
+              .toLowerCase();
+            return fi === "stop" || fi === "stop_circle" || fi === "stop_circle_outline";
+          });
+        }
+        if (!target) return { found: false };
+        target.setAttribute("data-gem-stop-target", "1");
         target.click();
-        return true;
+        return { found: true };
+      })
+      .catch(() => ({ found: false }));
+    if (res?.found) {
+      clickedAny = true;
+      // In Native Chrome X11 mode, also send a genuine OS click if the Stop button is still visible after DOM click
+      if (runtime?.nativeX11Display) {
+        await new Promise((r) => {
+          const t = setTimeout(r, 120);
+          t.unref?.();
+        });
+        const stillThere = await page
+          .evaluate(() => Boolean(document.querySelector('[data-gem-stop-target="1"]')))
+          .catch(() => false);
+        if (stillThere) {
+          await x11ClickElementOnPage(page, {
+            display: runtime.nativeX11Display,
+            selector: '[data-gem-stop-target="1"]',
+            withLock: runtime.pool?.withX11InputLock?.bind(runtime.pool) || null,
+          }).catch(() => {});
+        }
       }
-      return false;
-    });
-    const timeoutPromise = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(false), timeoutMs);
-      timer.unref?.();
-    });
-    return await Promise.race([evalPromise.catch(() => false), timeoutPromise]);
-  } finally {
-    if (timer) clearTimeout(timer);
+      await page
+        .evaluate(() => {
+          document.querySelectorAll('[data-gem-stop-target="1"]').forEach((el) => el.removeAttribute("data-gem-stop-target"));
+        })
+        .catch(() => {});
+      return true;
+    }
+    return false;
+  };
+
+  for (let attempt = 0; attempt < 3 && Date.now() < deadline; attempt += 1) {
+    const hit = await findAndClickOnce();
+    if (hit) {
+      await new Promise((r) => {
+        const t = setTimeout(r, 180);
+        t.unref?.();
+      });
+      const stillVisible = await page
+        .evaluate(() =>
+          Boolean(
+            document.querySelector(
+              'button[data-test-id="stop-button"], input-area-v2 button[aria-label*="Stop" i], input-area-v2 button[aria-label*="停止"], button.stop-button, .send-button-container button.stop'
+            )
+          )
+        )
+        .catch(() => false);
+      if (!stillVisible) return true;
+    } else if (attempt === 0) {
+      await new Promise((r) => {
+        const t = setTimeout(r, 180);
+        t.unref?.();
+      });
+    } else {
+      break;
+    }
   }
+  return clickedAny;
 }
 
 function buildPartialTurnFromTracker(tracker, { turnIndex = 0, latestTurn = null } = {}) {
@@ -1092,18 +1161,25 @@ function buildPartialTurnFromTracker(tracker, { turnIndex = 0, latestTurn = null
     role: "model",
     markdown: snap.markdown || base.markdown || "",
     thinking: {
+      title: base.thinking?.title || "",
       text: snap.thinking?.text || base.thinking?.text || "",
+      steps: Array.isArray(base.thinking?.steps) ? base.thinking.steps : [],
       durationSec: snap.thinking?.durationSec ?? base.thinking?.durationSec ?? null,
       isThinking: false,
     },
     citations: snap.citations?.length ? snap.citations : base.citations || [],
     richCards: snap.richCards?.length ? snap.richCards : base.richCards || [],
     media: snap.media?.length ? snap.media : base.media || [],
+    generatedFiles: Array.isArray(base.generatedFiles) ? base.generatedFiles : [],
     canvases: snap.canvases?.length ? snap.canvases : base.canvases || [],
     userAttachments: [],
     drafts: snap.drafts || base.drafts || { activeIndex: 0, totalCount: 1, canSwitch: false },
     feedbackState: snap.feedbackState || base.feedbackState || "none",
     deepResearchPlan: snap.deepResearchPlan || base.deepResearchPlan || null,
+    actionConfirmation: base.actionConfirmation || null,
+    interactiveCards: Array.isArray(base.interactiveCards) ? base.interactiveCards : [],
+    waitingForUser: base.waitingForUser || null,
+    goalStatus: base.goalStatus || null,
     turnActions: base.turnActions || {
       canEdit: false,
       canRedo: true,
@@ -1153,11 +1229,15 @@ function fingerprintRawTurn(rawTurn) {
   const ac = rawTurn.actionConfirmation
     ? `${rawTurn.actionConfirmation.status || ""}|${rawTurn.actionConfirmation.title || ""}|${String(rawTurn.actionConfirmation.command || "").length}`
     : "";
+  const ic = Array.isArray(rawTurn.interactiveCards)
+    ? rawTurn.interactiveCards.map((c) => `${c.status || ""}:${c.title || ""}:${(c.actions || []).length}`).join(",")
+    : "";
+  const wu = rawTurn.waitingForUser?.active ? `w:${rawTurn.waitingForUser.message || ""}` : "";
   const med = Array.isArray(rawTurn.media) ? rawTurn.media.length : 0;
   const cv = Array.isArray(rawTurn.canvases)
     ? rawTurn.canvases.map((c) => `${c.title || ""}:${String(c.content || "").length}`).join(",")
     : "";
-  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}|${dAct}/${dTot}|${rp}|${ac}|m=${med}|c=${cv}`;
+  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}|${dAct}/${dTot}|${rp}|${ac}|ic=${ic}|${wu}|m=${med}|c=${cv}`;
 }
 
 /**
@@ -1248,6 +1328,8 @@ async function runPageStreamingLoop({
           (Array.isArray(snap.rawTurn.citations) && snap.rawTurn.citations.length > 0) ||
           snap.rawTurn.deepResearchPlan ||
           snap.rawTurn.actionConfirmation ||
+          (Array.isArray(snap.rawTurn.interactiveCards) && snap.rawTurn.interactiveCards.length > 0) ||
+          snap.rawTurn.waitingForUser?.active ||
           snap.hasPendingGenImage
       );
       if (hasContent) {
@@ -1337,6 +1419,25 @@ async function runPageStreamingLoop({
               turnIndex: lastTurnIndex,
             });
           }
+          const nextInteractiveSig = JSON.stringify({
+            cards: normalized.interactiveCards || [],
+            waiting: normalized.waitingForUser || null,
+            goalStatus: normalized.goalStatus || null,
+          });
+          if (
+            nextInteractiveSig !== activeRecord._lastInteractiveSig &&
+            ((Array.isArray(normalized.interactiveCards) && normalized.interactiveCards.length > 0) ||
+              normalized.waitingForUser?.active ||
+              normalized.goalStatus)
+          ) {
+            activeRecord._lastInteractiveSig = nextInteractiveSig;
+            tripletEmitter.emitEvent("interactive_cards", {
+              interactiveCards: normalized.interactiveCards || [],
+              waitingForUser: normalized.waitingForUser || null,
+              goalStatus: normalized.goalStatus || null,
+              turnIndex: lastTurnIndex,
+            });
+          }
           if (typeof onSnapshot === "function") {
             await onSnapshot({ snap, normalized, diff });
           }
@@ -1364,7 +1465,7 @@ async function runPageStreamingLoop({
   // Stopped path: capture best partial snapshot preserving partial text, formulas & completed media, and stop upstream generation cleanly
   if (controller.signal.aborted) {
     if (!isPageClosed(page)) {
-      await clickUpstreamStopButton(page, 1000).catch(() => {});
+      await clickUpstreamStopButton(page, 1200, runtime).catch(() => {});
       let quickSnapTimer = null;
       let quickSnap = null;
       try {
@@ -1669,8 +1770,14 @@ async function readModelTurnSnapshotFromPage(
             (b) => isVis(b) && String(b.textContent || "").trim().length > 0
           )
       );
+      const hasPendingInteractive = Boolean(
+        Array.isArray(rawTurn?.interactiveCards) && rawTurn.interactiveCards.some((c) => c?.status === "pending")
+      );
       const awaitingConfirmation = Boolean(
-        rawTurn?.actionConfirmation?.status === "pending" || hasVisibleWaitingBanner
+        rawTurn?.actionConfirmation?.status === "pending" ||
+          hasPendingInteractive ||
+          rawTurn?.waitingForUser?.active ||
+          hasVisibleWaitingBanner
       );
       // Require a genuinely VISIBLE primary turn-completion action button (thumb-up/down, copy, regenerate, etc.)
       // so empty/hidden or placeholder <message-actions> mounted early during Task Mode never trigger early exit.
@@ -1741,7 +1848,8 @@ async function readModelTurnSnapshotFromPage(
           (Array.isArray(rawTurn?.canvases) && rawTurn.canvases.length > 0) ||
           (Array.isArray(rawTurn?.generatedFiles) && rawTurn.generatedFiles.length > 0) ||
           rawTurn?.deepResearchPlan ||
-          rawTurn?.actionConfirmation
+          rawTurn?.actionConfirmation ||
+          (Array.isArray(rawTurn?.interactiveCards) && rawTurn.interactiveCards.length > 0)
       );
       const hasErrorNotice = Boolean(
         targetEl &&
@@ -3173,10 +3281,26 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 
 export async function stopGeneration(runtime, { requestId = "", cid = "" } = {}) {
   const state = getRuntimeState(runtime);
-  const reqId = String(requestId || "").trim();
+  let reqId = String(requestId || "").trim();
   const fallbackCid = normalizeCid(cid);
 
+  // If requestId is missing or stale (e.g. after refresh or clicking stop from another tab), locate active stream by cid!
+  if ((!reqId || !state.activeStreams.has(reqId)) && fallbackCid) {
+    for (const [activeId, rec] of state.activeStreams.entries()) {
+      const recCid = normalizeCid(rec?.getCid?.() || "");
+      if (recCid && recCid === fallbackCid) {
+        reqId = activeId;
+        break;
+      }
+    }
+  }
+
   if (!reqId) {
+    if (fallbackCid) {
+      const targetPage = runtime.getPageForCid?.(fallbackCid) || runtime.page;
+      await clickUpstreamStopButton(targetPage, 1200, runtime).catch(() => false);
+      safeInvalidateConvCache(runtime, fallbackCid);
+    }
     return {
       ok: true,
       alreadyStopped: true,
@@ -3201,6 +3325,7 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
   const record = state.activeStreams.get(reqId);
   if (!record) {
     if (state.stoppedRequestIds.has(reqId)) {
+      if (fallbackCid) safeInvalidateConvCache(runtime, fallbackCid);
       return {
         ok: true,
         alreadyStopped: true,
@@ -3219,6 +3344,11 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
     }
 
     if (!externallyAborted) {
+      if (fallbackCid) {
+        const targetPage = runtime.getPageForCid?.(fallbackCid) || runtime.page;
+        await clickUpstreamStopButton(targetPage, 1200, runtime).catch(() => false);
+        safeInvalidateConvCache(runtime, fallbackCid);
+      }
       return {
         ok: true,
         alreadyStopped: true,
@@ -3230,8 +3360,10 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
 
     await clickUpstreamStopButton(
       (fallbackCid && runtime.getPageForCid?.(fallbackCid)) || runtime.page,
-      1200
+      1200,
+      runtime
     ).catch(() => false);
+    if (fallbackCid) safeInvalidateConvCache(runtime, fallbackCid);
     try {
       runtime.clearAbort?.(reqId);
     } catch {}
@@ -3260,7 +3392,7 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
 
     // 2. Click upstream Stop button on page ONLY when this request actually started running on page
     if (record.usesPage && record.startedOnPage) {
-      await clickUpstreamStopButton(record.page || runtime.page, 1500).catch(() => false);
+      await clickUpstreamStopButton(record.page || runtime.page, 1500, runtime).catch(() => false);
     }
 
     // 3. Await stream settlement (bounded so stopGeneration never hangs)
@@ -3288,6 +3420,9 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
     record.emitDoneOnce({ stopped: true, turn: partialTurn });
 
     const resolvedCid = record.getCid() || fallbackCid;
+    if (resolvedCid) {
+      safeInvalidateConvCache(runtime, resolvedCid);
+    }
     markStoppedRequestId(state, reqId);
     try {
       runtime.clearAbort?.(reqId);
@@ -6079,6 +6214,10 @@ export async function confirmTurnAction(
           const baseTurnIndex = Number(clickRes.turnIndex) || 0;
           activeRecord.turnIndex = baseTurnIndex;
           const previousFingerprint = fingerprintRawTurn(clickRes.beforeRawTurn);
+          const isTaskPage = await page
+            .evaluate(() => Boolean(document.querySelector("computer-use-action-menu, remy-plan-pill, .remy-plan-pill")))
+            .catch(() => false);
+          const loopStartMs = Date.now();
 
           tripletEmitter.emitEvent("status", {
             stage: validDecision === "allow" ? "executing_action" : "cancelling_action",
@@ -6098,14 +6237,19 @@ export async function confirmTurnAction(
             previousFingerprint,
             expectChange: true,
             readSnapshot: async () => {
+              const elapsedMs = Date.now() - loopStartMs;
               const latestSnap = await readModelTurnSnapshotFromPage(page, {
                 targetMode: "latest",
                 beforeModelCount,
+                isTaskMode: isTaskPage && validDecision === "allow",
+                elapsedMs,
               });
               if (latestSnap?.found) return latestSnap;
               return readModelTurnSnapshotFromPage(page, {
                 targetMode: "byTurnIndex",
                 turnIndex: baseTurnIndex,
+                isTaskMode: isTaskPage && validDecision === "allow",
+                elapsedMs,
               });
             },
           });
@@ -6193,10 +6337,480 @@ export async function confirmTurnAction(
   }
 }
 
+const RESOLVED_GENERATED_FILE_CACHE_TTL_MS = 90_000;
+const resolvedGeneratedFileUrlCache = new Map();
+
+function pruneGeneratedFileUrlCache(now = Date.now()) {
+  for (const [k, v] of resolvedGeneratedFileUrlCache.entries()) {
+    if (!v || now - Number(v.at || 0) > RESOLVED_GENERATED_FILE_CACHE_TTL_MS) {
+      resolvedGeneratedFileUrlCache.delete(k);
+    }
+  }
+  while (resolvedGeneratedFileUrlCache.size > 128) {
+    const oldest = resolvedGeneratedFileUrlCache.keys().next().value;
+    if (!oldest) break;
+    resolvedGeneratedFileUrlCache.delete(oldest);
+  }
+}
+
 /**
- * 12. Generated File Streaming Download (clicks upstream <generated-file> download button
- *     inside the slot's Playwright page and pipes Playwright's download readStream directly
- *     to the caller's HTTP response without buffering the archive in memory).
+ * Universal interactive card / dialog / extension permission click passthrough:
+ * Locates ANY Gemini interactive card (Google Drive Connect / No thanks, Workspace opt-in,
+ * Remy Allow/Deny, elicitation form, choice card, or active page dialog), fills optional inputs,
+ * clicks the exact button (via real OS X11 click when nativeX11Display is enabled), and streams
+ * any resumed Gemini response / next confirmation card!
+ */
+export async function triggerInteractiveCardAction(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    turnIndex: rawTurnIndex = -1,
+    cardId = "",
+    cardTitle = "",
+    actionIndex = -1,
+    actionLabel = "",
+    inputValues = null,
+    requestId: rawRequestId = "",
+    signal = null,
+    timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
+    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+  } = {},
+  emit
+) {
+  const cleanCid = assertNonEmptyCid(cid);
+  const requestedTurnIndex = Number.isInteger(Number(rawTurnIndex)) ? Number(rawTurnIndex) : -1;
+  const reqActionIndex = Number.isInteger(Number(actionIndex)) ? Number(actionIndex) : -1;
+  const reqActionLabel = String(actionLabel ?? "").trim();
+  const reqCardTitle = String(cardTitle ?? "").trim();
+  if (!reqActionLabel && reqActionIndex < 0) {
+    throw createRelayError(400, "FORBIDDEN", "缺少需要点击的交互按钮标识");
+  }
+  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
+
+  const requestId = String(rawRequestId || "").trim() || generateRequestId("iact");
+  const state = getRuntimeState(runtime);
+  const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
+  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+  const tracker = new TurnDeltaTracker({
+    meta: { cid: cleanCid, action: `interactive_${reqActionLabel || reqActionIndex}` },
+  });
+
+  const activeRecord = createActiveStreamRecord({
+    requestId,
+    userId,
+    tripletEmitter,
+    controller,
+    tracker,
+    usesPage: true,
+    turnIndex: Math.max(0, requestedTurnIndex),
+  });
+  state.activeStreams.set(requestId, activeRecord);
+  runtime.registerAbort?.(requestId, controller);
+
+  const heartbeat = startSseHeartbeat(emit, {
+    intervalMs: heartbeatIntervalMs,
+    signal: controller.signal,
+  });
+
+  let observerHandle = null;
+  let wakeup = null;
+
+  try {
+    const result = await runInRuntimeQueue(
+      runtime,
+      async (execRuntime = runtime) => {
+        const activeRt = execRuntime || runtime;
+        if (controller.signal.aborted) throw createAbortError("USER_STOP");
+        assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
+        await activeRt.ensureReady?.();
+        const page = activeRt.page;
+        if (!page || isPageClosed(page)) {
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        }
+
+        activeRecord.startedOnPage = true;
+        activeRecord.page = page;
+        const clickTag = `gem-iact-${crypto.randomBytes(6).toString("hex")}`;
+
+        try {
+          await navigatePageIfNeeded(page, activeRt, {
+            cid: cleanCid,
+            waitSelector: "action-card, remy-confirmation-card-v2, .elicitations-container, model-response",
+            signal: controller.signal,
+          });
+
+          wakeup = createWakeupChannel();
+          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+
+          const located = await evaluateWithExtractor(
+            page,
+            (extractor, opts) => {
+              const cleanTxt = (el) => {
+                if (!el) return "";
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll("mat-icon, gem-icon, .material-symbols-outlined, .google-symbols, svg, style").forEach((n) => n.remove());
+                return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+              };
+              const isVis = (el) => {
+                if (!el) return false;
+                try {
+                  const st = window.getComputedStyle(el);
+                  if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                  const r = el.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0;
+                } catch {
+                  return true;
+                }
+              };
+              const isExcluded = (el) =>
+                Boolean(
+                  el.closest(
+                    "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, code-block, pre, generated-file, generated-image, bard-sidenav, input-area-v2"
+                  )
+                );
+              const isEnabled = (b) =>
+                Boolean(b && !b.disabled && b.getAttribute("aria-disabled") !== "true" && !b.hasAttribute("disabled"));
+
+              const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+              const targetLbl = norm(opts.actionLabel);
+              const targetTitle = norm(opts.cardTitle);
+
+              const collectClickableButtons = (scope) => {
+                if (!scope) return [];
+                const raw = Array.from(scope.querySelectorAll('button, [role="button"], a[role="button"]')).filter((b) => {
+                  if (!isVis(b) || !isEnabled(b) || isExcluded(b)) return false;
+                  const l = cleanTxt(b);
+                  return Boolean(l && l.length <= 80);
+                });
+                return raw.filter((b) => !raw.some((other) => other !== b && other.contains(b)));
+              };
+
+              const pickBestButton = (scope) => {
+                const btns = collectClickableButtons(scope);
+                if (btns.length === 0) return null;
+                if (targetLbl) {
+                  const exact = btns.find((b) => norm(cleanTxt(b)) === targetLbl || norm(b.getAttribute("aria-label")) === targetLbl);
+                  if (exact) return exact;
+                  const partial = btns.find((b) => norm(cleanTxt(b)).includes(targetLbl) || targetLbl.includes(norm(cleanTxt(b))));
+                  if (partial) return partial;
+                }
+                if (opts.actionIndex >= 0 && btns[opts.actionIndex]) {
+                  return btns[opts.actionIndex];
+                }
+                return null;
+              };
+
+              const allTurns = Array.from(
+                document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+              );
+              const modelNodes = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+
+              let targetBtn = null;
+              let targetScope = null;
+              let targetTurnEl = null;
+              let resolvedTurnIdx = -1;
+
+              // 1. Check active visible non-system dialogs first if matching
+              const dialogs = Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]')).filter(isVis);
+              for (const dlg of dialogs) {
+                const txt = norm(dlg.textContent || "");
+                if (targetTitle && !txt.includes(targetTitle)) continue;
+                const btn = pickBestButton(dlg);
+                if (btn) {
+                  targetBtn = btn;
+                  targetScope = dlg;
+                  resolvedTurnIdx = Math.max(0, allTurns.length - 1);
+                  targetTurnEl = allTurns[resolvedTurnIdx] || modelNodes[modelNodes.length - 1] || null;
+                  break;
+                }
+              }
+
+              // 2. Search requested turn first, then scan backwards across all model turns
+              const searchOrder = [];
+              if (opts.turnIndex >= 0 && allTurns[opts.turnIndex]) {
+                searchOrder.push(opts.turnIndex);
+              }
+              for (let i = allTurns.length - 1; i >= 0; i -= 1) {
+                if (!searchOrder.includes(i)) searchOrder.push(i);
+              }
+
+              if (!targetBtn) {
+                const cardSel =
+                  "action-card, remy-confirmation-card-v2, remy-confirmation-card, .elicitations-container, elicitation-card, extension-opt-in, workspace-extension-opt-in, tool-consent-card, opt-in-card, consent-card, permission-card, gem-banner, [class*='opt-in'], [class*='permission'], [class*='consent'], [class*='elicitation'], [class*='action-card']";
+                for (const idx of searchOrder) {
+                  const turnEl = allTurns[idx];
+                  if (!turnEl) continue;
+                  const cards = Array.from(turnEl.querySelectorAll(cardSel)).filter(isVis);
+                  for (const card of cards) {
+                    if (targetTitle && !norm(card.textContent || "").includes(targetTitle)) continue;
+                    const btn = pickBestButton(card);
+                    if (btn) {
+                      targetBtn = btn;
+                      targetScope = card;
+                      targetTurnEl = turnEl;
+                      resolvedTurnIdx = idx;
+                      break;
+                    }
+                  }
+                  if (targetBtn) break;
+                  // Broad fallback: any clickable non-chrome button inside the turn matching label
+                  const turnBtn = pickBestButton(turnEl);
+                  if (turnBtn) {
+                    targetBtn = turnBtn;
+                    targetScope = turnEl;
+                    targetTurnEl = turnEl;
+                    resolvedTurnIdx = idx;
+                    break;
+                  }
+                }
+              }
+
+              if (!targetBtn) {
+                return { ok: false, message: "当前交互确认按钮已失效、已处理或不存在" };
+              }
+
+              // Fill optional inline inputs inside the card before clicking submit/confirm
+              if (opts.inputValues && typeof opts.inputValues === "object" && targetScope) {
+                const inputs = Array.from(
+                  targetScope.querySelectorAll('input:not([type="hidden"]):not([type="file"]), textarea, select')
+                ).filter(isVis);
+                inputs.forEach((inp, idx) => {
+                  const keyByName = inp.getAttribute("name") || "";
+                  const val =
+                    opts.inputValues[String(idx)] !== undefined
+                      ? opts.inputValues[String(idx)]
+                      : keyByName && opts.inputValues[keyByName] !== undefined
+                        ? opts.inputValues[keyByName]
+                        : undefined;
+                  if (val === undefined) return;
+                  const type = String(inp.getAttribute("type") || "text").toLowerCase();
+                  if (type === "checkbox" || type === "radio") {
+                    const desired = Boolean(val);
+                    if (Boolean(inp.checked) !== desired) inp.click();
+                  } else {
+                    inp.focus?.();
+                    inp.value = String(val);
+                    inp.dispatchEvent(new Event("input", { bubbles: true }));
+                    inp.dispatchEvent(new Event("change", { bubbles: true }));
+                  }
+                });
+              }
+
+              const beforeRawTurn = targetTurnEl ? extractor.extractModelTurnElement(targetTurnEl) : null;
+              const isTaskPage = Boolean(document.querySelector("computer-use-action-menu, remy-plan-pill, .remy-plan-pill"));
+              targetBtn.setAttribute("data-gem-iact-target", opts.clickTag);
+              targetBtn.scrollIntoView?.({ block: "center", behavior: "instant" });
+
+              return {
+                ok: true,
+                beforeModelCount: modelNodes.length,
+                turnIndex: resolvedTurnIdx >= 0 ? resolvedTurnIdx : Math.max(0, allTurns.length - 1),
+                beforeRawTurn,
+                clickedLabel: cleanTxt(targetBtn),
+                isTaskPage,
+              };
+            },
+            {
+              turnIndex: requestedTurnIndex,
+              cardTitle: reqCardTitle,
+              actionIndex: reqActionIndex,
+              actionLabel: reqActionLabel,
+              inputValues,
+              clickTag,
+            }
+          );
+
+          if (!located?.ok) {
+            throw createRelayError(404, "NOT_FOUND", located?.message || "未找到对应的交互确认按钮");
+          }
+
+          // Click using genuine OS X11 pointer gesture in Native Chrome mode (ensures Workspace/Drive OAuth consent clicks are 100% trusted!)
+          let clicked = false;
+          try {
+            if (activeRt.nativeX11Display) {
+              clicked = await x11ClickElementOnPage(page, {
+                display: activeRt.nativeX11Display,
+                selector: `[data-gem-iact-target="${clickTag}"]`,
+                withLock: activeRt.pool?.withX11InputLock?.bind(activeRt.pool) || null,
+                signal: controller.signal,
+              }).catch(() => false);
+            }
+            if (!clicked && typeof page.locator === "function") {
+              clicked = await page
+                .locator(`[data-gem-iact-target="${clickTag}"]`)
+                .first()
+                .click({ timeout: 5000 })
+                .then(() => true)
+                .catch(() => false);
+            }
+            if (!clicked) {
+              clicked = await page
+                .evaluate((tag) => {
+                  const el = document.querySelector(`[data-gem-iact-target="${tag}"]`);
+                  if (!el) return false;
+                  el.click();
+                  return true;
+                }, clickTag)
+                .catch(() => false);
+            }
+          } finally {
+            await page
+              .evaluate((tag) => {
+                document.querySelectorAll(`[data-gem-iact-target="${tag}"]`).forEach((el) => {
+                  el.removeAttribute("data-gem-iact-target");
+                });
+              }, clickTag)
+              .catch(() => {});
+          }
+
+          if (!clicked) {
+            throw createRelayError(502, "UPSTREAM_BUSY", "触发上游交互按钮点击失败，请重试");
+          }
+
+          const beforeModelCount = Number(located.beforeModelCount) || 0;
+          const baseTurnIndex = Number(located.turnIndex) || 0;
+          activeRecord.turnIndex = baseTurnIndex;
+          const previousFingerprint = fingerprintRawTurn(located.beforeRawTurn);
+          const isDismissAction =
+            /^(no thanks|not now|cancel|deny|don'?t allow|decline|skip|dismiss|取消|不用了|拒绝|不允许|跳过)$/i.test(
+              located.clickedLabel || reqActionLabel
+            );
+          const isTaskFollowup = Boolean(located.isTaskPage && !isDismissAction);
+          const loopStartMs = Date.now();
+
+          tripletEmitter.emitEvent("status", {
+            stage: isDismissAction ? "cancelling_action" : "executing_action",
+            message: isDismissAction
+              ? `已点击「${located.clickedLabel || reqActionLabel}」，正在同步状态…`
+              : `已确认「${located.clickedLabel || reqActionLabel}」，正在继续执行任务…`,
+          });
+
+          const loopRes = await runPageStreamingLoop({
+            runtime,
+            page,
+            tripletEmitter,
+            controller,
+            tracker,
+            activeRecord,
+            wakeup,
+            pollIntervalMs,
+            timeoutMs,
+            previousFingerprint,
+            expectChange: true,
+            readSnapshot: async () => {
+              const elapsedMs = Date.now() - loopStartMs;
+              const latestSnap = await readModelTurnSnapshotFromPage(page, {
+                targetMode: "latest",
+                beforeModelCount,
+                isTaskMode: isTaskFollowup,
+                elapsedMs,
+              });
+              if (latestSnap?.found) return latestSnap;
+              return readModelTurnSnapshotFromPage(page, {
+                targetMode: "byTurnIndex",
+                turnIndex: baseTurnIndex,
+                isTaskMode: isTaskFollowup,
+                elapsedMs,
+              });
+            },
+          });
+
+          safeInvalidateConvCache(runtime, cleanCid);
+
+          const donePayload = activeRecord.emitDoneOnce({
+            stopped: loopRes.stopped,
+            turn: loopRes.turn,
+            extra: {
+              cardId: String(cardId || ""),
+              actionLabel: located.clickedLabel || reqActionLabel,
+              appendedNewTurn: loopRes.turnIndex > baseTurnIndex,
+              sourceTurnIndex: baseTurnIndex,
+            },
+          });
+
+          const finalTurn = donePayload?.turn || loopRes.turn;
+          return {
+            ok: true,
+            cid: cleanCid,
+            requestId,
+            cardId: String(cardId || ""),
+            actionLabel: located.clickedLabel || reqActionLabel,
+            stopped: loopRes.stopped,
+            turn: finalTurn,
+          };
+        } finally {
+          activeRecord.startedOnPage = false;
+        }
+      },
+      {
+        signal: controller.signal,
+        userId: String(userId || ""),
+        cid: cleanCid,
+        requestId,
+        timeoutMs,
+        onQueuePosition: createQueuePositionHandler(tripletEmitter),
+      }
+    );
+
+    activeRecord.markSettled(result.turn);
+    return result;
+  } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      safeInvalidateConvCache(runtime, cleanCid);
+      const partialTurn = buildPartialTurnFromTracker(tracker, {
+        turnIndex: activeRecord.turnIndex,
+        latestTurn: activeRecord.latestTurn,
+      });
+      const donePayload = activeRecord.emitDoneOnce({
+        stopped: true,
+        turn: partialTurn,
+        extra: { cardId: String(cardId || ""), actionLabel: reqActionLabel },
+      });
+      activeRecord.markSettled(donePayload?.turn || partialTurn);
+      return {
+        ok: true,
+        cid: cleanCid,
+        requestId,
+        cardId: String(cardId || ""),
+        actionLabel: reqActionLabel,
+        stopped: true,
+        turn: donePayload?.turn || partialTurn,
+      };
+    }
+
+    const normalizedErr = normalizeActionError(err);
+    tripletEmitter.emitEvent("error", {
+      code: normalizedErr.code,
+      status: normalizedErr.status,
+      message: normalizedErr.message,
+    });
+    activeRecord.markSettled(null);
+    throw normalizedErr;
+  } finally {
+    wakeup?.dispose();
+    if (observerHandle) await observerHandle.disconnect().catch(() => {});
+    heartbeat.stop();
+    cleanupLink();
+    state.activeStreams.delete(requestId);
+    if (activeRecord.stopRequested || controller.signal.aborted) {
+      markStoppedRequestId(state, requestId);
+    }
+    try {
+      runtime.clearAbort?.(requestId);
+    } catch {}
+  }
+}
+
+/**
+ * Triggers Google Gemini's native generated-file download card (e.g. ZIP / PDF / Markdown archives
+ * produced by Task / Computer Use turns) and streams the file directly to the caller!
+ * Fast-path optimizations:
+ * 1. Short-lived (90s) per-file resolved Google download URL cache -> instant (<200ms) direct stream!
+ * 2. Reuses any already-open tab on /app/<cid> instead of a cold page.goto() (saves 2-4s)!
+ * 3. Releases the Playwright browser tab & cid lock IMMEDIATELY once the Google download URL is obtained,
+ *    streaming the file body outside the lock with zero tab/queue blocking!
  */
 export async function downloadGeneratedFile(
   runtime,
@@ -6218,24 +6832,115 @@ export async function downloadGeneratedFile(
   const reqTurnIdx = Number.isInteger(Number(turnIndex)) ? Number(turnIndex) : -1;
   const reqFileIdx = Number.isInteger(Number(fileIndex)) && Number(fileIndex) >= 0 ? Number(fileIndex) : 0;
   const reqName = String(filename || "").trim();
+  const slotKey = String(runtime?.slotId || "default");
+  const cacheKey = `${slotKey}|${cleanCid}|${reqTurnIdx}|${reqFileIdx}|${reqName.toLowerCase()}`;
 
   const { controller, cleanup: cleanupLink } = createLinkedController(signal);
+
+  const streamDirectHttpsUrl = async (upstreamDlUrl, suggestedFilename, fallbackMime) => {
+    const cookieHeader = (await runtime.getGoogleCookieHeader?.(upstreamDlUrl).catch(() => "")) || "";
+    const proxyUrl = runtime.getProxyUrl?.() || DEFAULT_LOCAL_PROXY_URL;
+    const upstream = await proxyStreamRequest(
+      upstreamDlUrl,
+      {
+        method: "GET",
+        headers: {
+          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          Referer: "https://gemini.google.com/",
+          Accept: "*/*",
+        },
+        timeoutMs: Math.min(timeoutMs, 45_000),
+        maxRedirects: 5,
+        isAllowedRedirectHost: (h) => isAllowedGoogleHost(h),
+        isSameSiteHost: (a, b) => isSameGoogleSite(a, b),
+        signal: controller.signal,
+      },
+      proxyUrl
+    );
+    try {
+      if (upstream.status < 200 || upstream.status >= 300) {
+        upstream.abort();
+        return { ok: false, status: upstream.status };
+      }
+      const upCt = Array.isArray(upstream.headers["content-type"])
+        ? upstream.headers["content-type"][0]
+        : upstream.headers["content-type"];
+      const resolvedMime =
+        upCt && !/^application\/octet-stream/i.test(String(upCt))
+          ? sanitizeMimeType(upCt, fallbackMime)
+          : fallbackMime;
+      const rawLen = Array.isArray(upstream.headers["content-length"])
+        ? upstream.headers["content-length"][0]
+        : upstream.headers["content-length"];
+      const contentLength = rawLen && /^\d+$/.test(String(rawLen).trim()) ? String(rawLen).trim() : "";
+
+      if (typeof onStreamReady === "function") {
+        await onStreamReady({
+          stream: upstream.stream,
+          filename: suggestedFilename,
+          mimeType: resolvedMime,
+          contentLength,
+          pipeline,
+        });
+      } else {
+        upstream.abort();
+      }
+      return { ok: true, filename: suggestedFilename, mimeType: resolvedMime, zeroDiskDirectStream: true };
+    } finally {
+      upstream.abort();
+    }
+  };
+
   try {
-    return await runInRuntimeQueue(
+    // Fast Path 0: Stream directly from 90s resolved URL cache with ZERO Playwright overhead!
+    pruneGeneratedFileUrlCache();
+    const cachedHit = resolvedGeneratedFileUrlCache.get(cacheKey);
+    if (cachedHit && isAllowedGoogleUrl(cachedHit.url) && Date.now() - cachedHit.at <= RESOLVED_GENERATED_FILE_CACHE_TTL_MS) {
+      const fastRes = await streamDirectHttpsUrl(cachedHit.url, cachedHit.filename, cachedHit.mimeType).catch(() => null);
+      if (fastRes?.ok) {
+        return fastRes;
+      }
+      resolvedGeneratedFileUrlCache.delete(cacheKey);
+    }
+
+    // Acquire browser tab ONLY long enough to trigger download & extract URL (or stream blob:)
+    const resolved = await runInRuntimeQueue(
       runtime,
       async (execRuntime = runtime) => {
         const activeRt = execRuntime || runtime;
         if (controller.signal.aborted) throw createAbortError(controller.signal.reason);
         await activeRt.ensureReady?.();
-        const page = activeRt.page;
+
+        // Fast Path 1: Check if an already-open page in this context is ALREADY parked on /app/<cleanCid>
+        let page = activeRt.page;
+        try {
+          const allPages = typeof activeRt.context?.pages === "function" ? activeRt.context.pages() : [];
+          const warmMatch = allPages.find(
+            (p) => p && !isPageClosed(p) && String(p.url?.() || "").includes(`/app/${cleanCid}`)
+          );
+          if (warmMatch) {
+            const hasChip = await warmMatch
+              .evaluate(() => Boolean(document.querySelector("generated-file")))
+              .catch(() => false);
+            if (hasChip) {
+              page = warmMatch;
+            }
+          }
+        } catch {}
+
         if (!page || isPageClosed(page)) {
           throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
         }
         await navigatePageIfNeeded(page, activeRt, {
           cid: cleanCid,
-          waitSelector: "generated-file, model-response",
+          waitSelector: "generated-file",
           signal: controller.signal,
         });
+
+        // Brief wait if model-response mounted before <generated-file> finished hydrating
+        if (typeof page.waitForSelector === "function") {
+          await page.waitForSelector("generated-file", { timeout: 6000 }).catch(() => {});
+        }
 
         const tagId = `gem-dl-${crypto.randomBytes(6).toString("hex")}`;
         const located = await page.evaluate(
@@ -6271,7 +6976,7 @@ export async function downloadGeneratedFile(
               targetChip.querySelector("button[aria-label*='Download' i], button[aria-label*='下载'], .download-icon-button button, .chip-lr.clickable") ||
               targetChip;
             clickTarget.setAttribute("data-gem-dl-target", tag);
-            clickTarget.scrollIntoView?.({ block: "center" });
+            clickTarget.scrollIntoView?.({ block: "center", behavior: "instant" });
             const nameEl = targetChip.querySelector(".file-name-lr, [class*='file-name']");
             const fallbackName = String(nameEl?.getAttribute("title") || nameEl?.textContent || "").trim();
             return { ok: true, fallbackName };
@@ -6321,68 +7026,21 @@ export async function downloadGeneratedFile(
           "application/octet-stream"
         );
 
-        // Zero-disk fast path: if Google gave an HTTPS download URL, cancel Playwright's local temp file immediately
-        // and stream directly from Google HTTPS through the configured proxy to the client's HTTPS response!
         const upstreamDlUrl = String(download.url?.() || "").trim();
         if (isAllowedGoogleUrl(upstreamDlUrl)) {
-          await download.cancel?.().catch(() => {});
-          await download.delete?.().catch(() => {});
-
-          const cookieHeader = (await runtime.getGoogleCookieHeader?.(upstreamDlUrl).catch(() => "")) || "";
-          const proxyUrl = runtime.getProxyUrl?.() || DEFAULT_LOCAL_PROXY_URL;
-          const upstream = await proxyStreamRequest(
-            upstreamDlUrl,
-            {
-              method: "GET",
-              headers: {
-                ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-                Referer: "https://gemini.google.com/",
-                Accept: "*/*",
-              },
-              timeoutMs: Math.min(timeoutMs, 45_000),
-              maxRedirects: 5,
-              isAllowedRedirectHost: (h) => isAllowedGoogleHost(h),
-              isSameSiteHost: (a, b) => isSameGoogleSite(a, b),
-              signal: controller.signal,
-            },
-            proxyUrl
-          );
-
-          try {
-            if (upstream.status < 200 || upstream.status >= 300) {
-              upstream.abort();
-              if (upstream.status === 401 || upstream.status === 403) {
-                throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
-              }
-              throw createRelayError(502, "UPSTREAM_BUSY", `上游文件流返回状态 ${upstream.status}`);
-            }
-            const upCt = Array.isArray(upstream.headers["content-type"])
-              ? upstream.headers["content-type"][0]
-              : upstream.headers["content-type"];
-            const resolvedMime =
-              upCt && !/^application\/octet-stream/i.test(String(upCt))
-                ? sanitizeMimeType(upCt, mimeType)
-                : mimeType;
-            const rawLen = Array.isArray(upstream.headers["content-length"])
-              ? upstream.headers["content-length"][0]
-              : upstream.headers["content-length"];
-            const contentLength = rawLen && /^\d+$/.test(String(rawLen).trim()) ? String(rawLen).trim() : "";
-
-            if (typeof onStreamReady === "function") {
-              await onStreamReady({
-                stream: upstream.stream,
-                filename: suggestedFilename,
-                mimeType: resolvedMime,
-                contentLength,
-                pipeline,
-              });
-            } else {
-              upstream.abort();
-            }
-          } finally {
-            upstream.abort();
-          }
-          return { ok: true, filename: suggestedFilename, mimeType, zeroDiskDirectStream: true };
+          // Cancel Chromium's duplicate temp file asynchronously without delaying our direct stream!
+          void Promise.resolve(download.cancel?.())
+            .catch(() => {})
+            .then(() => download.delete?.())
+            .catch(() => {});
+          resolvedGeneratedFileUrlCache.set(cacheKey, {
+            url: upstreamDlUrl,
+            filename: suggestedFilename,
+            mimeType,
+            at: Date.now(),
+          });
+          // Return immediately so the browser tab & cid lock are released BEFORE streaming the file body!
+          return { mode: "https", upstreamDlUrl, suggestedFilename, mimeType };
         }
 
         // Fallback path (blob: URLs or local synthetic tests): stream from RAM tmpfs (/dev/shm) and immediately delete
@@ -6415,7 +7073,7 @@ export async function downloadGeneratedFile(
           await download.delete?.().catch(() => {});
         }
 
-        return { ok: true, filename: suggestedFilename, mimeType };
+        return { mode: "blob_done", filename: suggestedFilename, mimeType };
       },
       {
         signal: controller.signal,
@@ -6424,6 +7082,24 @@ export async function downloadGeneratedFile(
         timeoutMs,
       }
     );
+
+    if (resolved?.mode === "https") {
+      const directRes = await streamDirectHttpsUrl(
+        resolved.upstreamDlUrl,
+        resolved.suggestedFilename,
+        resolved.mimeType
+      );
+      if (!directRes?.ok) {
+        resolvedGeneratedFileUrlCache.delete(cacheKey);
+        if (directRes?.status === 401 || directRes?.status === 403) {
+          throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+        }
+        throw createRelayError(502, "UPSTREAM_BUSY", `上游文件流返回状态 ${directRes?.status || 502}`);
+      }
+      return directRes;
+    }
+
+    return { ok: true, filename: resolved?.filename || reqName, mimeType: resolved?.mimeType || "application/octet-stream" };
   } catch (err) {
     throw normalizeActionError(err);
   } finally {

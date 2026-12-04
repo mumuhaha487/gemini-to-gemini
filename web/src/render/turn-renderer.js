@@ -49,10 +49,12 @@ import {
   createRichCardsStrip,
   createResearchPlanCard,
   createActionConfirmationCard,
+  createInteractiveCardsStrip,
   normalizeCitationsList,
   normalizeRichCardItem,
   normalizeResearchPlan,
   normalizeActionConfirmation,
+  normalizeInteractiveCardsList,
 } from "./rich-cards.js";
 
 export const MODIFY_POPOVER_OVERLAY_ID = "gem-turn-modify-popover";
@@ -229,8 +231,15 @@ function normalizeGoalStatusObj(rawStatus) {
   if (!rawStatus || typeof rawStatus !== "object") return null;
   const label = String(rawStatus.label ?? "").trim();
   if (!label) return null;
+  const rawState = String(rawStatus.status ?? "").toLowerCase();
+  const isWaiting =
+    rawState === "waiting" ||
+    rawState === "paused" ||
+    /waiting for your input|waiting for input|waiting for user|needs? your (?:input|permission|confirmation)|等待.*输入|等待.*确认|需要.*确认|已暂停/i.test(
+      label,
+    );
   return {
-    status: String(rawStatus.status ?? "").toLowerCase() === "working" ? "working" : "complete",
+    status: isWaiting ? "waiting" : rawState === "working" ? "working" : "complete",
     label,
   };
 }
@@ -289,6 +298,11 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
     feedbackState: normalizeFeedbackState(src.feedbackState),
     deepResearchPlan: normalizeResearchPlan(src.deepResearchPlan),
     actionConfirmation: normalizeActionConfirmation(src.actionConfirmation),
+    interactiveCards: normalizeInteractiveCardsList(src.interactiveCards),
+    waitingForUser:
+      src.waitingForUser && typeof src.waitingForUser === "object" && src.waitingForUser.active
+        ? { active: true, message: String(src.waitingForUser.message || "Waiting for your input").trim() }
+        : null,
     goalStatus: normalizeGoalStatusObj(src.goalStatus),
     turnActions: {
       canEdit: rawActions.canEdit !== undefined ? Boolean(rawActions.canEdit) : role === "user",
@@ -553,6 +567,22 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
     next.actionConfirmation = normalizeActionConfirmation(
       payload.actionConfirmation ?? payload,
     );
+    return next;
+  }
+
+  if (ev === "interactive_cards") {
+    if (Array.isArray(payload.interactiveCards)) {
+      next.interactiveCards = normalizeInteractiveCardsList(payload.interactiveCards);
+    }
+    if (payload.waitingForUser !== undefined) {
+      next.waitingForUser =
+        payload.waitingForUser && payload.waitingForUser.active
+          ? { active: true, message: String(payload.waitingForUser.message || "Waiting for your input").trim() }
+          : null;
+    }
+    if (payload.goalStatus) {
+      next.goalStatus = normalizeGoalStatusObj(payload.goalStatus);
+    }
     return next;
   }
 
@@ -908,6 +938,16 @@ export function createTurnRenderer(options = {}) {
     }
     try {
       record.researchPlanCard?.destroy?.();
+    } catch {
+      // 忽略清理异常
+    }
+    try {
+      record.actionConfirmationCard?.destroy?.();
+    } catch {
+      // 忽略清理异常
+    }
+    try {
+      record.interactiveCardsStrip?.destroy?.();
     } catch {
       // 忽略清理异常
     }
@@ -1332,6 +1372,60 @@ export function createTurnRenderer(options = {}) {
       dlBtn.innerHTML = Icons.download;
       card.appendChild(dlBtn);
 
+      if (hasUrl) {
+        let downloading = false;
+        card.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          if (downloading) return;
+          downloading = true;
+          card.classList.add("is-downloading");
+          card.setAttribute("aria-busy", "true");
+          dlBtn.innerHTML = Icons.spinnerRing;
+          overlays?.toast?.(`正在准备下载 ${file.filename}…`, { type: "info", duration: 2400 });
+          try {
+            const fetchImpl = typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch;
+            const res = await fetchImpl(file.downloadUrl, {
+              method: "GET",
+              credentials: "same-origin",
+            });
+            if (!res.ok) {
+              let errMsg = `文件下载失败（HTTP ${res.status}）`;
+              try {
+                const errJson = await res.json();
+                if (errJson?.error || errJson?.message) {
+                  errMsg = String(errJson.error || errJson.message);
+                }
+              } catch {}
+              throw new Error(errMsg);
+            }
+            const blob = await res.blob();
+            const blobUrl = (win?.URL || globalThis.URL).createObjectURL(blob);
+            try {
+              const tmpLink = doc.createElement("a");
+              tmpLink.href = blobUrl;
+              tmpLink.download = file.filename || file.name || "download";
+              tmpLink.style.display = "none";
+              doc.body?.appendChild?.(tmpLink);
+              tmpLink.click();
+              tmpLink.remove?.();
+            } finally {
+              setTimeout(() => {
+                try {
+                  (win?.URL || globalThis.URL).revokeObjectURL(blobUrl);
+                } catch {}
+              }, 8000);
+            }
+          } catch (err) {
+            overlays?.toast?.(String(err?.message || "文件下载失败，请重试"), { type: "error" });
+          } finally {
+            downloading = false;
+            card.classList.remove("is-downloading");
+            card.removeAttribute("aria-busy");
+            dlBtn.innerHTML = Icons.download;
+          }
+        });
+      }
+
       wrap.appendChild(card);
     }
     return wrap;
@@ -1570,6 +1664,25 @@ export function createTurnRenderer(options = {}) {
       }
     }
 
+    // 4.6 通用交互确认 / 扩展授权（如 Google Drive Connect / No thanks）/ 对话框透传卡片
+    const extraInteractiveCards = (Array.isArray(turn.interactiveCards) ? turn.interactiveCards : []).filter(
+      (c) => !(turn.actionConfirmation && c?.isRemyConfirm),
+    );
+    if (extraInteractiveCards.length > 0) {
+      const icStrip = createInteractiveCardsStrip({
+        cards: extraInteractiveCards,
+        disabled: Boolean(activeTurnMutation),
+        doc,
+        onTriggerAction: (actionPayload) => {
+          triggerInteractiveAction(turnIdx, actionPayload);
+        },
+      });
+      record.interactiveCardsStrip = icStrip;
+      if (icStrip.element) {
+        bodyCol.appendChild(icStrip.element);
+      }
+    }
+
     // 5. M08 自适应多媒体画廊（图片/视频/音频）
     if (turn.media.length > 0) {
       const gallery = createMediaGallery({
@@ -1665,13 +1778,19 @@ export function createTurnRenderer(options = {}) {
       bodyCol.appendChild(record.citationsDrawer.element);
     }
 
-    // 8.5 任务完成态徽标（1:1 复刻官网 remy-goal-status-footer：[🔵✓] Complete）
+    // 8.5 任务完成/等待输入态徽标（1:1 复刻官网 remy-goal-status-footer：[🔵✓] Complete / [🔵⏸] Waiting for your input）
     if (turn.goalStatus) {
       const goalEl = doc.createElement("div");
       goalEl.className = "gem-goal-status-footer";
       const gIcon = doc.createElement("span");
-      gIcon.className = "gem-goal-status-icon";
-      gIcon.innerHTML = Icons.checkCircleFilled;
+      const gStatus = String(turn.goalStatus.status || "complete").toLowerCase();
+      gIcon.className = `gem-goal-status-icon${gStatus === "waiting" ? " is-waiting" : gStatus === "working" ? " is-working" : ""}`;
+      gIcon.innerHTML =
+        gStatus === "waiting"
+          ? Icons.pauseCircleFilled
+          : gStatus === "working"
+            ? Icons.spinnerRing
+            : Icons.checkCircleFilled;
       const gText = doc.createElement("span");
       gText.className = "gem-goal-status-text";
       gText.textContent = turn.goalStatus.label;
@@ -1689,6 +1808,7 @@ export function createTurnRenderer(options = {}) {
         turn.richCards.length > 0 ||
         turn.deepResearchPlan ||
         turn.actionConfirmation ||
+        (Array.isArray(turn.interactiveCards) && turn.interactiveCards.length > 0) ||
         turn.goalStatus ||
         String(turn.thinking?.text || "").trim() ||
         (Array.isArray(turn.thinking?.steps) && turn.thinking.steps.length > 0)
@@ -2620,6 +2740,8 @@ export function createTurnRenderer(options = {}) {
         onEvent: (frame) => {
           if (epochAtStart !== conversationEpoch || destroyed) return;
           if (!frame || frame.event === "error") return;
+          // Avoid overwriting original turn before onDoneCustom handles appendedNewTurn!
+          if (frame.event === "done" && typeof onDoneCustom === "function") return;
           const arrIdx = resolveTurnArrayIndex(targetTurnIndex);
           if (arrIdx < 0) return;
           turns[arrIdx] = applyTurnSseDelta(turns[arrIdx], frame.event, frame.data);
@@ -3222,6 +3344,90 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
+   * 通用交互确认 / 扩展授权 / 对话框按钮透传点击（如 Google Drive「Connect」/「No thanks」、澄清选项、权限审批等）。
+   */
+  async function triggerInteractiveAction(turnIndex, actionPayload = {}) {
+    if (destroyed || activeTurnMutation || typeof api?.triggerInteractiveCardAction !== "function") {
+      return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_BUSY") };
+    }
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0 || turns[arrIdx].role !== "model") {
+      return { ok: false, rolledBack: false, error: new Error("MODEL_TURN_NOT_FOUND") };
+    }
+    const snapshot = cloneTurnsSnapshot(turns);
+    const targetIdx = turns[arrIdx].turnIndex;
+    const cardId = String(actionPayload.cardId ?? "").trim();
+    const cardTitle = String(actionPayload.cardTitle ?? "").trim();
+    const actionLabel = String(actionPayload.actionLabel ?? "").trim();
+    const actionIndex = Number.isInteger(Number(actionPayload.actionIndex)) ? Number(actionPayload.actionIndex) : -1;
+    const inputValues = actionPayload.inputValues && typeof actionPayload.inputValues === "object" ? actionPayload.inputValues : null;
+
+    return runTurnSseMutation({
+      kind: "interactive_action",
+      targetTurnIndex: targetIdx,
+      snapshot,
+      changeReason: "interactive_action",
+      prepareOptimisticTurns: () => {
+        if (Array.isArray(turns[arrIdx].interactiveCards)) {
+          turns[arrIdx].interactiveCards = turns[arrIdx].interactiveCards.map((c) =>
+            (!cardId || c.cardId === cardId)
+              ? { ...c, status: "executing", selectedLabel: actionLabel }
+              : c,
+          );
+        }
+        turns[arrIdx].isStreaming = true;
+      },
+      onDoneCustom: (doneData) => {
+        const curIdx = resolveTurnArrayIndex(targetIdx);
+        if (doneData?.appendedNewTurn && doneData?.turn) {
+          if (curIdx >= 0) {
+            turns[curIdx].isStreaming = false;
+            turns[curIdx].thinking.isThinking = false;
+            turns[curIdx].waitingForUser = null;
+            if (Array.isArray(turns[curIdx].interactiveCards)) {
+              turns[curIdx].interactiveCards = turns[curIdx].interactiveCards.map((c) =>
+                (!cardId || c.cardId === cardId)
+                  ? { ...c, status: "resolved", selectedLabel: actionLabel }
+                  : c,
+              );
+            }
+          }
+          const nextTurnIdx =
+            turns.length > 0 ? Math.max(...turns.map((t) => t.turnIndex)) + 1 : 0;
+          const appended = cloneTurnSnapshot(
+            {
+              ...doneData.turn,
+              turnIndex: nextTurnIdx,
+            },
+            nextTurnIdx,
+          );
+          appended.isStreaming = false;
+          appended.thinking.isThinking = false;
+          turns.push(appended);
+          return;
+        }
+        if (curIdx >= 0) {
+          turns[curIdx] = applyTurnSseDelta(turns[curIdx], "done", doneData || {});
+          if (Array.isArray(turns[curIdx].interactiveCards)) {
+            turns[curIdx].interactiveCards = turns[curIdx].interactiveCards.map((c) =>
+              c.status === "executing"
+                ? { ...c, status: "resolved", selectedLabel: actionLabel }
+                : c,
+            );
+          }
+        }
+      },
+      invokeApi: (requestId, streamOpts) =>
+        api.triggerInteractiveCardAction(
+          currentCid,
+          targetIdx,
+          { requestId, cardId, cardTitle, actionIndex, actionLabel, inputValues },
+          streamOpts,
+        ),
+    });
+  }
+
+  /**
    * 唤起 Canvas 芯片：严格仅经由构造注入回调 onOpenCanvas 解耦触发，严禁直接 import M10。
    */
   function openCanvasChip(turnIndex, canvasId) {
@@ -3317,6 +3523,8 @@ export function createTurnRenderer(options = {}) {
     executeShare,
     approveResearch,
     confirmAction,
+    triggerInteractiveAction,
+    abortActiveMutation: abortActiveTurnMutation,
     openCanvasChip,
     destroy,
   };

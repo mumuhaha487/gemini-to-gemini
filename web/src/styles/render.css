@@ -2207,3 +2207,207 @@ html.dark .gem-citation-card.is-highlighted {
     padding: 0 7px;
   }
 }
+
+/* ==================== 通用交互确认 / 扩展授权透传卡片（贴合官网卡片风格） ==================== */
+.gem-interactive-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 12px 0;
+  max-width: 520px;
+}
+
+.gem-interactive-card {
+  background: var(--surface-container, #f0f4f9);
+  border: 1px solid var(--outline-low, rgba(0, 0, 0, 0.06));
+  border-radius: 20px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+html.dark .gem-interactive-card {
+  background: #282a2c;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.gem-interactive-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gem-interactive-card-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.gem-interactive-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--on-surface, #1f1f1f);
+  line-height: 1.4;
+}
+
+html.dark .gem-interactive-card-title {
+  color: #e3e3e3;
+}
+
+.gem-interactive-card-body {
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--on-surface-variant, #444746);
+  word-break: break-word;
+}
+
+html.dark .gem-interactive-card-body {
+  color: #c4c7c5;
+}
+
+.gem-interactive-card-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.gem-interactive-card-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.04);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+html.dark .gem-interactive-card-code {
+  background: rgba(255, 255, 255, 0.06);
+  color: #e3e3e3;
+}
+
+.gem-interactive-card-inputs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gem-interactive-card-input-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--on-surface, #1f1f1f);
+}
+
+html.dark .gem-interactive-card-input-row {
+  color: #e3e3e3;
+}
+
+.gem-interactive-card-input {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid var(--outline-low, rgba(0, 0, 0, 0.16));
+  background: var(--surface-bright, #ffffff);
+  color: inherit;
+  padding: 8px 10px;
+  font-size: 13.5px;
+  outline: none;
+}
+
+html.dark .gem-interactive-card-input {
+  background: #1e1f20;
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.gem-interactive-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.gem-interactive-card-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 20px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  border: none;
+  transition: background 0.16s ease, opacity 0.16s ease;
+}
+
+.gem-interactive-card-btn.is-secondary {
+  background: transparent;
+  color: var(--on-surface, #1f1f1f);
+}
+
+.gem-interactive-card-btn.is-secondary:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.06);
+}
+
+html.dark .gem-interactive-card-btn.is-secondary {
+  color: #e3e3e3;
+}
+
+html.dark .gem-interactive-card-btn.is-secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.gem-interactive-card-btn.is-primary {
+  background: #ffffff;
+  color: #1f1f1f;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.gem-interactive-card-btn.is-primary:hover:not(:disabled) {
+  background: #e8edf5;
+}
+
+html.dark .gem-interactive-card-btn.is-primary {
+  background: #333537;
+  color: #e3e3e3;
+}
+
+html.dark .gem-interactive-card-btn.is-primary:hover:not(:disabled) {
+  background: #424548;
+}
+
+.gem-interactive-card-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.gem-btn-inline-spin {
+  display: inline-flex;
+  align-items: center;
+  width: 15px;
+  height: 15px;
+}
+
+.gem-generated-file-card.is-downloading {
+  opacity: 0.78;
+  pointer-events: none;
+}
+
+.gem-goal-status-icon.is-waiting {
+  color: #1a73e8;
+}
+
+html.dark .gem-goal-status-icon.is-waiting {
+  color: #8ab4f8;
+}

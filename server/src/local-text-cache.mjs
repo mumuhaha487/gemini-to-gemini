@@ -37,6 +37,23 @@ function stripDataUrl(val) {
   return s;
 }
 
+function normalizeModelId(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  if (s === "auto" || s.includes("auto")) return "auto";
+  if (s === "hydrogen" || s.includes("hydrogen")) return "hydrogen";
+  if (s === "neon" || s.includes("neon")) return "neon";
+  if (s === "carbon" || s.includes("carbon")) return "carbon";
+  return s.slice(0, 40);
+}
+
+function normalizeModeId(raw, hasComputerUse = false) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "task" || s === "computer" || s === "agent") return "task";
+  if (s === "chat") return "chat";
+  return hasComputerUse ? "task" : "";
+}
+
 export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
   if (!Array.isArray(turns)) return { turns: [], hasMedia: false };
   let hasMedia = false;
@@ -58,6 +75,9 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
         size: Number.isFinite(Number(m?.size)) ? Number(m.size) : null,
         width: Number.isFinite(Number(m?.width)) ? Number(m.width) : null,
         height: Number.isFinite(Number(m?.height)) ? Number(m.height) : null,
+        ...(m?.aspectRatio ? { aspectRatio: String(m.aspectRatio) } : {}),
+        ...(Number.isFinite(Number(m?.durationSec)) ? { durationSec: Number(m.durationSec) } : {}),
+        ...(stripDataUrl(m?.posterUrl) ? { posterUrl: stripDataUrl(m.posterUrl) } : {}),
         prompt: String(m?.prompt || ""),
         alt: String(m?.alt || ""),
         ...(safeUpstream ? { _upstreamUrl: safeUpstream } : {}),
@@ -82,15 +102,22 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
     });
 
     const rawFiles = Array.isArray(t?.generatedFiles) ? t.generatedFiles : [];
-    const generatedFiles = rawFiles.map((f) => ({
-      id: String(f?.id || ""),
-      name: String(f?.name || f?.label || "file"),
-      label: String(f?.label || f?.name || "file"),
-      sizeLabel: String(f?.sizeLabel || ""),
-      mimeType: String(f?.mimeType || "application/octet-stream"),
-      kind: String(f?.kind || "file"),
-      downloadHref: stripDataUrl(f?.downloadHref || ""),
-    }));
+    const generatedFiles = rawFiles.map((f, fIdx) => {
+      const safeFileIndex = Number.isInteger(f?.fileIndex) ? f.fileIndex : fIdx;
+      const safeName = String(f?.name || f?.filename || f?.label || "file");
+      const safeFilename = String(f?.filename || f?.name || f?.label || "file");
+      const safeDownloadUrl = stripDataUrl(f?.downloadUrl || f?.downloadHref || "");
+      return {
+        fileId: String(f?.fileId || f?.id || `gf_${safeFileIndex}`),
+        fileIndex: safeFileIndex,
+        name: safeName,
+        filename: safeFilename,
+        fileType: String(f?.fileType || f?.kind || "").toUpperCase() || "FILE",
+        mimeType: String(f?.mimeType || "application/octet-stream"),
+        downloadUrl: safeDownloadUrl,
+        ...(f?.sizeLabel ? { sizeLabel: String(f.sizeLabel) } : {}),
+      };
+    });
 
     const rawCanvases = Array.isArray(t?.canvases) ? t.canvases : [];
     const canvases = rawCanvases.map((c) => {
@@ -141,6 +168,8 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
       feedbackState: String(t?.feedbackState || "none"),
       deepResearchPlan: t?.deepResearchPlan || null,
       actionConfirmation: t?.actionConfirmation || null,
+      interactiveCards: Array.isArray(t?.interactiveCards) ? t.interactiveCards : [],
+      waitingForUser: t?.waitingForUser && typeof t.waitingForUser === "object" ? t.waitingForUser : null,
       goalStatus: t?.goalStatus || null,
       turnActions: t?.turnActions || {
         canEdit: role === "user",
@@ -339,6 +368,8 @@ export class LocalTextCacheStore {
         id: normalizeCid(it?.cid || it?.id),
         title: resolveItemTitle(it),
         pinned: Boolean(it?.pinned),
+        isGenerating: Boolean(it?.isGenerating),
+        hasTask: Boolean(it?.hasTask),
         updatedAt: it?.updatedAt ?? null,
         url: String(it?.url || ""),
         isTemp: false,
@@ -348,6 +379,8 @@ export class LocalTextCacheStore {
         id: normalizeCid(it?.cid || it?.id),
         title: resolveItemTitle(it),
         pinned: true,
+        isGenerating: Boolean(it?.isGenerating),
+        hasTask: Boolean(it?.hasTask),
         updatedAt: it?.updatedAt ?? null,
         url: String(it?.url || ""),
         isTemp: false,
@@ -369,13 +402,15 @@ export class LocalTextCacheStore {
     }
   }
 
-  upsertPendingConversation(slotId, cid, { userId = "", prompt = "", title = "", mode = "chat" } = {}) {
+  upsertPendingConversation(slotId, cid, { userId = "", prompt = "", title = "", mode = "chat", model = "" } = {}) {
     if (!this.enabled) return false;
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid) return false;
     try {
       const now = this.nowFn();
+      const normModel = normalizeModelId(model);
+      const normMode = normalizeModeId(mode, mode === "task") || "chat";
       const provisional = !isGenericConversationTitle(title)
         ? String(title).trim().slice(0, 200)
         : deriveProvisionalTitleFromPrompt(prompt);
@@ -421,6 +456,8 @@ export class LocalTextCacheStore {
           feedbackState: "none",
           deepResearchPlan: null,
           actionConfirmation: null,
+          interactiveCards: [],
+          waitingForUser: null,
           goalStatus: null,
           turnActions: { canEdit: true, canRedo: false, canModify: false, canShare: false, canListen: false },
         };
@@ -428,7 +465,22 @@ export class LocalTextCacheStore {
           userId,
           title: bestTitle,
           turns: [userTurn],
-          taskMeta: mode === "task" ? { hasComputerUse: true, planStatusText: "Getting started", pendingConfirmation: false } : {},
+          model: normModel,
+          mode: normMode,
+          taskMeta: normMode === "task" ? { hasComputerUse: true, planStatusText: "Getting started", pendingConfirmation: false } : {},
+        });
+      } else if (normModel || normMode === "task") {
+        // Persist updated model/mode onto existing conversation record without losing turns
+        this.saveConversationText(sid, normCid, {
+          userId: userId || existingText.userId,
+          title: bestTitle,
+          turns: existingText.turns,
+          model: normModel || existingText.taskMeta?.model || "",
+          mode: normMode === "task" ? "task" : existingText.taskMeta?.mode || normMode,
+          taskMeta: {
+            ...(existingText.taskMeta || {}),
+            ...(normMode === "task" ? { hasComputerUse: true } : {}),
+          },
         });
       }
       return true;
@@ -475,27 +527,30 @@ export class LocalTextCacheStore {
   saveConversationText(
     slotId,
     cid,
-    { userId = "", title = "", turns = [], taskMeta = null, mediaUrlMap = null } = {}
+    { userId = "", title = "", turns = [], taskMeta = null, model = "", mode = "", mediaUrlMap = null } = {}
   ) {
     if (!this.enabled) return false;
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid) return false;
     try {
+      const existingRec = this.getRawConversationRecord(sid, normCid);
       const { turns: safeTurns, hasMedia } = sanitizeTurnsForLocalTextCache(turns, mediaUrlMap);
       const turnsJson = JSON.stringify(safeTurns);
       if (Buffer.byteLength(turnsJson, "utf8") > MAX_CACHED_TEXT_BYTES) {
         return false;
       }
-      const taskMetaJson = JSON.stringify(
-        taskMeta && typeof taskMeta === "object"
-          ? {
-              hasComputerUse: Boolean(taskMeta.hasComputerUse),
-              planStatusText: String(taskMeta.planStatusText || ""),
-              pendingConfirmation: Boolean(taskMeta.pendingConfirmation),
-            }
-          : {}
-      );
+      const hasComputerUse = Boolean(taskMeta?.hasComputerUse);
+      const resolvedModel = normalizeModelId(model || taskMeta?.model || existingRec?.taskMeta?.model || "");
+      const resolvedMode = normalizeModeId(mode || taskMeta?.mode || existingRec?.taskMeta?.mode || "", hasComputerUse);
+      const taskMetaObj = {
+        hasComputerUse,
+        planStatusText: String(taskMeta?.planStatusText || ""),
+        pendingConfirmation: Boolean(taskMeta?.pendingConfirmation),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(resolvedMode ? { mode: resolvedMode } : {}),
+      };
+      const taskMetaJson = JSON.stringify(taskMetaObj);
       const now = this.nowFn();
       const safeTitle = String(title || "").trim().slice(0, 200);
       const safeUid = String(userId || "").trim();
@@ -519,13 +574,61 @@ export class LocalTextCacheStore {
     }
   }
 
-  appendChatTurnText(slotId, cid, { userId = "", prompt = "", modelTurn = null, title = "", mediaUrlMap = null } = {}) {
+  markConversationStopped(slotId, cid) {
+    if (!this.enabled) return false;
+    const sid = String(slotId ?? "").trim();
+    const normCid = normalizeCid(cid);
+    if (!sid || !normCid) return false;
+    try {
+      let updatedAny = false;
+      const rec = this.getRawConversationRecord(sid, normCid);
+      if (rec) {
+        const prevMeta = rec.taskMeta && typeof rec.taskMeta === "object" ? rec.taskMeta : {};
+        const nextMeta = {
+          ...prevMeta,
+          planStatusText: /complete|done|已完成|完成/i.test(String(prevMeta.planStatusText || ""))
+            ? prevMeta.planStatusText
+            : "",
+          pendingConfirmation: false,
+        };
+        this.db
+          .prepare("UPDATE cached_conversation_texts SET task_meta_json = ?, updated_at = ? WHERE slot_id = ? AND cid = ?")
+          .run(JSON.stringify(nextMeta), this.nowFn(), sid, normCid);
+        updatedAny = true;
+      }
+      const list = this.getConversationList(sid);
+      if (list) {
+        const clearGen = (arr) =>
+          (Array.isArray(arr) ? arr : []).map((it) =>
+            normalizeCid(it?.cid || it?.id) === normCid ? { ...it, isGenerating: false } : it
+          );
+        this.saveConversationList(sid, {
+          items: clearGen(list.items),
+          pinnedItems: clearGen(list.pinnedItems),
+        });
+        updatedAny = true;
+      }
+      return updatedAny;
+    } catch {
+      return false;
+    }
+  }
+
+  appendChatTurnText(
+    slotId,
+    cid,
+    { userId = "", prompt = "", modelTurn = null, title = "", model = "", mode = "", stopped = false, isContinuation = false, mediaUrlMap = null } = {}
+  ) {
     if (!this.enabled) return false;
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid || !modelTurn) return false;
     try {
       const existing = this.getRawConversationRecord(sid, normCid);
+      // Do not truncate older uncached conversations by overwriting with only the latest turn!
+      if (isContinuation && (!existing || !Array.isArray(existing.turns) || existing.turns.length === 0)) {
+        return false;
+      }
       let prevTurns = Array.isArray(existing?.turns) ? [...existing.turns] : [];
       // If upsertPendingConversation already saved the pending user prompt turn at the tail, avoid duplicating it
       const lastPrev = prevTurns.length > 0 ? prevTurns[prevTurns.length - 1] : null;
@@ -548,6 +651,8 @@ export class LocalTextCacheStore {
         feedbackState: "none",
         deepResearchPlan: null,
         actionConfirmation: null,
+        interactiveCards: [],
+        waitingForUser: null,
         goalStatus: null,
         turnActions: { canEdit: true, canRedo: false, canModify: false, canShare: false, canListen: false },
       };
@@ -558,11 +663,33 @@ export class LocalTextCacheStore {
       };
       const merged = [...prevTurns, userTurn, normalizedModel];
       const hasTaskSteps = Array.isArray(normalizedModel?.thinking?.steps) && normalizedModel.thinking.steps.length > 0;
-      const nextTaskMeta = existing?.taskMeta?.hasComputerUse
-        ? { ...existing.taskMeta, planStatusText: normalizedModel?.goalStatus?.label || "Complete" }
-        : hasTaskSteps
-          ? { hasComputerUse: true, planStatusText: normalizedModel?.goalStatus?.label || "Complete", pendingConfirmation: false }
-          : {};
+      const hasPendingCard =
+        normalizedModel?.actionConfirmation?.status === "pending" ||
+        (Array.isArray(normalizedModel?.interactiveCards) && normalizedModel.interactiveCards.some((c) => c?.status === "pending")) ||
+        Boolean(normalizedModel?.waitingForUser?.active);
+      const isTask = Boolean(mode === "task" || existing?.taskMeta?.hasComputerUse || hasTaskSteps || hasPendingCard);
+      const resolvedModel = normalizeModelId(model || existing?.taskMeta?.model || "");
+      const resolvedMode = normalizeModeId(mode || existing?.taskMeta?.mode || "", isTask) || (isTask ? "task" : "chat");
+      const nextPlanLabel = stopped
+        ? ""
+        : hasPendingCard
+          ? normalizedModel?.waitingForUser?.message || normalizedModel?.goalStatus?.label || "Waiting for your input"
+          : normalizedModel?.goalStatus?.label || (isTask ? "Complete" : "");
+      const nextTaskMeta = isTask
+        ? {
+            hasComputerUse: true,
+            planStatusText: nextPlanLabel,
+            pendingConfirmation: hasPendingCard && !stopped,
+            ...(resolvedModel ? { model: resolvedModel } : {}),
+            mode: resolvedMode,
+          }
+        : {
+            hasComputerUse: false,
+            planStatusText: "",
+            pendingConfirmation: false,
+            ...(resolvedModel ? { model: resolvedModel } : {}),
+            mode: resolvedMode,
+          };
       const resolvedTitle = !isGenericConversationTitle(title)
         ? String(title).trim().slice(0, 200)
         : !isGenericConversationTitle(existing?.title)
@@ -573,6 +700,8 @@ export class LocalTextCacheStore {
         title: resolvedTitle,
         turns: merged,
         taskMeta: nextTaskMeta,
+        model: resolvedModel,
+        mode: resolvedMode,
         mediaUrlMap,
       });
       // Ensure the conversation immediately exists at the top of cached_conversation_lists with a non-Untitled title
@@ -656,6 +785,8 @@ export class LocalTextCacheStore {
         ? rec.title
         : listTitle || rec.title || "Gemini";
 
+    const cachedModel = normalizeModelId(rec.taskMeta?.model || "");
+    const cachedMode = normalizeModeId(rec.taskMeta?.mode || "", Boolean(rec.taskMeta?.hasComputerUse));
     return {
       cid: rec.cid,
       slotId: rec.slotId,
@@ -663,10 +794,14 @@ export class LocalTextCacheStore {
       pinned,
       isTemporary: false,
       isUpstreamGenerating: false,
+      ...(cachedModel ? { model: cachedModel } : {}),
+      ...(cachedMode ? { mode: cachedMode } : {}),
       taskMeta: {
         hasComputerUse: Boolean(rec.taskMeta?.hasComputerUse),
         planStatusText: String(rec.taskMeta?.planStatusText || ""),
         pendingConfirmation: Boolean(rec.taskMeta?.pendingConfirmation),
+        ...(cachedModel ? { model: cachedModel } : {}),
+        ...(cachedMode ? { mode: cachedMode } : {}),
       },
       turns,
       hasMedia: Boolean(rec.hasMedia),
@@ -732,6 +867,19 @@ export class LocalTextCacheStore {
         restItems.unshift({ ...target, pinned: false });
       }
       this.saveConversationList(sid, { items: restItems, pinnedItems: restPinned });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  invalidateConversationText(slotId, cid) {
+    if (!this.enabled) return false;
+    const sid = String(slotId ?? "").trim();
+    const normCid = normalizeCid(cid);
+    if (!sid || !normCid) return false;
+    try {
+      this.db.prepare("DELETE FROM cached_conversation_texts WHERE slot_id = ? AND cid = ?").run(sid, normCid);
       return true;
     } catch {
       return false;

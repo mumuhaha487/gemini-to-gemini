@@ -293,6 +293,7 @@ export function createTaskPanel(options = {}) {
   let renderedHasReconnectBar = false;
   let renderedHasStreamError = false;
   let destroyed = false;
+  let unsubscribeStore = null;
 
   let isOpen = false;
   let activeCid = "";
@@ -1548,6 +1549,20 @@ export function createTaskPanel(options = {}) {
   function mount(nextContainer, nextSplitContainer = splitContainerEl) {
     containerEl = nextContainer ?? null;
     splitContainerEl = nextSplitContainer ?? null;
+    if (!unsubscribeStore && typeof store?.subscribe === "function") {
+      unsubscribeStore = store.subscribe((nextState) => {
+        if (destroyed || !isOpen) return;
+        const storePaused = Boolean(nextState?.taskPanelState?.paused);
+        if (storePaused !== localPaused) {
+          localPaused = storePaused;
+          if (localPaused) {
+            statusText = TASK_EXTENDED_COPY.taskPaused;
+          }
+          render();
+          notifyStateChange();
+        }
+      });
+    }
     syncSplitContainerClass();
     render();
   }
@@ -1615,6 +1630,10 @@ export function createTaskPanel(options = {}) {
     if (destroyed) return;
     destroyed = true;
     unregisterLifecycleHooks?.();
+    if (typeof unsubscribeStore === "function") {
+      unsubscribeStore();
+      unsubscribeStore = null;
+    }
     if (win && typeof win.removeEventListener === "function") {
       win.removeEventListener("pagehide", onPageHide);
       win.removeEventListener("hashchange", onRouteNavigation);

@@ -27,6 +27,7 @@ export const ACTION_CONFIRMATION_STATUSES = Object.freeze([
   "executing",
   "allowed",
   "denied",
+  "resolved",
 ]);
 
 const YOUTUBE_PLAY_ICON_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7Z"/></svg>`;
@@ -188,37 +189,103 @@ export function normalizeActionConfirmation(raw) {
   const status = ACTION_CONFIRMATION_STATUSES.includes(rawStatus)
     ? rawStatus
     : "pending";
-  const heading = String(raw.heading ?? "Run Command").trim() || "Run Command";
+  const rawHeading = raw.heading ?? raw.title;
+  const rawWarning = raw.warning ?? raw.warningText;
+  const rawFootnote = raw.footnote ?? raw.disclaimerText;
+  const heading = String(rawHeading ?? "Run Command").trim() || "Run Command";
   const warning = String(
-    raw.warning ?? "This action has been flagged as potentially unsafe.",
+    rawWarning ?? "This action has been flagged as potentially unsafe.",
   ).trim();
   const summary = String(raw.summary ?? "").trim();
   const command = String(raw.command ?? "").trim();
   const footnote = String(
-    raw.footnote ?? "Review actions and info you may consider sensitive.",
+    rawFootnote ?? "Review actions and info you may consider sensitive.",
   ).trim();
   const rawRisksUrl = String(raw.risksUrl ?? "").trim();
   const risksUrl = isSafeHref(rawRisksUrl)
     ? rawRisksUrl
     : "https://support.google.com/gemini";
+  const risksLabel = String(raw.risksLabel ?? "Review risks").trim() || "Review risks";
   const allowLabel = String(raw.allowLabel ?? "Allow").trim() || "Allow";
   const denyLabel = String(raw.denyLabel ?? "Don't allow").trim() || "Don't allow";
 
-  if (!summary && !command && !raw.heading && !raw.warning) {
+  if (!summary && !command && !rawHeading && !rawWarning) {
     return null;
   }
 
   return {
     status,
     heading,
+    title: heading,
     warning,
+    warningText: warning,
     summary,
     command,
     footnote,
+    disclaimerText: footnote,
     risksUrl,
+    risksLabel,
     allowLabel,
     denyLabel,
   };
+}
+
+export function normalizeInteractiveCardsList(rawCards) {
+  if (!Array.isArray(rawCards) || rawCards.length === 0) return [];
+  const out = [];
+  for (let i = 0; i < rawCards.length; i += 1) {
+    const c = rawCards[i];
+    if (!c || typeof c !== "object") continue;
+    const actions = (Array.isArray(c.actions) ? c.actions : [])
+      .map((a, idx) => {
+        const label = String(a?.label ?? "").trim();
+        if (!label) return null;
+        return {
+          actionId: String(a?.actionId || `act_${idx}`),
+          index: Number.isInteger(a?.index) ? a.index : idx,
+          label,
+          ariaLabel: String(a?.ariaLabel || "").trim(),
+          variant: String(a?.variant || "").toLowerCase() === "primary" ? "primary" : "secondary",
+          role: String(a?.role || "option").toLowerCase(),
+          disabled: Boolean(a?.disabled),
+        };
+      })
+      .filter(Boolean);
+    const inputs = (Array.isArray(c.inputs) ? c.inputs : []).map((inp, idx) => ({
+      index: Number.isInteger(inp?.index) ? inp.index : idx,
+      type: String(inp?.type || "text").toLowerCase(),
+      name: String(inp?.name || "").trim(),
+      label: String(inp?.label || "").trim(),
+      placeholder: String(inp?.placeholder || "").trim(),
+      value: String(inp?.value || "").trim(),
+      checked: Boolean(inp?.checked),
+    }));
+    if (actions.length === 0 && inputs.length === 0) continue;
+    const links = (Array.isArray(c.links) ? c.links : [])
+      .filter((l) => l && isSafeHref(String(l.url || "")))
+      .map((l) => ({ label: String(l.label || "Learn more").trim(), url: String(l.url).trim() }));
+    const rawStatus = String(c.status || "pending").trim().toLowerCase();
+    const status = ["pending", "executing", "resolved"].includes(rawStatus)
+      ? rawStatus
+      : actions.some((a) => !a.disabled)
+        ? "pending"
+        : "resolved";
+    out.push({
+      cardId: String(c.cardId || `ic_${i}`),
+      kind: String(c.kind || "confirmation").trim().toLowerCase(),
+      status,
+      title: String(c.title || "需要确认").trim(),
+      body: String(c.body || "").trim(),
+      codeBlock: String(c.codeBlock || "").trim(),
+      iconUrl: isSafeHref(String(c.iconUrl || "")) ? String(c.iconUrl).trim() : "",
+      links,
+      actions,
+      inputs,
+      isRemyConfirm: Boolean(c.isRemyConfirm),
+      selectedLabel: String(c.selectedLabel || "").trim(),
+    });
+  }
+  return out;
 }
 
 function setSvgIcon(el, svgMarkup) {
@@ -1138,7 +1205,7 @@ export function createActionConfirmationCard({
         linkEl.setAttribute("href", current.risksUrl);
         linkEl.setAttribute("target", "_blank");
         linkEl.setAttribute("rel", "noopener noreferrer");
-        linkEl.textContent = "Review risks";
+        linkEl.textContent = current.risksLabel || "Review risks";
         footEl.appendChild(linkEl);
       }
       rootEl.appendChild(footEl);
@@ -1179,7 +1246,11 @@ export function createActionConfirmationCard({
       const statusEl = doc.createElement("div");
       statusEl.className = `gem-confirm-resolved is-${current.status}`;
       statusEl.textContent =
-        current.status === "allowed" ? current.allowLabel : current.denyLabel;
+        current.status === "allowed"
+          ? current.allowLabel
+          : current.status === "denied"
+            ? current.denyLabel
+            : "已处理";
       rootEl.appendChild(statusEl);
     }
   }
@@ -1206,6 +1277,201 @@ export function createActionConfirmationCard({
   return {
     element: rootEl,
     updateConfirmation,
+    setBusy,
+    destroy,
+  };
+}
+
+/**
+ * 通用交互确认 / 扩展授权 / 对话框透传卡片组件（1:1 贴合官网 Google Drive Connect / No thanks 等卡片风格）。
+ */
+export function createInteractiveCardsStrip({
+  cards = [],
+  disabled = false,
+  doc = globalThis.document ?? null,
+  onTriggerAction = null,
+} = {}) {
+  let currentCards = normalizeInteractiveCardsList(cards);
+  let isBusy = Boolean(disabled);
+  let destroyed = false;
+
+  const rootEl = doc && typeof doc.createElement === "function" ? doc.createElement("div") : null;
+  if (rootEl) {
+    rootEl.className = "gem-interactive-cards-list";
+  }
+
+  function render() {
+    if (!rootEl || destroyed) return;
+    clearChildren(rootEl);
+    if (!currentCards.length) {
+      rootEl.hidden = true;
+      return;
+    }
+    rootEl.hidden = false;
+
+    for (const card of currentCards) {
+      const sec = doc.createElement("section");
+      sec.className = "gem-interactive-card";
+      sec.setAttribute("data-interactive-card-id", card.cardId);
+      sec.setAttribute("data-interactive-kind", card.kind);
+      sec.setAttribute("data-interactive-status", card.status);
+
+      const header = doc.createElement("div");
+      header.className = "gem-interactive-card-head";
+      if (card.iconUrl) {
+        const iconImg = doc.createElement("img");
+        iconImg.className = "gem-interactive-card-icon";
+        iconImg.src = card.iconUrl;
+        iconImg.alt = "";
+        iconImg.loading = "lazy";
+        iconImg.referrerPolicy = "no-referrer";
+        header.appendChild(iconImg);
+      }
+      const titleEl = doc.createElement("div");
+      titleEl.className = "gem-interactive-card-title";
+      titleEl.textContent = card.title;
+      header.appendChild(titleEl);
+      sec.appendChild(header);
+
+      if (card.body || card.links.length > 0) {
+        const bodyEl = doc.createElement("div");
+        bodyEl.className = "gem-interactive-card-body";
+        if (card.body) {
+          const textNode = doc.createElement("span");
+          textNode.textContent = card.body;
+          bodyEl.appendChild(textNode);
+        }
+        for (const lnk of card.links) {
+          const a = doc.createElement("a");
+          a.className = "gem-interactive-card-link";
+          a.href = lnk.url;
+          a.setAttribute("href", lnk.url);
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+          a.textContent = lnk.label;
+          bodyEl.appendChild(doc.createTextNode(" "));
+          bodyEl.appendChild(a);
+        }
+        sec.appendChild(bodyEl);
+      }
+
+      if (card.codeBlock) {
+        const codeEl = doc.createElement("pre");
+        codeEl.className = "gem-interactive-card-code";
+        codeEl.textContent = card.codeBlock;
+        sec.appendChild(codeEl);
+      }
+
+      const inputEls = [];
+      if (card.inputs.length > 0) {
+        const inputsWrap = doc.createElement("div");
+        inputsWrap.className = "gem-interactive-card-inputs";
+        for (const inp of card.inputs) {
+          const row = doc.createElement("label");
+          row.className = "gem-interactive-card-input-row";
+          if (inp.type === "checkbox" || inp.type === "radio") {
+            const box = doc.createElement("input");
+            box.type = inp.type;
+            box.checked = Boolean(inp.checked);
+            if (inp.name) box.name = `${card.cardId}_${inp.name}`;
+            box.disabled = isBusy || card.status !== "pending";
+            row.appendChild(box);
+            const span = doc.createElement("span");
+            span.textContent = inp.label || inp.name || "选项";
+            row.appendChild(span);
+            inputEls.push({ meta: inp, el: box });
+          } else {
+            if (inp.label) {
+              const span = doc.createElement("span");
+              span.className = "gem-interactive-card-input-label";
+              span.textContent = inp.label;
+              row.appendChild(span);
+            }
+            const field = doc.createElement(inp.type === "textarea" ? "textarea" : "input");
+            if (inp.type !== "textarea") field.type = inp.type === "number" ? "number" : "text";
+            field.className = "gem-interactive-card-input";
+            field.value = inp.value || "";
+            if (inp.placeholder) field.placeholder = inp.placeholder;
+            field.disabled = isBusy || card.status !== "pending";
+            row.appendChild(field);
+            inputEls.push({ meta: inp, el: field });
+          }
+          inputsWrap.appendChild(row);
+        }
+        sec.appendChild(inputsWrap);
+      }
+
+      if (card.status === "pending" || card.status === "executing") {
+        const actionsRow = doc.createElement("div");
+        actionsRow.className = "gem-interactive-card-actions";
+        const locked = isBusy || card.status === "executing";
+        for (const act of card.actions) {
+          const btn = doc.createElement("button");
+          btn.type = "button";
+          btn.className = `gem-interactive-card-btn ${act.variant === "primary" ? "is-primary" : "is-secondary"}`;
+          btn.setAttribute("data-interactive-action-index", String(act.index));
+          btn.setAttribute("data-interactive-action-label", act.label);
+          btn.disabled = locked || Boolean(act.disabled);
+          if (card.status === "executing" && card.selectedLabel && card.selectedLabel === act.label) {
+            btn.innerHTML = `<span class="gem-btn-inline-spin">${Icons.spinnerRing}</span><span>${act.label}</span>`;
+          } else {
+            btn.textContent = act.label;
+          }
+          btn.addEventListener("click", () => {
+            if (btn.disabled) return;
+            const inputValues = {};
+            for (const item of inputEls) {
+              const v =
+                item.meta.type === "checkbox" || item.meta.type === "radio"
+                  ? Boolean(item.el.checked)
+                  : String(item.el.value ?? "");
+              inputValues[String(item.meta.index)] = v;
+              if (item.meta.name) inputValues[item.meta.name] = v;
+            }
+            onTriggerAction?.({
+              cardId: card.cardId,
+              cardTitle: card.title,
+              actionIndex: act.index,
+              actionLabel: act.label,
+              inputValues: inputEls.length > 0 ? inputValues : null,
+            });
+          });
+          actionsRow.appendChild(btn);
+        }
+        sec.appendChild(actionsRow);
+      } else {
+        const resolvedEl = doc.createElement("div");
+        resolvedEl.className = "gem-confirm-resolved is-resolved";
+        resolvedEl.textContent = card.selectedLabel ? `已选择：${card.selectedLabel}` : "已处理";
+        sec.appendChild(resolvedEl);
+      }
+
+      rootEl.appendChild(sec);
+    }
+  }
+
+  function updateCards(nextCards) {
+    if (destroyed) return;
+    currentCards = normalizeInteractiveCardsList(nextCards);
+    render();
+  }
+
+  function setBusy(busy) {
+    if (destroyed) return;
+    isBusy = Boolean(busy);
+    render();
+  }
+
+  function destroy() {
+    destroyed = true;
+    clearChildren(rootEl);
+  }
+
+  render();
+
+  return {
+    element: rootEl,
+    updateCards,
     setBusy,
     destroy,
   };

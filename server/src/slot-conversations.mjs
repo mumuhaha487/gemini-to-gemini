@@ -543,7 +543,7 @@ function getConvCacheEntry(runtime, state, cid) {
   return entry;
 }
 
-function setConvCacheEntry(runtime, state, cid, { title, pinned, rawTurns }) {
+function setConvCacheEntry(runtime, state, cid, { title, pinned, taskMeta = null, model = "", mode = "", rawTurns }) {
   const normCid = normalizeCid(cid);
   if (!normCid) return;
   if (isTempCid(runtime, state, normCid)) {
@@ -552,10 +552,23 @@ function setConvCacheEntry(runtime, state, cid, { title, pinned, rawTurns }) {
   }
 
   const sanitizedTurns = stripSignedMediaFromRawTurns(rawTurns);
+  const cleanTaskMeta =
+    taskMeta && typeof taskMeta === "object"
+      ? {
+          hasComputerUse: Boolean(taskMeta.hasComputerUse),
+          planStatusText: String(taskMeta.planStatusText || ""),
+          pendingConfirmation: Boolean(taskMeta.pendingConfirmation),
+          ...(taskMeta.model ? { model: String(taskMeta.model) } : {}),
+          ...(taskMeta.mode ? { mode: String(taskMeta.mode) } : {}),
+        }
+      : { hasComputerUse: false, planStatusText: "", pendingConfirmation: false };
   const entry = {
     cid: normCid,
     title: sanitizeConversationTitle(title, "Gemini"),
     pinned: Boolean(pinned),
+    taskMeta: cleanTaskMeta,
+    model: String(model || cleanTaskMeta.model || ""),
+    mode: String(mode || cleanTaskMeta.mode || ""),
     rawTurns: sanitizedTurns,
     at: Date.now(),
     approxBytes: 0,
@@ -1577,8 +1590,10 @@ async function extractRawConversationFromUpstream(
     runtime,
     async (execRt = runtime) => {
       const rt = execRt || runtime;
+      throwIfAborted(signal);
       assertNoConflictingTaskLease(rt, cid);
-      await rt.ensureReady?.();
+      await raceWithSignal(rt.ensureReady?.(), signal);
+      throwIfAborted(signal);
 
       const page = rt.page;
       if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
@@ -1594,33 +1609,37 @@ async function extractRawConversationFromUpstream(
         if (!alreadyOnTarget || reloadIfSameUrl) {
           let spaOpened = false;
           if (!alreadyOnTarget && !reloadIfSameUrl && /^https:\/\/gemini\.google\.com\//i.test(currentUrl) && typeof page.evaluate === "function") {
-            spaOpened = await page
-              .evaluate(async (targetCid) => {
-                const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-                const link = Array.from(document.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]')).find((el) =>
-                  String(el.getAttribute("href") || "").includes(`/app/${targetCid}`)
-                );
-                if (!link) return false;
-                link.click();
-                const deadline = Date.now() + 1800;
-                while (Date.now() < deadline) {
-                  if (
-                    String(location.pathname || "").includes(`/app/${targetCid}`) &&
-                    document.querySelector("model-response, user-query")
-                  ) {
-                    return true;
+            spaOpened = await raceWithSignal(
+              page
+                .evaluate(async (targetCid) => {
+                  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+                  const link = Array.from(document.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]')).find((el) =>
+                    String(el.getAttribute("href") || "").includes(`/app/${targetCid}`)
+                  );
+                  if (!link) return false;
+                  link.click();
+                  const deadline = Date.now() + 1800;
+                  while (Date.now() < deadline) {
+                    if (
+                      String(location.pathname || "").includes(`/app/${targetCid}`) &&
+                      document.querySelector("model-response, user-query")
+                    ) {
+                      return true;
+                    }
+                    await wait(40);
                   }
-                  await wait(40);
-                }
-                return false;
-              }, cid)
-              .catch(() => false);
+                  return false;
+                }, cid)
+                .catch(() => false),
+              signal
+            );
           }
+          throwIfAborted(signal);
           if (!spaOpened) {
             if (alreadyOnTarget && typeof page.reload === "function") {
-              await page.reload({ waitUntil: "domcontentloaded", timeout: 28_000 });
+              await raceWithSignal(page.reload({ waitUntil: "domcontentloaded", timeout: 28_000 }), signal);
             } else {
-              await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 28_000 });
+              await raceWithSignal(page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 28_000 }), signal);
             }
             inspectPageUrlForErrors(page.url?.());
           }
@@ -1628,19 +1647,25 @@ async function extractRawConversationFromUpstream(
         state.stalePageCids.delete(cid);
       }
 
+      throwIfAborted(signal);
       // Wait for actual conversation turn DOM to mount (exclude empty container wrapper)
       if (typeof page.waitForSelector === "function") {
-        await page
-          .waitForSelector(
-            "model-response, user-query, .conversation-turn, [data-role='model'], [data-role='user']",
-            { timeout: 18_000 }
-          )
-          .catch(() => {});
+        await raceWithSignal(
+          page
+            .waitForSelector(
+              "model-response, user-query, .conversation-turn, [data-role='model'], [data-role='user']",
+              { timeout: 18_000 }
+            )
+            .catch(() => {}),
+          signal
+        );
       }
+      throwIfAborted(signal);
 
       // Hydrate virtualized turns, eager images, Canvas chips & GenUI sandboxes
-      await page
-        .evaluate(async () => {
+      await raceWithSignal(
+        page
+          .evaluate(async () => {
           const scroller =
             document.querySelector("infinite-scroller.chat-history, infinite-scroller, .chat-history-scroll-container") ||
             document.scrollingElement;
@@ -1705,65 +1730,94 @@ async function extractRawConversationFromUpstream(
             }
           }
         })
-        .catch(() => {});
+          .catch(() => {}),
+        signal
+      );
+      throwIfAborted(signal);
 
       // Temporarily expand collapsed lazy thinking steps and ALWAYS collapse them back in finally
       let expandedIndices = [];
       try {
-        expandedIndices = await page
-          .evaluate(() => {
-            const clicked = [];
-            const headers = document.querySelectorAll("spark-thinking-steps .thinking-header.clickable");
-            headers.forEach((hdr, i) => {
-              const host = hdr.closest("spark-thinking-steps");
-              const rows = host ? host.querySelectorAll(".steps-list .step-row, .step-row").length : 0;
-              if (rows === 0 && hdr.getAttribute("aria-expanded") !== "true") {
-                hdr.click();
-                clicked.push(i);
-              }
-            });
-            return clicked;
-          })
-          .catch(() => []);
+        expandedIndices = await raceWithSignal(
+          page
+            .evaluate(() => {
+              const clicked = [];
+              const headers = document.querySelectorAll("spark-thinking-steps .thinking-header.clickable");
+              headers.forEach((hdr, i) => {
+                const host = hdr.closest("spark-thinking-steps");
+                const rows = host ? host.querySelectorAll(".steps-list .step-row, .step-row").length : 0;
+                if (rows === 0 && hdr.getAttribute("aria-expanded") !== "true") {
+                  hdr.click();
+                  clicked.push(i);
+                }
+              });
+              return clicked;
+            })
+            .catch(() => []),
+          signal
+        );
 
         if (expandedIndices.length > 0 && typeof page.waitForTimeout === "function") {
-          await page.waitForTimeout(250);
+          await raceWithSignal(page.waitForTimeout(250), signal);
         }
 
-        const extracted = await page.evaluate((extractorScript) => {
-          const extractor = new Function(`return (${extractorScript});`)();
-          const rawTurns = extractor.extractConversationDocument(document);
-          const stopVisible = Boolean(
-            document.querySelector(
-              'input-area-v2 button[aria-label*="Stop"], input-area-v2 button[aria-label*="停止"], .send-button-container button[aria-label*="Stop"], button.stop-button, button[data-test-id="stop-button"]'
-            )
-          );
-          const compBtn = document.querySelector(
-            'computer-use-action-menu button, [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
-          );
-          const planPillEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
-          const planStatusText = planPillEl
-            ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
-            : "";
-          const rawTitle = String(document.title || "")
-            .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
-            .replace(/\s*[-–—]\s*Gemini$/i, "")
-            .trim();
-          const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
-          return {
-            pageCid: m ? m[1] : "",
-            title: rawTitle || "Gemini",
-            isUpstreamGenerating: stopVisible,
-            hasComputerUse: Boolean(compBtn),
-            planStatusText,
-            rawTurns: Array.isArray(rawTurns) ? rawTurns : [],
-          };
-        }, BROWSER_TURN_EXTRACTOR_SCRIPT);
+        const extracted = await raceWithSignal(
+          page.evaluate((extractorScript) => {
+            const extractor = new Function(`return (${extractorScript});`)();
+            const rawTurns = extractor.extractConversationDocument(document);
+            const stopVisible = Boolean(
+              document.querySelector(
+                'input-area-v2 button[aria-label*="Stop"], input-area-v2 button[aria-label*="停止"], .send-button-container button[aria-label*="Stop"], button.stop-button, button[data-test-id="stop-button"]'
+              )
+            );
+            const compBtn = document.querySelector(
+              'computer-use-action-menu button, [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
+            );
+            const planPillEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
+            const planStatusText = planPillEl
+              ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
+              : "";
+            // Detect active model label from Gemini's composer model pill (e.g. "Neon", "Hydrogen", "Carbon", "Auto")
+            const modeBtn =
+              document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
+              document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
+              Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button")).find((b) => {
+                const t = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
+                return /^(auto|hydrogen|neon|carbon)(\s|$)/i.test(t);
+              });
+            const rawModelText = modeBtn
+              ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
+                  .replace(/\s+/g, " ")
+                  .trim()
+              : "";
+            let activeModel = "";
+            if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
+            else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
+            else if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
+            else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
+            const rawTitle = String(document.title || "")
+              .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
+              .replace(/\s*[-–—]\s*Gemini$/i, "")
+              .trim();
+            const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+            return {
+              pageCid: m ? m[1] : "",
+              title: rawTitle || "Gemini",
+              isUpstreamGenerating: stopVisible,
+              hasComputerUse: Boolean(compBtn),
+              planStatusText,
+              activeModel,
+              rawTurns: Array.isArray(rawTurns) ? rawTurns : [],
+            };
+          }, BROWSER_TURN_EXTRACTOR_SCRIPT),
+          signal
+        );
 
         const rawTurns = Array.isArray(extracted?.rawTurns) ? extracted.rawTurns : [];
 
         // Resolve dynamically populated interactive GenUI / SVG iframes via M02
         for (const rawTurn of rawTurns) {
+          throwIfAborted(signal);
           if (Array.isArray(rawTurn?.canvases) && rawTurn.canvases.length > 0) {
             rawTurn.canvases = await resolveInteractiveGenUiFrames(page, rawTurn.canvases, {
               timeoutMs: 2500,
@@ -1780,7 +1834,12 @@ async function extractRawConversationFromUpstream(
           state.knownTitles.set(cid, title);
         }
 
-        const pendingConfirmation = rawTurns.some((rt) => rt?.actionConfirmation?.status === "pending");
+        const pendingConfirmation = rawTurns.some(
+          (rt) =>
+            rt?.actionConfirmation?.status === "pending" ||
+            (Array.isArray(rt?.interactiveCards) && rt.interactiveCards.some((c) => c?.status === "pending")) ||
+            Boolean(rt?.waitingForUser?.active)
+        );
         const planStatusStr = String(extracted?.planStatusText || "").trim();
         if (planStatusStr && !pendingConfirmation) {
           for (let i = rawTurns.length - 1; i >= 0; i--) {
@@ -1796,10 +1855,15 @@ async function extractRawConversationFromUpstream(
             }
           }
         }
+        const hasTaskSignals = Boolean(extracted?.hasComputerUse || planStatusStr || pendingConfirmation);
+        const activeModel = String(extracted?.activeModel || "").trim();
+        const detectedMode = hasTaskSignals ? "task" : "chat";
         const taskMeta = {
-          hasComputerUse: Boolean(extracted?.hasComputerUse || planStatusStr || pendingConfirmation),
+          hasComputerUse: hasTaskSignals,
           planStatusText: planStatusStr,
           pendingConfirmation,
+          ...(activeModel ? { model: activeModel } : {}),
+          mode: detectedMode,
         };
 
         return {
@@ -1807,6 +1871,8 @@ async function extractRawConversationFromUpstream(
           title,
           pinned,
           isUpstreamGenerating: Boolean(extracted?.isUpstreamGenerating && !pendingConfirmation),
+          ...(activeModel ? { model: activeModel } : {}),
+          mode: detectedMode,
           taskMeta,
           rawTurns,
         };
@@ -1825,7 +1891,7 @@ async function extractRawConversationFromUpstream(
         }
       }
     },
-    { signal, timeoutMs: 70_000, priority: "high" }
+    { cid, signal, timeoutMs: 70_000, priority: "high" }
   );
 }
 
@@ -1862,6 +1928,8 @@ export async function getConversation(runtime, { userId, cid, force = false, sig
         pinned: state.lastPinnedItems.some((p) => p.cid === normCid) || cached.pinned,
         isTemporary: false,
         isUpstreamGenerating: false,
+        ...(cached.model ? { model: cached.model } : {}),
+        ...(cached.mode ? { mode: cached.mode } : {}),
         taskMeta: cached.taskMeta || { hasComputerUse: false, planStatusText: "", pendingConfirmation: false },
         turns,
         cached: true,
@@ -1874,7 +1942,7 @@ export async function getConversation(runtime, { userId, cid, force = false, sig
   try {
     if (!isTemp && !force) {
       let shared = state.inFlightGetConv.get(normCid);
-      if (!shared) {
+      if (!shared || shared.controller.signal.aborted) {
         const sharedController = new AbortController();
         const entry = {
           waiters: 0,
@@ -1935,6 +2003,8 @@ export async function getConversation(runtime, { userId, cid, force = false, sig
       title: rawResult.title,
       pinned: rawResult.pinned,
       taskMeta: rawResult.taskMeta,
+      model: rawResult.model || "",
+      mode: rawResult.mode || "",
       rawTurns: rawResult.rawTurns,
     });
   }
@@ -1954,6 +2024,8 @@ export async function getConversation(runtime, { userId, cid, force = false, sig
     pinned: effectiveIsTemp ? false : rawResult.pinned,
     isTemporary: effectiveIsTemp,
     isUpstreamGenerating: rawResult.isUpstreamGenerating,
+    ...(rawResult.model ? { model: rawResult.model } : {}),
+    ...(rawResult.mode ? { mode: rawResult.mode } : {}),
     taskMeta: rawResult.taskMeta || { hasComputerUse: false, planStatusText: "", pendingConfirmation: false },
     turns,
     cached: false,

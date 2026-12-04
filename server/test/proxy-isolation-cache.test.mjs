@@ -589,6 +589,95 @@ test("SlotRuntime multi-tab concurrent pool executes distinct chats in parallel 
     assert.equal(r1, "x1-ok");
     assert.equal(r2, "x2-ok");
     assert.deepEqual(x11Log, ["x1:start", "x1:end", "x2:start"]);
+
+    // Bug #5 regression: aborting a queued same-cid task in runConcurrentPageTask rejects immediately instead of hanging
+    let releaseBlocker;
+    const blockerGate = new Promise((r) => { releaseBlocker = r; });
+    const blockingTask = rt.runConcurrentPageTask(
+      async () => {
+        await blockerGate;
+        return "blocker-done";
+      },
+      { cid: "abort-chain-cid" }
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    const ac = new AbortController();
+    const queuedAbortable = rt.runConcurrentPageTask(
+      async () => "should-never-run",
+      { cid: "abort-chain-cid", signal: ac.signal }
+    );
+    ac.abort(new Error("user clicked another conversation"));
+    await assert.rejects(queuedAbortable, (err) => err?.name === "AbortError" || err?.code === "ABORT_ERR");
+    releaseBlocker();
+    assert.equal(await blockingTask, "blocker-done");
+
+    // Bug #1 / #2 / #3 / #4 regression: local-text-cache preserves generatedFiles schema, interactiveCards, model/mode, and markConversationStopped
+    const cache = createLocalTextCacheStore(db, { enabled: true });
+    cache.saveConversationList("slot-mt", {
+      items: [{ cid: "conv-cache-regression", title: "新闻热点整理", isGenerating: true, hasTask: true }],
+      pinnedItems: [],
+    });
+    cache.saveConversationText("slot-mt", "conv-cache-regression", {
+      userId: "u-cache-1",
+      title: "新闻热点整理",
+      isGenerating: true,
+      hasTask: true,
+      model: "neon",
+      mode: "task",
+      taskMeta: { hasComputerUse: true, planStatusText: "Waiting for your input", pendingConfirmation: true },
+      turns: [
+        { turnIndex: 0, role: "user", markdown: "整理成 zip 和 doc" },
+        {
+          turnIndex: 1,
+          role: "model",
+          markdown: "已整理并等待授权",
+          generatedFiles: [
+            {
+              fileId: "file_0_0",
+              fileIndex: 0,
+              name: "news_hotspots_2026-12-04",
+              filename: "news_hotspots_2026-12-04.zip",
+              fileType: "ZIP",
+              mimeType: "application/zip",
+              downloadUrl: "/api/gemini/conversations/conv-cache-regression/generated-file?turnIndex=1&fileIndex=0",
+            },
+          ],
+          interactiveCards: [
+            {
+              cardId: "card_0",
+              kind: "permission",
+              status: "pending",
+              title: "Google Drive",
+              body: "Allow Google Drive",
+              actions: [
+                { actionId: "act_0", index: 0, label: "No thanks", variant: "secondary", role: "dismiss", disabled: false },
+                { actionId: "act_1", index: 1, label: "Connect", variant: "primary", role: "confirm", disabled: false },
+              ],
+            },
+          ],
+          waitingForUser: { active: true, message: "Waiting for your input" },
+          goalStatus: { status: "waiting", label: "Waiting for your input" },
+        },
+      ],
+    });
+
+    const cachedBeforeStop = cache.getConversationForUser("slot-mt", "conv-cache-regression", {
+      userId: "u-cache-1",
+      isAdmin: false,
+    });
+    assert.ok(cachedBeforeStop, "Cached conversation should be readable by owner");
+    assert.equal(cachedBeforeStop.model, "neon");
+    assert.equal(cachedBeforeStop.mode, "task");
+    assert.equal(cachedBeforeStop.turns[1].generatedFiles[0].fileType, "ZIP");
+    assert.equal(cachedBeforeStop.turns[1].generatedFiles[0].filename, "news_hotspots_2026-12-04.zip");
+    assert.equal(cachedBeforeStop.turns[1].generatedFiles[0].fileIndex, 0);
+    assert.equal(cachedBeforeStop.turns[1].interactiveCards[0].title, "Google Drive");
+    assert.equal(cachedBeforeStop.turns[1].waitingForUser.active, true);
+
+    cache.markConversationStopped("slot-mt", "conv-cache-regression");
+    const listAfterStop = cache.getConversationList("slot-mt");
+    const stoppedRow = listAfterStop.items.find((i) => i.cid === "conv-cache-regression");
+    assert.equal(stoppedRow.isGenerating, false);
   } finally {
     await pool.shutdownAll();
     db.close();

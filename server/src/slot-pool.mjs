@@ -907,6 +907,9 @@ export class GeminiSlotRuntime {
 
     const normCid = normalizeCid(opts?.cid);
     const runBody = async () => {
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason || "QUEUE_CANCELLED");
+      }
       const page = await this._acquirePooledPage({ signal });
       if (normCid) this.bindCidPage(normCid, page);
       const scopedRuntime = new Proxy(this, {
@@ -918,21 +921,38 @@ export class GeminiSlotRuntime {
       });
       const timeoutMs = opts?.timeoutMs !== undefined ? Number(opts.timeoutMs) : 180_000;
       let timer = null;
+      let onAbort = null;
       let recycle = true;
       try {
-        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-          return await taskFn(scopedRuntime);
+        const racers = [Promise.resolve().then(() => taskFn(scopedRuntime))];
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+          racers.push(
+            new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                recycle = false;
+                reject(createSlotError(504, "UPSTREAM_TIMEOUT", `槽位操作超时 (${Math.round(timeoutMs / 1000)}s)`));
+              }, timeoutMs);
+              timer.unref?.();
+            })
+          );
         }
-        return await Promise.race([
-          Promise.resolve().then(() => taskFn(scopedRuntime)),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => {
-              recycle = false;
-              reject(createSlotError(504, "UPSTREAM_TIMEOUT", `槽位操作超时 (${Math.round(timeoutMs / 1000)}s)`));
-            }, timeoutMs);
-            timer.unref?.();
-          }),
-        ]);
+        if (signal && typeof signal.addEventListener === "function") {
+          racers.push(
+            new Promise((_, reject) => {
+              if (signal.aborted) {
+                recycle = false;
+                reject(createAbortError(signal.reason || "QUEUE_CANCELLED"));
+                return;
+              }
+              onAbort = () => {
+                recycle = false;
+                reject(createAbortError(signal.reason || "QUEUE_CANCELLED"));
+              };
+              signal.addEventListener("abort", onAbort, { once: true });
+            })
+          );
+        }
+        return await Promise.race(racers);
       } catch (err) {
         if (signal?.aborted || isTargetClosedError(err)) {
           recycle = false;
@@ -940,6 +960,11 @@ export class GeminiSlotRuntime {
         throw err;
       } finally {
         if (timer) clearTimeout(timer);
+        if (onAbort && signal && typeof signal.removeEventListener === "function") {
+          try {
+            signal.removeEventListener("abort", onAbort);
+          } catch {}
+        }
         this.lastActivityAt = this.pool.nowFn();
         this._releasePooledPage(page, { recycle });
       }
@@ -950,8 +975,29 @@ export class GeminiSlotRuntime {
       return await runBody();
     }
     const prev = this._cidSerialChains.get(normCid) || Promise.resolve();
-    const next = prev.catch(() => {}).then(runBody);
-    const tracked = next.finally(() => {
+    const waitForPrev = signal && typeof signal.addEventListener === "function"
+      ? new Promise((resolve, reject) => {
+          if (signal.aborted) return reject(createAbortError(signal.reason || "QUEUE_CANCELLED"));
+          let settled = false;
+          const abortPrev = () => {
+            if (settled) return;
+            settled = true;
+            reject(createAbortError(signal.reason || "QUEUE_CANCELLED"));
+          };
+          signal.addEventListener("abort", abortPrev, { once: true });
+          prev.catch(() => {}).then(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              signal.removeEventListener("abort", abortPrev);
+            } catch {}
+            resolve();
+          });
+        })
+      : prev.catch(() => {});
+
+    const next = waitForPrev.then(runBody);
+    const tracked = next.catch(() => {}).finally(() => {
       if (this._cidSerialChains.get(normCid) === tracked) {
         this._cidSerialChains.delete(normCid);
       }
@@ -3071,7 +3117,7 @@ export class SlotPoolManager extends EventEmitter {
         CREATE TABLE IF NOT EXISTS user_conversations (
           slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
           cid TEXT NOT NULL,
-          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL,
           created_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL,
           PRIMARY KEY (slot_id, cid)
@@ -3424,7 +3470,12 @@ export class SlotPoolManager extends EventEmitter {
       const row = this.db
         .prepare("SELECT COUNT(*) AS cnt FROM users WHERE slot_id = ? AND enabled = 1")
         .get(sid);
-      return Number(row?.cnt || 0) > 1;
+      if (Number(row?.cnt || 0) > 1) return true;
+      // On Slave nodes, Master users are not stored in local `users`; check distinct owners in `user_conversations` too
+      const ownerRow = this.db
+        .prepare("SELECT COUNT(DISTINCT user_id) AS cnt FROM user_conversations WHERE slot_id = ?")
+        .get(sid);
+      return Number(ownerRow?.cnt || 0) > 1;
     } catch {
       return false;
     }

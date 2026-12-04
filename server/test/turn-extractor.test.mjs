@@ -882,6 +882,85 @@ EOF</code></pre>
     assert.equal(turns[3].media.length, 1);
     assert.equal(turns[3].media[0].aspectRatio, "4:3");
   });
+
+  it("extracts universal interactive permission cards (Google Drive No thanks/Connect), waiting_for_input goal status, and active page dialogs", async () => {
+    const html = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+  <div class="conversation-container">
+    <user-query>
+      <div class="query-text"><div class="query-text-line">然后把他整理为doc文档总结一下</div></div>
+    </user-query>
+    <model-response>
+      <message-content>
+        <p>Sure. First, I'll need your permission to turn on the Google Drive app.</p>
+      </message-content>
+      <action-card class="workspace-opt-in-card">
+        <div class="card-header">
+          <img src="https://www.gstatic.com/images/branding/product/1x/drive_2020q4_48dp.png" alt="Google Drive">
+          <h3>Google Drive</h3>
+        </div>
+        <p>Get personalized help and insights, and ask for info from your Gmail, Docs, Drive, and other Workspace apps. <a href="https://support.google.com/gemini">Learn more</a></p>
+        <div class="card-actions">
+          <button type="button">No thanks</button>
+          <button type="button" class="mdc-button--unelevated">Connect</button>
+        </div>
+      </action-card>
+      <div class="goal-status-indicator">
+        <mat-icon data-mat-icon-name="pause_circle">pause_circle</mat-icon>
+        <span>Waiting for your input</span>
+      </div>
+    </model-response>
+  </div>
+  <div role="dialog" aria-modal="true" style="position:fixed;left:100px;top:100px;width:360px;height:220px;">
+    <h2>Authorize external action</h2>
+    <p>Confirm sending summary to Docs.</p>
+    <input type="text" placeholder="Document name" value="News Summary">
+    <button type="button">Cancel</button>
+    <button type="button" class="mdc-button--raised">Allow</button>
+  </div>
+</body>
+</html>`;
+
+    await page.setContent(html, { waitUntil: "domcontentloaded" });
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+
+    const turns = normalizeConversationTurns(rawTurns, {
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      cid: "conv-interactive-cards",
+      secretHex: TEST_SECRET_HEX,
+    });
+
+    assert.equal(turns.length, 2);
+    const modelTurn = turns[1];
+    assert.ok(modelTurn.markdown.includes("Google Drive app"), "Prose before permission card must remain intact");
+    assert.equal(modelTurn.goalStatus?.status, "waiting", "pause_circle + Waiting for your input must map to waiting, not complete");
+    assert.equal(modelTurn.waitingForUser?.active, true);
+    assert.ok(Array.isArray(modelTurn.interactiveCards) && modelTurn.interactiveCards.length >= 2, `Expected turn card + page dialog, got ${JSON.stringify(modelTurn.interactiveCards)}`);
+
+    const driveCard = modelTurn.interactiveCards.find((c) => c.kind === "permission");
+    assert.ok(driveCard, "Google Drive interactive card must be extracted");
+    assert.equal(driveCard.title, "Google Drive");
+    assert.deepEqual(
+      driveCard.actions.map((b) => b.label),
+      ["No thanks", "Connect"]
+    );
+    assert.equal(driveCard.links?.[0]?.url, "https://support.google.com/gemini");
+
+    const pageDialog = modelTurn.interactiveCards.find((c) => c.kind === "dialog");
+    assert.ok(pageDialog, "Visible active [role=dialog] must be captured for passthrough");
+    assert.equal(pageDialog.title, "Authorize external action");
+    assert.equal(pageDialog.inputs?.length, 1);
+    assert.deepEqual(
+      pageDialog.actions.map((b) => b.label),
+      ["Cancel", "Allow"]
+    );
+  });
 });
 
 describe("M02 StreamGenerate Request Builder & Zero-Buffering UTF-8 Streaming Parser", () => {

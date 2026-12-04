@@ -1372,12 +1372,16 @@ export function createCanvasDrawer(options = {}) {
       activeOpenController = typeof AbortController === "function" ? new AbortController() : null;
       loadingUpstream = true;
       try {
-        const res = await api.openCanvas(effectiveCid, {
-          canvasId: targetCanvasId,
-          title: normalized.title,
-          kind: normalized.kind,
-          language: normalized.language,
-        });
+        const res = await api.openCanvas(
+          effectiveCid,
+          {
+            canvasId: targetCanvasId,
+            title: normalized.title,
+            kind: normalized.kind,
+            language: normalized.language,
+          },
+          { signal: activeOpenController?.signal },
+        );
         if (destroyed || !isOpen || myOpenEpoch !== openEpoch || currentCanvasId !== targetCanvasId) {
           return { opened: false, restoredDraft, releasedTask, loadedFromUpstream: false };
         }

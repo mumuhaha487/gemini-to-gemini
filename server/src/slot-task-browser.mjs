@@ -501,9 +501,21 @@ export class SlotTaskBrowserController {
     }
   }
 
+  _resolveTargetPage(state, runtime) {
+    const lease = this._getActiveLease(runtime);
+    const activeCid = lease?.cid || Array.from(state?.observers || []).find((o) => o?.cid)?.cid || "";
+    if (activeCid && typeof runtime?.getPageForCid === "function") {
+      const mapped = runtime.getPageForCid(activeCid);
+      if (mapped && !(typeof mapped.isClosed === "function" && mapped.isClosed())) {
+        return mapped;
+      }
+    }
+    return runtime?.page || null;
+  }
+
   async _captureFallbackFrame(state, runtime) {
     if (state.captureInFlight || state.observers.size === 0) return;
-    const page = runtime?.page;
+    const page = this._resolveTargetPage(state, runtime);
     if (!page || typeof page.screenshot !== "function") return;
 
     state.captureInFlight = true;
@@ -578,7 +590,7 @@ export class SlotTaskBrowserController {
     if (state.disposing || state.mode !== "idle" || state.startingCapture || state.observers.size === 0) return;
     state.startingCapture = true;
     try {
-      const page = runtime?.page;
+      const page = this._resolveTargetPage(state, runtime);
       const context = runtime?.context;
       if (!page) {
         return;

@@ -730,7 +730,11 @@ test("4. 真实 Chromium 沙箱实测：CSP 拦截外链外泄、阻断同源 Co
 
   let browser = null;
   try {
-    browser = await chromium.launch({ headless: true });
+    const launchArgs =
+      process.platform === "linux"
+        ? (process.arch === "arm64" ? ["--no-sandbox", "--no-zygote"] : ["--no-sandbox"])
+        : [];
+    browser = await chromium.launch({ headless: true, args: launchArgs });
     const context = await browser.newContext();
     const page = await context.newPage();
 

@@ -960,6 +960,9 @@ export function createApiClient({
               onError?.(interruptedErr, translated);
               return;
             }
+            if (canAutoReconnect && canResumeReadOnly && lastSeq > 0) {
+              activePath = resumeGetUrlBuilder(lastSeq);
+            }
             throw new ApiError(UI_COPY.feedback.reconnecting, {
               status: 0,
               code: "UPSTREAM_TIMEOUT",
@@ -980,7 +983,7 @@ export function createApiClient({
             }
 
             // CDN（如 EdgeOne）在约 30s 断开长流时，绝不重放 POST，而是无缝切换只读 GET /chat/stream/:requestId?afterSeq=N 续收
-            if (!canAutoReconnect && canResumeReadOnly && lastSeq > 0 && resumeCount < 20 && !idleTimedOut) {
+            if (canResumeReadOnly && lastSeq > 0 && resumeCount < 20 && !idleTimedOut) {
               resumeCount += 1;
               activeMethod = "GET";
               activeBody = undefined;
@@ -1429,11 +1432,11 @@ export function createApiClient({
     const key = `${normalizedCid}::${normalizedMediaId}`;
     let inFlight = pendingMediaRefreshes.get(key);
     if (!inFlight) {
+      // Do not bind a single caller's AbortSignal to the shared deduped request, preventing abort contagion!
       inFlight = (async () => {
         const res = await requestJson("/api/gemini/media/refresh", {
           method: "POST",
           body: { cid: normalizedCid, mediaIds: [normalizedMediaId] },
-          signal,
           context: "media",
         });
         return extractRefreshedMediaItem(res, normalizedMediaId);
@@ -1442,7 +1445,26 @@ export function createApiClient({
       });
       pendingMediaRefreshes.set(key, inFlight);
     }
-    return inFlight;
+    if (!signal) return inFlight;
+    if (signal.aborted) {
+      throw new ApiError("请求已取消", { status: 0, code: "ABORTED", isAbort: true, retriable: false });
+    }
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(new ApiError("请求已取消", { status: 0, code: "ABORTED", isAbort: true, retriable: false }));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      inFlight.then(
+        (v) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        }
+      );
+    });
   }
 
   async function fetchMediaWithRecovery({
@@ -1682,10 +1704,13 @@ export function createApiClient({
   const getModels = () => requestJson("/api/gemini/models");
 
   // ===== 会话与临时对话 =====
-  const listConversations = ({ cursor = "", limit = 40, q = "" } = {}) =>
-    requestJson(`/api/gemini/conversations${buildQuery({ cursor, limit, q })}`);
-  const getConversation = (cid) =>
-    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}`);
+  const listConversations = ({ cursor = "", limit = 40, q = "", force = false } = {}) =>
+    requestJson(`/api/gemini/conversations${buildQuery({ cursor, limit, q, ...(force ? { force: "1" } : {}) })}`);
+  const getConversation = (cid, { signal = null, force = false } = {}) =>
+    requestJson(
+      `/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}${force ? "?force=1" : ""}`,
+      signal ? { signal } : undefined
+    );
   const renameConversation = (cid, title) =>
     requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}`, {
       method: "PATCH",
@@ -1887,11 +1912,42 @@ export function createApiClient({
     );
   };
 
+  const triggerInteractiveCardAction = (
+    cid,
+    turnIndex,
+    {
+      requestId = generateRequestId(),
+      cardId = "",
+      cardTitle = "",
+      actionIndex = -1,
+      actionLabel = "",
+      inputValues = null,
+    } = {},
+    streamOpts = {},
+  ) =>
+    openSseStream(
+      `/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/turns/${encodeURIComponent(String(turnIndex))}/interactive-action`,
+      {
+        ...streamOpts,
+        method: "POST",
+        allowReconnect: false,
+        body: {
+          requestId: String(requestId || generateRequestId()),
+          cardId: String(cardId ?? ""),
+          cardTitle: String(cardTitle ?? ""),
+          actionIndex: Number.isInteger(Number(actionIndex)) ? Number(actionIndex) : -1,
+          actionLabel: String(actionLabel ?? ""),
+          ...(inputValues && typeof inputValues === "object" ? { inputValues } : {}),
+        },
+      },
+    );
+
   // ===== 画布接口 =====
-  const openCanvas = (cid, payload = {}) =>
+  const openCanvas = (cid, payload = {}, { signal = null } = {}) =>
     requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/open`, {
       method: "POST",
       body: payload,
+      ...(signal ? { signal } : {}),
       context: "mutation",
     });
   const syncCanvas = (cid, payload = {}, streamOpts = {}) =>
@@ -2239,6 +2295,7 @@ export function createApiClient({
     shareConversation,
     approveResearchPlan,
     confirmTurnAction,
+    triggerInteractiveCardAction,
     openCanvas,
     syncCanvas,
     exportCanvas,

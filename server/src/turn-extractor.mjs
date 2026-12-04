@@ -1108,12 +1108,200 @@ function __createBrowserTurnExtractor() {
     const tag = safeLowerTag(node);
     const cls = safeClassName(node).toLowerCase();
     return (
-      tag === "action-card" ||
       tag === "remy-confirmation-card-v2" ||
       tag === "remy-confirmation-card" ||
       tag === "spark-waiting-for-user-banner" ||
-      (cls.includes("action-card") && Boolean(node.querySelector && node.querySelector("remy-confirmation-card-v2, remy-confirmation-card, action-card")))
+      (cls.includes("action-card") && Boolean(node.querySelector && node.querySelector("remy-confirmation-card-v2, remy-confirmation-card")))
     );
+  }
+
+  function isInteractiveCardExcludedZone(node) {
+    if (!node || node.nodeType !== 1 || typeof node.closest !== "function") return false;
+    return Boolean(
+      node.closest(
+        "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, remy-goal-status-footer, code-block, pre, generated-file, generated-image, single-image, immersive-entry-chip, inline-preview, genui-sandbox, sources-carousel, grounding-sources, deep-research-plan, research-plan-card, .draft-switcher, draft-switcher, response-container-header, bard-sidenav, input-area-v2"
+      )
+    );
+  }
+
+  function isVisibleDomElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+      const st = typeof window !== "undefined" && typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+      if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+      if (typeof el.getBoundingClientRect === "function") {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) return false;
+      }
+    } catch {}
+    return true;
+  }
+
+  function extractInteractiveCardFromElement(cardEl, { cardKindHint = "" } = {}) {
+    if (!cardEl || cardEl.nodeType !== 1 || !isVisibleDomElement(cardEl)) return null;
+    if (isInteractiveCardExcludedZone(cardEl)) return null;
+    const tag = safeLowerTag(cardEl);
+    const cls = safeClassName(cardEl).toLowerCase();
+
+    // Collect clickable action buttons inside this card (excluding tiny icon-only chrome/close/expand/copy buttons)
+    const rawButtons = Array.from(
+      cardEl.querySelectorAll('button, [role="button"], a[role="button"]')
+    ).filter((btn) => {
+      if (!isVisibleDomElement(btn)) return false;
+      if (isInteractiveCardExcludedZone(btn)) return false;
+      if (btn.closest("code-block, pre, message-actions, .response-footer")) return false;
+      const label = cleanTextNoIcons(btn);
+      if (!label || label.length > 80) return false;
+      if (/^(copy|复制|expand|collapse|展开|收起|show more|show less|更多|close|关闭|thumb|like|dislike|share|listen)$/i.test(label)) {
+        return false;
+      }
+      return true;
+    });
+
+    // Deduplicate nested button/role=button wrappers
+    const actionButtons = [];
+    for (const btn of rawButtons) {
+      if (rawButtons.some((other) => other !== btn && other.contains(btn))) continue;
+      actionButtons.push(btn);
+    }
+
+    // Collect optional inline inputs (text / textarea / radio / checkbox) inside elicitation/clarification cards
+    const inputs = [];
+    const rawInputs = Array.from(
+      cardEl.querySelectorAll('input:not([type="hidden"]):not([type="file"]), textarea, select')
+    ).filter((inp) => isVisibleDomElement(inp) && !isInteractiveCardExcludedZone(inp));
+    rawInputs.forEach((inp, idx) => {
+      const inpTag = safeLowerTag(inp);
+      const inpType = inpTag === "textarea" ? "textarea" : inpTag === "select" ? "select" : String(inp.getAttribute("type") || "text").toLowerCase();
+      const id = inp.getAttribute("id") || "";
+      const labelEl = id ? cardEl.querySelector(`label[for="${CSS?.escape ? CSS.escape(id) : id}"]`) : inp.closest("label");
+      const label =
+        (labelEl ? cleanTextNoIcons(labelEl) : "") ||
+        String(inp.getAttribute("aria-label") || inp.getAttribute("placeholder") || "").trim();
+      inputs.push({
+        index: idx,
+        type: inpType,
+        name: String(inp.getAttribute("name") || "").trim(),
+        label,
+        placeholder: String(inp.getAttribute("placeholder") || "").trim(),
+        value: String(inp.value ?? "").trim(),
+        checked: Boolean(inp.checked),
+      });
+    });
+
+    if (actionButtons.length === 0 && inputs.length === 0) return null;
+    if (actionButtons.length > 10) return null;
+
+    // Extract title
+    const titleEl = cardEl.querySelector(
+      "[data-test-id='gem-banner-title-slot'] .header-text, .v2-header .header-text, .banner-title, .card-title, .extension-name, .header-title, .dialog-title, [mat-dialog-title], h1, h2, h3, h4, strong"
+    );
+    let title = titleEl && !actionButtons.some((b) => b.contains(titleEl)) ? cleanTextNoIcons(titleEl) : "";
+
+    // Extract code/command block if present
+    const codeEl = cardEl.querySelector(".detail-container .detail-body, .collapsed-details .detail-body, pre, code");
+    const codeBlock = codeEl && !actionButtons.some((b) => b.contains(codeEl)) ? String(codeEl.textContent || "").trim() : "";
+
+    // Extract links (e.g. "Learn more", "Review risks")
+    const links = [];
+    const seenLinkUrls = new Set();
+    for (const a of cardEl.querySelectorAll("a[href]")) {
+      if (actionButtons.includes(a) || actionButtons.some((b) => b.contains(a))) continue;
+      const href = String(a.href || a.getAttribute("href") || "").trim();
+      const lbl = cleanTextNoIcons(a);
+      if (!href || !/^https?:\/\//i.test(href) || seenLinkUrls.has(href)) continue;
+      seenLinkUrls.add(href);
+      links.push({ label: lbl || "Learn more", url: href });
+    }
+
+    // Extract clean body text excluding title, buttons, code block, and icons
+    const bodyClone = cardEl.cloneNode(true);
+    bodyClone.querySelectorAll('button, [role="button"], mat-icon, gem-icon, svg, style, script, pre, code, .detail-container, .button-group, .button-row, .actions').forEach((n) => n.remove());
+    let bodyText = String(bodyClone.textContent || "").replace(/\s+/g, " ").trim();
+    if (title && bodyText.startsWith(title)) {
+      bodyText = bodyText.slice(title.length).replace(/^[\s:：\-–—]+/, "").trim();
+    }
+    for (const lnk of links) {
+      if (lnk.label && bodyText.endsWith(lnk.label)) {
+        bodyText = bodyText.slice(0, bodyText.length - lnk.label.length).trim();
+      }
+    }
+    if (!title && bodyText) {
+      const firstSentence = bodyText.split(/[。\n!?]/)[0].trim();
+      if (firstSentence.length > 0 && firstSentence.length <= 64) {
+        title = firstSentence;
+        bodyText = bodyText.slice(firstSentence.length).replace(/^[。\s:：]+/, "").trim();
+      }
+    }
+    if (bodyText.length > 600) bodyText = bodyText.slice(0, 600) + "…";
+
+    const isBtnDisabled = (b) =>
+      Boolean(b.disabled || b.getAttribute("aria-disabled") === "true" || b.hasAttribute("disabled"));
+    const actions = actionButtons.map((btn, idx) => {
+      const lbl = cleanTextNoIcons(btn);
+      const bCls = safeClassName(btn).toLowerCase();
+      const parentCls = safeClassName(btn.parentElement).toLowerCase();
+      const aria = String(btn.getAttribute("aria-label") || "").trim();
+      const isDismiss =
+        /^(no thanks|not now|cancel|deny|don'?t allow|decline|skip|dismiss|reject|later|取消|不用了|拒绝|不允许|跳过|暂不)$/i.test(lbl) ||
+        bCls.includes("secondary") ||
+        parentCls.includes("secondary-button");
+      const isPrimary =
+        !isDismiss &&
+        (bCls.includes("primary") ||
+          bCls.includes("filled") ||
+          bCls.includes("mdc-button--unelevated") ||
+          bCls.includes("mat-flat-button") ||
+          parentCls.includes("primary-button") ||
+          /^(connect|allow|confirm|approve|continue|turn on|enable|accept|submit|yes|proceed|start|连接|允许|确认|同意|继续|开启|启用|提交|是)$/i.test(lbl) ||
+          (actionButtons.length === 2 && idx === 1));
+      return {
+        index: idx,
+        label: lbl,
+        ariaLabel: aria,
+        variant: isPrimary ? "primary" : "secondary",
+        role: isDismiss ? "dismiss" : isPrimary ? "confirm" : "option",
+        disabled: isBtnDisabled(btn),
+      };
+    });
+
+    const isPending = actions.some((a) => !a.disabled) || inputs.length > 0;
+    const isRemyConfirm =
+      tag === "remy-confirmation-card-v2" ||
+      tag === "remy-confirmation-card" ||
+      Boolean(cardEl.querySelector("remy-confirmation-card-v2, remy-confirmation-card"));
+    const kind =
+      cardKindHint ||
+      (isRemyConfirm
+        ? "confirmation"
+        : /permission|connect|turn on|enable|google drive|gmail|workspace|extension|授权|权限|连接|开启/i.test(
+              `${title} ${bodyText} ${actions.map((a) => a.label).join(" ")}`
+            )
+          ? "permission"
+          : inputs.length > 0
+            ? "elicitation"
+            : actions.length >= 3
+              ? "choice"
+              : "confirmation");
+
+    // Extract optional icon/logo src if present (e.g. Google Drive triangle logo)
+    const iconImg = cardEl.querySelector("img[src]");
+    const iconUrl = iconImg ? String(iconImg.getAttribute("src") || iconImg.src || "").trim() : "";
+
+    return {
+      sourceTag: tag,
+      kind,
+      status: isPending ? "pending" : "resolved",
+      title: title || "需要确认",
+      body: bodyText,
+      codeBlock,
+      iconUrl: /^https?:\/\//i.test(iconUrl) ? iconUrl : "",
+      links,
+      actions,
+      inputs,
+      isRemyConfirm,
+    };
   }
 
   function extractUserTurnElement(uq) {
@@ -2044,7 +2232,7 @@ function __createBrowserTurnExtractor() {
       const cls = safeClassName(node);
       const clsLower = cls.toLowerCase();
 
-      // Skip hidden UI chrome, controls, thinking blocks, citation drawers, and deep research plan cards
+      // Skip hidden UI chrome, controls, thinking blocks, citation drawers, deep research plan cards, and captured interactive cards
       if (
         tag === "mat-icon" ||
         tag === "gem-icon" ||
@@ -2053,7 +2241,6 @@ function __createBrowserTurnExtractor() {
         tag === "remy-goal-status-footer" ||
         tag === "message-actions" ||
         tag === "style" ||
-        clsLower.includes("elicitations-container") ||
         clsLower.includes("generated-image-controls") ||
         clsLower.includes("visually-hidden") ||
         clsLower.includes("cdk-visually-hidden") ||
@@ -2064,7 +2251,8 @@ function __createBrowserTurnExtractor() {
         clsLower.includes("mjx_assistive_mathml") ||
         isCitationSourceContainer(node) ||
         isDeepResearchPlanElement(node) ||
-        isActionConfirmationElement(node)
+        isActionConfirmationElement(node) ||
+        capturedInteractiveNodes.has(node)
       ) {
         return "";
       }
@@ -2392,7 +2580,96 @@ function __createBrowserTurnExtractor() {
         .join("");
     }
 
-    // 1. Convert primary Markdown content root (strictly ignoring thinking / plan / canvas subtrees)
+    // 0. Scan ALL interactive cards (permission/extension opt-in, elicitation, confirmation, inline choices) BEFORE markdown conversion
+    //    so captured interactive cards are rendered faithfully with live passthrough buttons and excluded from duplicate markdown!
+    const interactiveCards = [];
+    const capturedInteractiveNodes = new Set();
+    const seenCardSigs = new Set();
+    const registerInteractiveCardNode = (el, opts = {}) => {
+      if (!el || capturedInteractiveNodes.has(el)) return;
+      for (const existing of capturedInteractiveNodes) {
+        if (existing.contains(el) || el.contains(existing)) return;
+      }
+      const card = extractInteractiveCardFromElement(el, opts);
+      if (!card) return;
+      const sig = `${card.title}|${card.actions.map((a) => a.label).join(",")}|${card.body.slice(0, 80)}`;
+      if (seenCardSigs.has(sig)) return;
+      seenCardSigs.add(sig);
+      capturedInteractiveNodes.add(el);
+      interactiveCards.push(card);
+    };
+
+    const targetedCardSelector = [
+      "action-card",
+      "remy-confirmation-card-v2",
+      "remy-confirmation-card",
+      "[data-test-id='action-confirmation-card']",
+      ".elicitations-container",
+      "elicitation-card",
+      "extension-opt-in",
+      "workspace-extension-opt-in",
+      "tool-consent-card",
+      "opt-in-card",
+      "consent-card",
+      "permission-card",
+      "gem-banner",
+      "[class*='extension-opt-in']",
+      "[class*='permission-card']",
+      "[class*='consent-card']",
+      "[class*='elicitation']",
+      "[class*='action-card']",
+      "[class*='opt-in']",
+    ].join(", ");
+    for (const candidate of rootEl.querySelectorAll(targetedCardSelector)) {
+      registerInteractiveCardNode(candidate);
+    }
+    // Universal heuristic fallback: any other visible container inside model-response holding clickable action buttons
+    // (e.g. new Google Drive / Workspace / Tool / Clarification cards with arbitrary Angular tag names!)
+    const allBtnCandidates = Array.from(rootEl.querySelectorAll('button, [role="button"]')).filter((btn) => {
+      if (!isVisibleDomElement(btn) || isInteractiveCardExcludedZone(btn)) return false;
+      for (const captured of capturedInteractiveNodes) {
+        if (captured.contains(btn)) return false;
+      }
+      const lbl = cleanTextNoIcons(btn);
+      if (!lbl || lbl.length > 60) return false;
+      if (/^(copy|复制|expand|collapse|展开|收起|show more|show less|更多|close|关闭|learn more|了解详情|review risks|查看风险|export|导出|open|打开)$/i.test(lbl)) {
+        return false;
+      }
+      return true;
+    });
+    for (const btn of allBtnCandidates) {
+      let host = btn.parentElement;
+      let bestHost = null;
+      let depth = 0;
+      while (host && host !== rootEl && depth < 6) {
+        const hTag = safeLowerTag(host);
+        if (
+          hTag === "model-response" ||
+          hTag === "response-container" ||
+          hTag === "structured-content-container" ||
+          hTag === "message-content"
+        ) {
+          break;
+        }
+        const txtLen = String(host.textContent || "").trim().length;
+        if (txtLen > 12 && txtLen <= 900) {
+          const btnCount = host.querySelectorAll('button, [role="button"]').length;
+          if (btnCount >= 1 && btnCount <= 8) {
+            bestHost = host;
+            if (hTag.includes("-") || /card|banner|prompt|dialog|confirm|consent|permission|opt|action|elicit/i.test(safeClassName(host))) {
+              break;
+            }
+          }
+        }
+        host = host.parentElement;
+        depth += 1;
+      }
+      if (bestHost) {
+        registerInteractiveCardNode(bestHost);
+      }
+    }
+
+    // 1. Convert primary Markdown content root (strictly ignoring thinking / plan / canvas / captured interactive subtrees)
     const mdRoot = findPrimaryMarkdownRoot(rootEl);
     let markdown = toMd(mdRoot, 0, false).replace(/\n{3,}/g, "\n\n").trim();
 
@@ -2515,9 +2792,17 @@ function __createBrowserTurnExtractor() {
     }
 
     let goalStatus = null;
+    let waitingForUser = null;
     const convHost =
       (typeof rootEl.closest === "function" && rootEl.closest(".conversation-container, .conversation-turn")) ||
       rootEl.parentElement;
+    const waitingBannerEl =
+      rootEl.querySelector("spark-waiting-for-user-banner, [data-test-id='waiting-for-user-banner']") ||
+      (convHost && convHost.querySelector("spark-waiting-for-user-banner, [data-test-id='waiting-for-user-banner']"));
+    if (waitingBannerEl && isVisibleDomElement(waitingBannerEl)) {
+      const waitMsg = cleanTextNoIcons(waitingBannerEl) || "Waiting for your input";
+      waitingForUser = { active: true, message: waitMsg };
+    }
     const goalFooterEl =
       rootEl.querySelector("remy-goal-status-footer, [data-test-id='remy-goal-status-footer']") ||
       (convHost && convHost.querySelector("remy-goal-status-footer, [data-test-id='remy-goal-status-footer']"));
@@ -2526,11 +2811,33 @@ function __createBrowserTurnExtractor() {
         goalFooterEl.querySelector(".processing-state-text, [data-test-id='status-text']") || goalFooterEl
       );
       if (label) {
+        const isWaiting =
+          /waiting for your input|waiting for input|waiting for user|needs? your (?:input|permission|confirmation)|等待.*输入|等待.*确认|需要.*确认|已暂停|paused/i.test(
+            label
+          ) ||
+          Boolean(
+            goalFooterEl.querySelector(
+              '[fonticon="pause_circle"], [fonticon="pause"], [fonticon="pause_circle_outline"], [data-mat-icon-name="pause_circle"], [data-mat-icon-name="pause"]'
+            )
+          );
         const isDone =
-          /complete|done|已完成|完成/i.test(label) ||
-          Boolean(goalFooterEl.querySelector('[fonticon="check_circle"], [data-mat-icon-name="check_circle"]'));
-        goalStatus = { status: isDone ? "complete" : "working", label };
+          !isWaiting &&
+          (/complete|done|已完成|完成/i.test(label) ||
+            Boolean(goalFooterEl.querySelector('[fonticon="check_circle"], [data-mat-icon-name="check_circle"]')));
+        goalStatus = { status: isWaiting ? "waiting" : isDone ? "complete" : "working", label };
+        if (isWaiting && !waitingForUser) {
+          waitingForUser = { active: true, message: label };
+        }
       }
+    }
+    if (!waitingForUser && interactiveCards.some((c) => c?.status === "pending")) {
+      waitingForUser = {
+        active: true,
+        message: goalStatus?.status === "waiting" ? goalStatus.label : "Waiting for your input",
+      };
+    }
+    if (!goalStatus && waitingForUser?.active) {
+      goalStatus = { status: "waiting", label: waitingForUser.message || "Waiting for your input" };
     }
 
     const thinkingScope = thoughtsEl || sparkEl;
@@ -2785,6 +3092,8 @@ function __createBrowserTurnExtractor() {
       feedbackState,
       deepResearchPlan,
       actionConfirmation,
+      interactiveCards,
+      waitingForUser,
       goalStatus,
       turnActions,
     };
@@ -2799,6 +3108,41 @@ function __createBrowserTurnExtractor() {
       return extractUserTurnElement(el);
     }
     return extractModelTurnElement(el);
+  }
+
+  function attachActivePageDialogsToTurns(doc, turns) {
+    if (!doc || !Array.isArray(turns) || turns.length === 0) return turns;
+    let lastModel = null;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      if (turns[i]?.role === "model") {
+        lastModel = turns[i];
+        break;
+      }
+    }
+    if (!lastModel) return turns;
+    const dialogs = Array.from(doc.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]'));
+    for (const dlg of dialogs) {
+      if (!isVisibleDomElement(dlg)) continue;
+      const textSample = String(dlg.textContent || "").trim();
+      if (!textSample || textSample.length > 2000) continue;
+      // Ignore Gemini's own settings/help/share/feedback/cookie/account modals
+      if (/keyboard shortcuts|settings|dark theme|help center|public link|share chat|send feedback|sign in to google|delete chat|rename chat|快捷键|深色主题|删除对话|重命名对话|分享链接/i.test(textSample)) {
+        continue;
+      }
+      const card = extractInteractiveCardFromElement(dlg, { cardKindHint: "dialog" });
+      if (!card || card.actions.length === 0) continue;
+      if (!Array.isArray(lastModel.interactiveCards)) lastModel.interactiveCards = [];
+      const dup = lastModel.interactiveCards.some(
+        (existing) => existing.title === card.title && existing.actions.map((a) => a.label).join(",") === card.actions.map((a) => a.label).join(",")
+      );
+      if (!dup) {
+        lastModel.interactiveCards.push(card);
+        if (card.status === "pending" && !lastModel.waitingForUser?.active) {
+          lastModel.waitingForUser = { active: true, message: "Waiting for your input" };
+        }
+      }
+    }
+    return turns;
   }
 
   function extractConversationDocument(doc = document) {
@@ -2817,7 +3161,7 @@ function __createBrowserTurnExtractor() {
           turns.push(extractModelTurnElement(mr));
         }
       }
-      if (turns.length > 0) return turns;
+      if (turns.length > 0) return attachActivePageDialogsToTurns(doc, turns);
     }
 
     const nodes = doc.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']");
@@ -2825,7 +3169,7 @@ function __createBrowserTurnExtractor() {
       const turn = extractTurnElement(node);
       if (turn) turns.push(turn);
     }
-    return turns;
+    return attachActivePageDialogsToTurns(doc, turns);
   }
 
   return {
@@ -3344,8 +3688,126 @@ function normalizeGoalStatus(rawStatus) {
   if (!rawStatus || typeof rawStatus !== "object") return null;
   const label = String(rawStatus.label || "").trim();
   if (!label) return null;
-  const status = String(rawStatus.status || "").toLowerCase() === "working" ? "working" : "complete";
+  const rawState = String(rawStatus.status || "").toLowerCase();
+  const isWaiting =
+    rawState === "waiting" ||
+    rawState === "paused" ||
+    /waiting for your input|waiting for input|waiting for user|needs? your (?:input|permission|confirmation)|等待.*输入|等待.*确认|需要.*确认|已暂停/i.test(
+      label
+    );
+  const status = isWaiting ? "waiting" : rawState === "working" ? "working" : "complete";
   return { status, label };
+}
+
+function normalizeInteractiveCards(rawCards, turnSeed = "") {
+  if (!Array.isArray(rawCards) || rawCards.length === 0) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < rawCards.length; i += 1) {
+    const c = rawCards[i];
+    if (!c || typeof c !== "object") continue;
+    const rawActions = Array.isArray(c.actions) ? c.actions : [];
+    const actions = rawActions
+      .map((a, idx) => {
+        const label = String(a?.label ?? "").trim();
+        if (!label) return null;
+        const variant = String(a?.variant || "").toLowerCase() === "primary" ? "primary" : "secondary";
+        const role = ["confirm", "dismiss", "option"].includes(String(a?.role || "").toLowerCase())
+          ? String(a.role).toLowerCase()
+          : variant === "primary"
+            ? "confirm"
+            : "option";
+        return {
+          actionId: String(a?.actionId || `act_${idx}`),
+          index: Number.isInteger(a?.index) ? a.index : idx,
+          label: label.slice(0, 80),
+          ariaLabel: String(a?.ariaLabel || "").trim().slice(0, 120),
+          variant,
+          role,
+          disabled: Boolean(a?.disabled),
+        };
+      })
+      .filter(Boolean);
+    const rawInputs = Array.isArray(c.inputs) ? c.inputs : [];
+    const inputs = rawInputs
+      .map((inp, idx) => ({
+        index: Number.isInteger(inp?.index) ? inp.index : idx,
+        type: String(inp?.type || "text").toLowerCase().slice(0, 24),
+        name: String(inp?.name || "").trim().slice(0, 64),
+        label: String(inp?.label || "").trim().slice(0, 120),
+        placeholder: String(inp?.placeholder || "").trim().slice(0, 120),
+        value: String(inp?.value || "").trim().slice(0, 500),
+        checked: Boolean(inp?.checked),
+      }))
+      .slice(0, 12);
+    if (actions.length === 0 && inputs.length === 0) continue;
+    const title = String(c.title || "").trim().slice(0, 160) || "需要确认";
+    const body = String(c.body || "").trim().slice(0, 800);
+    const codeBlock = String(c.codeBlock || "").trim().slice(0, 4000);
+    const links = Array.isArray(c.links)
+      ? c.links
+          .map((l) => {
+            const url = extractSafeHttpUrl(String(l?.url || ""));
+            if (!url) return null;
+            return { label: String(l?.label || "Learn more").trim().slice(0, 60), url };
+          })
+          .filter(Boolean)
+          .slice(0, 6)
+      : [];
+    const rawKind = String(c.kind || "confirmation").trim().toLowerCase();
+    const kind = ["permission", "confirmation", "elicitation", "choice", "dialog", "banner"].includes(rawKind)
+      ? rawKind
+      : "confirmation";
+    const rawStatus = String(c.status || "").trim().toLowerCase();
+    const status =
+      rawStatus === "resolved" || rawStatus === "completed"
+        ? "resolved"
+        : actions.some((a) => !a.disabled) || inputs.length > 0
+          ? "pending"
+          : "resolved";
+    const sig = `${title}|${actions.map((a) => a.label).join(",")}|${body.slice(0, 60)}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    const cardId =
+      String(c.cardId || "").trim() ||
+      `ic_${crypto.createHash("sha256").update(`${turnSeed}|${i}|${sig}`).digest("hex").slice(0, 16)}`;
+    const iconUrl = extractSafeHttpUrl(String(c.iconUrl || ""));
+    out.push({
+      cardId,
+      sourceTag: String(c.sourceTag || "").trim().slice(0, 48),
+      kind,
+      status,
+      title,
+      body,
+      codeBlock,
+      ...(iconUrl ? { iconUrl } : {}),
+      links,
+      actions,
+      inputs,
+      isRemyConfirm: Boolean(c.isRemyConfirm),
+    });
+  }
+  return out;
+}
+
+function normalizeWaitingForUser(rawWaiting, interactiveCards = [], actionConfirmation = null, goalStatus = null) {
+  if (rawWaiting && typeof rawWaiting === "object" && rawWaiting.active) {
+    return {
+      active: true,
+      message: String(rawWaiting.message || "Waiting for your input").trim().slice(0, 160),
+    };
+  }
+  if (
+    actionConfirmation?.status === "pending" ||
+    (Array.isArray(interactiveCards) && interactiveCards.some((c) => c?.status === "pending")) ||
+    goalStatus?.status === "waiting"
+  ) {
+    return {
+      active: true,
+      message: String(goalStatus?.label || "Waiting for your input").trim().slice(0, 160),
+    };
+  }
+  return null;
 }
 
 function normalizeDeepResearchPlan(rawPlan) {
@@ -3485,10 +3947,15 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   const feedbackState =
     role === "model" && ALLOWED_FEEDBACK_STATES.includes(rawFeedback) ? rawFeedback : "none";
 
-  // Deep Research Plan, Action Confirmation & Goal Status
+  // Deep Research Plan, Action Confirmation, Interactive Cards & Goal Status
   const deepResearchPlan = role === "model" ? normalizeDeepResearchPlan(src.deepResearchPlan) : null;
   const actionConfirmation = role === "model" ? normalizeActionConfirmation(src.actionConfirmation) : null;
-  const goalStatus = role === "model" ? normalizeGoalStatus(src.goalStatus) : null;
+  const interactiveCards = role === "model" ? normalizeInteractiveCards(src.interactiveCards, turnSeed) : [];
+  const rawGoalStatus = role === "model" ? normalizeGoalStatus(src.goalStatus) : null;
+  const waitingForUser =
+    role === "model" ? normalizeWaitingForUser(src.waitingForUser, interactiveCards, actionConfirmation, rawGoalStatus) : null;
+  const goalStatus =
+    rawGoalStatus || (waitingForUser?.active ? { status: "waiting", label: waitingForUser.message || "Waiting for your input" } : null);
 
   // Turn actions
   const rawActions = src.turnActions && typeof src.turnActions === "object" ? src.turnActions : {};
@@ -3534,6 +4001,8 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     feedbackState,
     deepResearchPlan,
     actionConfirmation,
+    interactiveCards,
+    waitingForUser,
     goalStatus,
     turnActions,
   };

@@ -229,6 +229,7 @@ export function createSidebar(options = {}) {
 
   let listRequestSeq = 0;
   let paginationSeq = 0;
+  let selectSeq = 0;
   let inFlightPagination = false;
   let searchTimer = null;
   let pendingSearchResolve = null;
@@ -251,15 +252,45 @@ export function createSidebar(options = {}) {
   let rootEl = null;
   let scrimEl = null;
   let searchInputEl = null;
+  let scrollAreaEl = null;
   let inlineBannerHostEl = null;
   let activePopoverEl = null;
   let activeSettingsPopoverEl = null;
   let activeRenameBackdropEl = null;
   let unsubscribeStore = null;
+  let lastSidebarStoreSig = "";
   let pagehideBound = false;
   let resizeBound = false;
   let searchExpanded = false;
   let moreExpanded = false;
+
+  function computeSidebarStoreSignature(st) {
+    if (!st || typeof st !== "object") return "";
+    const u = st.user && typeof st.user === "object"
+      ? `${st.user.id || ""}|${st.user.username || ""}|${st.user.role || ""}|${st.user.displayName || ""}|${st.user.avatarUrl || ""}|${st.user.tier || ""}`
+      : "";
+    const packList = (arr) =>
+      Array.isArray(arr)
+        ? arr
+            .map((c) => `${c?.cid || ""}:${c?.title || ""}:${c?.pinned ? 1 : 0}:${c?.isGenerating ? 1 : 0}:${c?.hasTask ? 1 : 0}`)
+            .join(",")
+        : "";
+    return [
+      st.view || "",
+      st.cid || "",
+      st.isTemporary ? 1 : 0,
+      st.tempId || "",
+      st.sidebarCollapsed ? 1 : 0,
+      st.mobileDrawerOpen ? 1 : 0,
+      st.theme || "",
+      st.conversationsQuery || "",
+      st.conversationsLoading ? 1 : 0,
+      st.conversationsHasMore ? 1 : 0,
+      u,
+      packList(st.pinnedConversations),
+      packList(st.conversations),
+    ].join("||");
+  }
 
   function getRole() {
     return isAdminRole(store.getState().user) ? "admin" : "user";
@@ -771,6 +802,11 @@ export function createSidebar(options = {}) {
     store.startNewConversation({ temporary: false });
     prevStoreIsTemporary = false;
     prevStoreTempId = "";
+    try {
+      onNewChat?.({ temporary: false, fromTempExit: true });
+    } catch {
+      // 忽略回调异常
+    }
     render();
     emitStateChange();
     return disposed;
@@ -778,7 +814,8 @@ export function createSidebar(options = {}) {
 
   async function selectConversation(cid) {
     const targetCid = normalizeText(cid);
-    if (!targetCid) return;
+    if (!targetCid || targetCid === "__pending__") return;
+    const seq = ++selectSeq;
     closeConversationMenu();
     closeSettingsMenu();
     closeRenameModal();
@@ -787,21 +824,30 @@ export function createSidebar(options = {}) {
     const state = store.getState();
     if (state.isTemporary || activeTempId) {
       await disposeActiveTempChat({ reason: "select_conversation" });
+      if (destroyed || seq !== selectSeq) return;
     }
 
+    const latestState = store.getState();
     const item =
-      state.pinnedConversations.find((c) => c.cid === targetCid) ||
-      state.conversations.find((c) => c.cid === targetCid) ||
+      latestState.pinnedConversations.find((c) => c.cid === targetCid) ||
+      latestState.conversations.find((c) => c.cid === targetCid) ||
       null;
 
-    store.setView("chat");
-    store.setActiveConversation(targetCid, { isTemporary: false });
+    if (latestState.view !== "chat") {
+      store.setView("chat");
+    }
+    if (latestState.cid !== targetCid || latestState.isTemporary) {
+      store.setActiveConversation(targetCid, { isTemporary: false });
+    }
     closeMobileDrawerInternal();
 
     if (typeof onSelectConversation === "function") {
       await onSelectConversation({ cid: targetCid, item });
+      if (destroyed || seq !== selectSeq) return;
     }
-    render();
+    if (!unsubscribeStore) {
+      render();
+    }
     emitStateChange();
   }
 
@@ -1022,6 +1068,11 @@ export function createSidebar(options = {}) {
       if (latestState.cid === targetCid && !latestState.isTemporary) {
         if (latestState.view === "chat") {
           store.startNewConversation({ temporary: false });
+          try {
+            onNewChat?.({ temporary: false, deletedCid: targetCid });
+          } catch {
+            // 忽略回调异常
+          }
         } else {
           store.setActiveConversation("", { isTemporary: false, tempId: null });
         }
@@ -1642,6 +1693,9 @@ export function createSidebar(options = {}) {
     scrimEl.className = mobileOpen ? "gem-ws-sidebar-scrim is-open" : "gem-ws-sidebar-scrim";
     scrimEl.setAttribute("aria-hidden", mobileOpen ? "false" : "true");
 
+    const prevScrollTop =
+      scrollAreaEl && Number.isFinite(Number(scrollAreaEl.scrollTop)) ? Number(scrollAreaEl.scrollTop) : 0;
+
     rootEl.className = [
       "gem-ws-sidebar",
       collapsed ? "is-collapsed" : "",
@@ -1651,6 +1705,7 @@ export function createSidebar(options = {}) {
       .join(" ");
     rootEl.setAttribute("data-collapsed", collapsed ? "true" : "false");
     rootEl.innerHTML = "";
+    lastSidebarStoreSig = computeSidebarStoreSignature(state);
 
     // 顶部栏：展开态左侧 Gemini + 右侧搜索/折叠；折叠态顶部展示星标按钮（点击展开，1:1 对齐 off_desk_sidebar_collapsed.png）
     const topBar = doc.createElement("div");
@@ -2110,6 +2165,10 @@ export function createSidebar(options = {}) {
     rootEl.appendChild(navList);
     rootEl.appendChild(scrollArea);
     rootEl.appendChild(footer);
+    scrollAreaEl = scrollArea;
+    if (prevScrollTop > 0) {
+      scrollAreaEl.scrollTop = prevScrollTop;
+    }
 
     if (wasSearchFocused && searchInputEl) {
       searchInputEl.focus?.();
@@ -2164,7 +2223,12 @@ export function createSidebar(options = {}) {
         }
         prevStoreIsTemporary = nowTemp && nextState.view === "chat";
         prevStoreTempId = nowTemp && nextState.view === "chat" ? newTempId : "";
-        render();
+
+        // 仅在侧边栏真正关心的状态发生变化时重绘，避免流式/正文更新时频繁重建 DOM 打断点击
+        const nextSig = computeSidebarStoreSignature(nextState);
+        if (nextSig !== lastSidebarStoreSig) {
+          render();
+        }
       });
     }
 

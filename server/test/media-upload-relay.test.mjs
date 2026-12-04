@@ -490,8 +490,11 @@ describe("M01 end-to-end streaming media & upload relay via local SOCKS5h proxy 
 
   let legacyImageMap = new Map();
   let uploadRelayInstance;
+  let prevNativeX11;
 
   before(async () => {
+    prevNativeX11 = process.env.CHROME_NATIVE_X11;
+    process.env.CHROME_NATIVE_X11 = "0";
     certs = generateTestCaAndServerCert(tempCertDir);
     testSecretHex = crypto.randomBytes(32).toString("hex");
     dbMod.setConfig("relay_secret", testSecretHex);
@@ -711,6 +714,8 @@ describe("M01 end-to-end streaming media & upload relay via local SOCKS5h proxy 
   });
 
   after(async () => {
+    if (prevNativeX11 === undefined) delete process.env.CHROME_NATIVE_X11;
+    else process.env.CHROME_NATIVE_X11 = prevNativeX11;
     if (originalTlsConnect) {
       cjsTls.connect = originalTlsConnect;
     }

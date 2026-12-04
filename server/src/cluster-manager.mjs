@@ -699,7 +699,15 @@ export function createClusterManager({
         }
         upstreamRes.on("data", (chunk) => {
           if (!res.destroyed && !res.writableEnded) {
-            res.write(chunk);
+            const ok = res.write(chunk);
+            if (!ok && typeof upstreamRes.pause === "function") {
+              upstreamRes.pause();
+              res.once("drain", () => {
+                if (!upstreamRes.destroyed) {
+                  upstreamRes.resume?.();
+                }
+              });
+            }
           }
         });
         upstreamRes.on("end", () => {

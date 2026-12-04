@@ -218,7 +218,9 @@ function createAppController() {
   let currentMode = "boot"; // boot | login | remote-login | workspace | slave-admin
   let serverNodeType = "master"; // master | slave
   let pendingPostLoginHash = "";
-  let suppressingHashChange = false;
+  let expectedSilentHash = "";
+  const pendingWorkspaceTimers = new Set();
+  let bgRunningPollTimer = null;
 
   // Workspace controller instances
   let sidebarCtrl = null;
@@ -276,17 +278,112 @@ function createAppController() {
     return sharedLightbox;
   }
 
-  function updateHashSilently(nextHash) {
-    if (window.location.hash === nextHash) return;
-    suppressingHashChange = true;
-    try {
-      window.history.replaceState(null, "", nextHash);
-    } catch {
-      window.location.hash = nextHash;
-    } finally {
-      queueMicrotask(() => {
-        suppressingHashChange = false;
+  function scheduleWorkspaceTimeout(fn, delayMs) {
+    const id = setTimeout(() => {
+      pendingWorkspaceTimers.delete(id);
+      fn();
+    }, delayMs);
+    pendingWorkspaceTimers.add(id);
+    return id;
+  }
+
+  function clearAllWorkspaceTimers() {
+    for (const id of Array.from(pendingWorkspaceTimers)) {
+      clearTimeout(id);
+    }
+    pendingWorkspaceTimers.clear();
+    if (bgRunningPollTimer) {
+      clearInterval(bgRunningPollTimer);
+      bgRunningPollTimer = null;
+    }
+  }
+
+  function ensureBackgroundTaskPoller() {
+    if (bgRunningPollTimer) return;
+    bgRunningPollTimer = setInterval(() => {
+      if (currentMode !== "workspace" || !sidebarCtrl) {
+        clearInterval(bgRunningPollTimer);
+        bgRunningPollTimer = null;
+        return;
+      }
+      const st = appStore.getState();
+      const allItems = [...(st.pinnedConversations || []), ...(st.conversations || [])];
+      const hasBgRunning = allItems.some((c) => {
+        if (!c?.isGenerating) return false;
+        const cidStr = String(c.cid || "");
+        if (!cidStr || cidStr.startsWith("__pending__")) return false;
+        if (activeChatStream && activeChatStream.cid === cidStr) return false;
+        return true;
       });
+      if (!hasBgRunning) {
+        clearInterval(bgRunningPollTimer);
+        bgRunningPollTimer = null;
+        return;
+      }
+      void sidebarCtrl.loadConversations({ force: true });
+    }, 6000);
+  }
+
+  function clearSidebarGeneratingState({ cid = "", requestId = "", removeOrphanPending = true } = {}) {
+    const st = appStore.getState();
+    const cleanCid = String(cid || "").trim();
+    const pendingCid = requestId ? `__pending__${requestId}` : "";
+    const patchList = (list) => {
+      let changed = false;
+      const out = [];
+      for (const item of Array.isArray(list) ? list : []) {
+        const iCid = String(item?.cid || "").trim();
+        const isOrphanPending = Boolean(pendingCid && iCid === pendingCid);
+        if (isOrphanPending && removeOrphanPending) {
+          changed = true;
+          continue;
+        }
+        const matchByCid = Boolean(cleanCid && iCid === cleanCid);
+        const matchByReq = Boolean(requestId && String(item?.activeRequestId || "") === requestId);
+        if (matchByCid || matchByReq || isOrphanPending) {
+          if (item.isGenerating || item.activeRequestId || item.pendingConfirmation) {
+            changed = true;
+            out.push({
+              ...item,
+              isGenerating: false,
+              activeRequestId: "",
+              pendingConfirmation: false,
+            });
+            continue;
+          }
+        }
+        out.push(item);
+      }
+      return { changed, out };
+    };
+    const nextPinned = patchList(st.pinnedConversations);
+    const nextConvs = patchList(st.conversations);
+    if (nextPinned.changed || nextConvs.changed) {
+      appStore.setConversations({
+        items: nextConvs.out,
+        pinnedItems: nextPinned.out,
+        cursor: st.conversationsCursor,
+        hasMore: st.conversationsHasMore,
+        append: false,
+      });
+    }
+  }
+
+  function updateHashSilently(nextHash) {
+    const target = String(nextHash || "#/chat");
+    if (window.location.hash === target) return;
+    expectedSilentHash = target;
+    try {
+      window.history.replaceState(null, "", target);
+    } catch {
+      // Fall through to location.hash below
+    }
+    // Under Chromium replaceState IPC throttling, replaceState may silently no-op; verify and fallback!
+    if (window.location.hash !== target) {
+      expectedSilentHash = target;
+      window.location.hash = target;
+    } else {
+      expectedSilentHash = "";
     }
   }
 
@@ -319,6 +416,7 @@ function createAppController() {
 
   function destroyWorkspaceShell() {
     closeComputerPopover();
+    clearAllWorkspaceTimers();
     abortActiveChatStreamOnly();
     abortConvLoad();
     if (unsubscribeWorkspaceStore) {
@@ -1301,11 +1399,22 @@ function createAppController() {
   function computeAwaitingConfirmation(turnsList = []) {
     if (!Array.isArray(turnsList) || turnsList.length === 0) return false;
     const lastTurn = turnsList[turnsList.length - 1];
-    return Boolean(
+    const hasPendingActionConfirm = Boolean(
       lastTurn?.actionConfirmation &&
         (lastTurn.actionConfirmation.status === "pending" ||
           lastTurn.actionConfirmation.status === "executing"),
     );
+    const hasPendingInteractive = Boolean(
+      Array.isArray(lastTurn?.interactiveCards) &&
+        lastTurn.interactiveCards.some(
+          (c) => c && (c.status === "pending" || c.status === "executing"),
+        ),
+    );
+    const isWaitingGoal = Boolean(
+      lastTurn?.waitingForUser?.active ||
+        String(lastTurn?.goalStatus?.status || "").toLowerCase() === "waiting",
+    );
+    return hasPendingActionConfirm || hasPendingInteractive || isWaitingGoal;
   }
 
   function syncChatEmptyState(turns = null) {
@@ -1600,7 +1709,13 @@ function createAppController() {
       return;
     }
     if (cleanCid.startsWith("__pending__")) {
+      // Do not clobber URL hash or active stream when clicking a still-pending row
       return;
+    }
+
+    // If user switches away while a background stream is running, keep sidebar poller alive so its spinner clears on finish
+    if (activeChatStream?.cid && activeChatStream.cid !== cleanCid) {
+      ensureBackgroundTaskPoller();
     }
 
     abortActiveChatStreamOnly();
@@ -1624,7 +1739,7 @@ function createAppController() {
     syncViewVisibility(appStore.getState());
 
     try {
-      const data = await api.getConversation(cleanCid);
+      const data = await api.getConversation(cleanCid, { signal: ctrl.signal });
       if (myEpoch !== convLoadEpoch || ctrl.signal.aborted) return;
       const turns = Array.isArray(data?.turns) ? data.turns : [];
       const rawTaskMeta =
@@ -1636,12 +1751,42 @@ function createAppController() {
       const hasTaskSteps = turns.some(
         (t) => t?.role === "model" && Array.isArray(t?.thinking?.steps) && t.thinking.steps.length > 0,
       );
-      const hasComputerUse = Boolean(rawTaskMeta.hasComputerUse || hasTaskSteps || lastGoalLabel);
+      const hasPendingCard = computeAwaitingConfirmation(turns);
+      const hasComputerUse = Boolean(rawTaskMeta.hasComputerUse || hasTaskSteps || lastGoalLabel || hasPendingCard);
       const planStatusText = String(rawTaskMeta.planStatusText || lastGoalLabel || "").trim();
       activeConvTaskMeta =
-        hasComputerUse || planStatusText || rawTaskMeta.pendingConfirmation
-          ? { ...rawTaskMeta, hasComputerUse, planStatusText }
+        hasComputerUse || planStatusText || rawTaskMeta.pendingConfirmation || hasPendingCard
+          ? {
+              ...rawTaskMeta,
+              hasComputerUse,
+              planStatusText,
+              pendingConfirmation: Boolean(rawTaskMeta.pendingConfirmation || hasPendingCard),
+            }
           : null;
+
+      // Restore conversation's real model & mode (fixes Bug #1: Task/Neon resetting to Hydrogen on refresh!)
+      const savedPrefs = appStore.getConversationPrefs?.(cleanCid) || null;
+      const detectedMode =
+        data?.mode === "task" || data?.taskMeta?.mode === "task" || hasComputerUse
+          ? "task"
+          : savedPrefs?.mode === "task"
+            ? "task"
+            : data?.mode === "chat"
+              ? "chat"
+              : "";
+      const detectedModel = String(
+        data?.model || data?.taskMeta?.model || savedPrefs?.model || "",
+      ).trim();
+      if (detectedMode && appStore.getState().mode !== detectedMode) {
+        appStore.setMode(detectedMode);
+      }
+      if (detectedModel && appStore.getState().model !== detectedModel) {
+        appStore.setModel(detectedModel);
+      }
+      if (detectedMode || detectedModel) {
+        appStore.recordConversationPrefs?.(cleanCid, { mode: detectedMode, model: detectedModel });
+      }
+
       appStore.recordOwnedCid?.(cleanCid);
       convLoading = false;
       const hasGeneratedImages = turns.some(
@@ -1655,10 +1800,10 @@ function createAppController() {
           ),
       );
       const isMobileViewport = typeof window !== "undefined" && Number(window.innerWidth) <= 768;
-      if (hasGeneratedImages && !isMobileViewport) {
+      if (hasGeneratedImages && !isMobileViewport && appStore.getState().mode !== "task") {
         if (!appStore.getState().tools.includes("image_gen")) {
           autoImageToolActive = true;
-          appStore.setTools(["image_gen"]);
+          appStore.setTools([...appStore.getState().tools, "image_gen"]);
         }
       } else if (autoImageToolActive) {
         autoImageToolActive = false;
@@ -1674,6 +1819,9 @@ function createAppController() {
       const resumeReqId = String(data?.activeRequestId || "").trim();
       if (resumeReqId && data?.isUpstreamGenerating && typeof api.resumeChatStream === "function") {
         attachToBackgroundStream({ cid: cleanCid, requestId: resumeReqId, existingTurns: turns });
+      } else {
+        // Ensure stale sidebar spinner clears if backend confirmed this conversation is no longer generating
+        clearSidebarGeneratingState({ cid: cleanCid, removeOrphanPending: false });
       }
     } catch (err) {
       if (myEpoch !== convLoadEpoch || ctrl.signal.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR" || err?.cancelled) return;
@@ -1887,15 +2035,28 @@ function createAppController() {
           return;
         }
         turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
+        if (ev === "action_confirmation" || ev === "interactive_cards") {
+          syncChatEmptyState();
+          syncViewVisibility(appStore.getState());
+        }
         if (ev === "done") {
           finishChatStream(reqId, cleanCid, false);
         } else {
           scrollChatToBottom({ force: false });
         }
       },
-      onError: () => {
+      onError: (err) => {
         if (activeChatStream?.requestId === reqId) {
+          turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => ({
+            ...prev,
+            isStreaming: false,
+            thinking: { ...(prev.thinking || {}), isThinking: false },
+          }));
           finishChatStream(reqId, cleanCid, false);
+          // If the background job finished just before resume connected (404), re-fetch completed conversation cleanly!
+          if (Number(err?.status) === 404 && appStore.getState().cid === cleanCid) {
+            void openConversation(cleanCid);
+          }
         }
       },
       onDone: () => {
@@ -2051,6 +2212,10 @@ function createAppController() {
               currentStreamCid = String(data.cid).trim();
               if (!isTemporary) {
                 appStore.recordOwnedCid?.(currentStreamCid);
+                appStore.recordConversationPrefs?.(currentStreamCid, {
+                  mode: payload.mode || appStore.getState().mode,
+                  model: payload.model || appStore.getState().model,
+                });
                 upsertSidebarOptimisticItem({
                   cid: currentStreamCid,
                   replaceCid: pendingSidebarCid,
@@ -2127,23 +2292,53 @@ function createAppController() {
           }
 
           turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
+          if (ev === "action_confirmation" || ev === "interactive_cards") {
+            const hasWaiting =
+              Boolean(data?.waitingForUser?.active) ||
+              data?.actionConfirmation?.status === "pending" ||
+              (Array.isArray(data?.interactiveCards) && data.interactiveCards.some((c) => c?.status === "pending"));
+            if (hasWaiting) {
+              activeConvTaskMeta = {
+                ...(activeConvTaskMeta || {}),
+                hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse || isTaskSubmit),
+                planStatusText:
+                  String(data?.waitingForUser?.message || data?.goalStatus?.label || activeConvTaskMeta?.planStatusText || "Waiting for your input").trim(),
+                pendingConfirmation: true,
+              };
+            }
+            syncChatEmptyState();
+            syncViewVisibility(appStore.getState());
+          }
           if (ev === "done") {
             if (isTaskSubmit || activeConvTaskMeta) {
               const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
+              const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);
               const hasSteps =
                 Array.isArray(data?.turn?.thinking?.steps) && data.turn.thinking.steps.length > 0;
               const prevBadge = String(activeConvTaskMeta?.planStatusText || "").trim();
-              const resolvedDoneBadge =
-                finalGoalLabel ||
-                (prevBadge && !/^getting started$/i.test(prevBadge) ? prevBadge : "Complete");
+              const resolvedDoneBadge = data?.stopped
+                ? ""
+                : finalGoalLabel ||
+                  (hasPending
+                    ? "Waiting for your input"
+                    : prevBadge && !/^getting started$/i.test(prevBadge)
+                      ? prevBadge
+                      : "Complete");
               activeConvTaskMeta = {
                 ...(activeConvTaskMeta || {}),
                 hasComputerUse: Boolean(
                   data?.hasComputer || hasSteps || activeConvTaskMeta?.hasComputerUse || isTaskSubmit,
                 ),
                 planStatusText: resolvedDoneBadge,
+                pendingConfirmation: hasPending && !data?.stopped,
               };
               syncViewVisibility(appStore.getState());
+            }
+            if (!isTemporary && currentStreamCid) {
+              appStore.recordConversationPrefs?.(currentStreamCid, {
+                mode: payload.mode || appStore.getState().mode,
+                model: payload.model || appStore.getState().model,
+              });
             }
             finishChatStream(requestId, currentStreamCid, isTemporary);
           } else {
@@ -2251,13 +2446,13 @@ function createAppController() {
         return !t || /^(untitled chat|未命名对话|新对话)$/i.test(t) || (provisionalTitle && t === provisionalTitle);
       };
       void sidebarCtrl?.loadConversations?.({ force: true })?.then?.(() => {
-        // 新建对话刚结束时 Google 异步总结标题可能需要几秒，在 4s 和 12s 轻量回刷自动切换真实标题
+        // 新建对话刚结束时 Google 异步总结标题可能需要几秒，在 4.5s 和 12.5s 轻量回刷自动切换真实标题
         if (needsTitleRefresh()) {
-          setTimeout(() => {
+          scheduleWorkspaceTimeout(() => {
             if (!appStore.getState()?.activeStream?.active && needsTitleRefresh()) {
               void sidebarCtrl?.loadConversations?.({ force: true })?.then?.(() => {
                 if (needsTitleRefresh()) {
-                  setTimeout(() => {
+                  scheduleWorkspaceTimeout(() => {
                     if (!appStore.getState()?.activeStream?.active && needsTitleRefresh()) {
                       void sidebarCtrl?.loadConversations?.({ force: true });
                     }
@@ -2272,11 +2467,22 @@ function createAppController() {
   }
 
   function handleChatStreamFailure(requestId, modelTurnIndex, message) {
+    const failedCid = activeChatStream?.requestId === requestId ? activeChatStream.cid : appStore.getState().cid;
     if (activeChatStream?.requestId === requestId) {
       activeChatStream = null;
     }
     appStore.clearQueueState();
     appStore.endStream(requestId);
+    clearSidebarGeneratingState({ cid: failedCid, requestId, removeOrphanPending: !failedCid });
+    if (activeConvTaskMeta) {
+      activeConvTaskMeta = {
+        ...activeConvTaskMeta,
+        planStatusText: /complete|done|已完成|完成/i.test(String(activeConvTaskMeta.planStatusText || ""))
+          ? activeConvTaskMeta.planStatusText
+          : "",
+        pendingConfirmation: false,
+      };
+    }
 
     // 完整保留已输出的半段内容（含未闭合公式代码平滑渲染与已完成图片），绝不自动重放写请求
     turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => {
@@ -2310,6 +2516,8 @@ function createAppController() {
     };
     renderChatErrorBar();
     syncChatEmptyState();
+    syncViewVisibility(appStore.getState());
+    void sidebarCtrl?.loadConversations?.({ force: true });
   }
 
   async function stopActiveChatStream() {
@@ -2325,6 +2533,11 @@ function createAppController() {
     }
     activeChatStream = null;
 
+    // Also abort any in-flight turn mutation (confirm / interactive card / edit / regenerate)
+    try {
+      turnRenderer?.abortActiveMutation?.();
+    } catch {}
+
     if (active && Number.isInteger(active.modelTurnIndex)) {
       turnRenderer?.updateTurn?.(active.modelTurnIndex, (prev) => ({
         ...prev,
@@ -2332,12 +2545,40 @@ function createAppController() {
         stopped: true,
         thinking: { ...(prev.thinking || {}), isThinking: false },
       }));
+    } else {
+      // Ensure any streaming model turn in the current conversation stops spinning immediately
+      const curTurns = turnRenderer?.getTurns?.() || [];
+      for (const t of curTurns) {
+        if (t?.role === "model" && t.isStreaming) {
+          turnRenderer?.updateTurn?.(t.turnIndex, (prev) => ({
+            ...prev,
+            isStreaming: false,
+            stopped: true,
+            thinking: { ...(prev.thinking || {}), isThinking: false },
+          }));
+        }
+      }
     }
 
     appStore.clearQueueState();
-    if (requestId) {
-      appStore.endStream(requestId);
+    appStore.endStream(requestId || "");
+    appStore.setTaskPaused(true);
+
+    // Immediately clear sidebar spinner & top-right Task status pill (fixes Bug #2: no F5 needed!)
+    clearSidebarGeneratingState({ cid, requestId, removeOrphanPending: !cid });
+    if (activeConvTaskMeta) {
+      activeConvTaskMeta = {
+        ...activeConvTaskMeta,
+        planStatusText: /complete|done|已完成|完成/i.test(String(activeConvTaskMeta.planStatusText || ""))
+          ? activeConvTaskMeta.planStatusText
+          : "",
+        pendingConfirmation: false,
+      };
     }
+    const updatedTurns = turnRenderer?.getTurns?.() || [];
+    appStore.setActiveTurns(updatedTurns);
+    syncChatEmptyState(updatedTurns);
+    syncViewVisibility(appStore.getState());
 
     overlayManager.toast(UI_COPY.streaming.stoppedRetained, { type: "info" });
 
@@ -2346,6 +2587,9 @@ function createAppController() {
     } catch {
       // 幂等止损接口网络异常不影响本地已保留内容
     }
+    // Force-refresh sidebar & task list from server immediately after backend confirms stop
+    clearSidebarGeneratingState({ cid, requestId, removeOrphanPending: !cid });
+    void sidebarCtrl?.loadConversations?.({ force: true });
   }
 
   async function cancelActiveChatQueue() {
@@ -2361,12 +2605,17 @@ function createAppController() {
     }
     activeChatStream = null;
     appStore.clearQueueState();
-    if (requestId) {
-      appStore.endStream(requestId);
+    appStore.endStream(requestId || "");
+    clearSidebarGeneratingState({ cid, requestId, removeOrphanPending: !cid });
+    if (activeConvTaskMeta) {
+      activeConvTaskMeta = { ...activeConvTaskMeta, planStatusText: "", pendingConfirmation: false };
     }
+    syncChatEmptyState();
+    syncViewVisibility(appStore.getState());
     try {
       await api.stopGeneration({ requestId, cid });
     } catch {}
+    void sidebarCtrl?.loadConversations?.({ force: true });
     overlayManager.toast(UI_COPY.confirmToast.actionCancelled, { type: "info" });
   }
 
@@ -2484,9 +2733,7 @@ function createAppController() {
         store: appStore,
         overlays: overlayManager,
         api,
-        onPauseTask: () => {
-          void stopActiveChatStream();
-        },
+        onPauseTask: () => stopActiveChatStream(),
         onClose: () => {
           syncPanelHostVisibility();
         },
@@ -2498,12 +2745,8 @@ function createAppController() {
         overlays: overlayManager,
         api,
         onSubmit: (payload) => handleChatSubmit(payload),
-        onStop: () => {
-          void stopActiveChatStream();
-        },
-        onCancelQueue: () => {
-          void cancelActiveChatQueue();
-        },
+        onStop: () => stopActiveChatStream(),
+        onCancelQueue: () => cancelActiveChatQueue(),
         onModeChange: () => {
           syncChatEmptyState();
           syncViewVisibility(appStore.getState());
@@ -2553,28 +2796,55 @@ function createAppController() {
           if (st) appStore.setSlotStatus(st);
         }),
         api.getModels().then((res) => {
-          if (Array.isArray(res?.models) && res.models.length > 0) {
-            appStore.setModels(res.models);
+          const fetchedModels = Array.isArray(res?.models) ? res.models : [];
+          if (fetchedModels.length > 0) {
+            appStore.setModels(fetchedModels);
           }
-          const currentModel = appStore.getState().model;
-          const isTask = appStore.getState().mode === "task";
+          const stNow = appStore.getState();
+          const currentModel = String(stNow.model || "").trim();
+          const isTask = stNow.mode === "task";
+          const currentInFetched =
+            !fetchedModels.length ||
+            fetchedModels.some((m) => String(m?.id || "").toLowerCase() === currentModel.toLowerCase());
           const hasAuto =
-            !Array.isArray(res?.models) ||
-            res.models.length === 0 ||
-            res.models.some((m) => String(m?.id || "").toLowerCase() === "auto");
+            !fetchedModels.length ||
+            fetchedModels.some((m) => String(m?.id || "").toLowerCase() === "auto");
           const hasNeon =
-            !Array.isArray(res?.models) ||
-            res.models.length === 0 ||
-            res.models.some((m) => String(m?.id || "").toLowerCase() === "neon");
-          if (!currentModel) {
+            !fetchedModels.length ||
+            fetchedModels.some((m) => String(m?.id || "").toLowerCase() === "neon");
+          const upstreamActive = String(res?.activeModel || "").trim().toLowerCase();
+          const upstreamValid =
+            upstreamActive &&
+            (!fetchedModels.length || fetchedModels.some((m) => String(m?.id || "").toLowerCase() === upstreamActive));
+          if (!currentModel || !currentInFetched) {
             if (isTask) {
-              appStore.setModel(hasNeon ? "neon" : (res?.activeModel || "neon"));
+              appStore.setModel(
+                upstreamValid && upstreamActive !== "auto"
+                  ? upstreamActive
+                  : hasNeon
+                    ? "neon"
+                    : fetchedModels[0]?.id || "neon",
+              );
             } else {
-              appStore.setModel(hasAuto ? "auto" : (hasNeon ? "neon" : (res?.activeModel || "auto")));
+              appStore.setModel(
+                upstreamValid
+                  ? upstreamActive
+                  : hasAuto
+                    ? "auto"
+                    : hasNeon
+                      ? "neon"
+                      : fetchedModels[0]?.id || "neon",
+              );
             }
           }
         }),
-        sidebarCtrl.loadConversations({ force: true }),
+        sidebarCtrl.loadConversations({ force: true }).then(() => {
+          const stNow = appStore.getState();
+          const all = [...(stNow.pinnedConversations || []), ...(stNow.conversations || [])];
+          if (all.some((c) => c?.isGenerating)) {
+            ensureBackgroundTaskPoller();
+          }
+        }),
       ]);
     }
 
@@ -2688,7 +2958,11 @@ function createAppController() {
     appStore.subscribe((st) => setThemeMetaColor(st.resolvedTheme));
 
     window.addEventListener("hashchange", () => {
-      if (suppressingHashChange) return;
+      if (expectedSilentHash && window.location.hash === expectedSilentHash) {
+        expectedSilentHash = "";
+        return;
+      }
+      expectedSilentHash = "";
       if (!appStore.getState().user) {
         pendingPostLoginHash = window.location.hash || "";
         return;

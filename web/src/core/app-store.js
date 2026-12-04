@@ -7,6 +7,7 @@
 export const THEME_MODES = Object.freeze(["light", "dark", "system"]);
 export const THEME_STORAGE_KEY = "gem_ui_theme_mode";
 export const OWNED_CIDS_STORAGE_PREFIX = "gem_owned_cids_v1:";
+export const COMPOSER_PREFS_STORAGE_KEY = "gem_ui_composer_prefs_v1";
 export const THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const CHAT_MODES = Object.freeze(["chat", "task"]);
 export const SUPPORTED_TOOLS = Object.freeze([
@@ -257,6 +258,64 @@ export function createAppStore(options = {}) {
     return detectSystemDark() ? "dark" : "light";
   }
 
+  function readComposerPrefs() {
+    try {
+      const raw = themeStorage?.getItem?.(COMPOSER_PREFS_STORAGE_KEY);
+      if (!raw) return { mode: "", model: "", byCid: {} };
+      const parsed = JSON.parse(raw);
+      return {
+        mode: CHAT_MODES.includes(parsed?.mode) ? parsed.mode : "",
+        model: String(parsed?.model ?? "").trim(),
+        byCid: parsed?.byCid && typeof parsed.byCid === "object" ? parsed.byCid : {},
+      };
+    } catch {
+      return { mode: "", model: "", byCid: {} };
+    }
+  }
+
+  function writeComposerPrefs(prefs) {
+    try {
+      themeStorage?.setItem?.(COMPOSER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {}
+  }
+
+  function recordConversationPrefs(cid, { mode = "", model = "" } = {}) {
+    const cleanCid = normalizeId(cid);
+    const cleanMode = CHAT_MODES.includes(mode) ? mode : "";
+    const cleanModel = String(model ?? "").trim();
+    if (!cleanCid || (!cleanMode && !cleanModel)) return;
+    const prefs = readComposerPrefs();
+    const byCid = { ...(prefs.byCid || {}) };
+    const prev = byCid[cleanCid] && typeof byCid[cleanCid] === "object" ? byCid[cleanCid] : {};
+    byCid[cleanCid] = {
+      mode: cleanMode || prev.mode || "",
+      model: cleanModel || prev.model || "",
+      at: Date.now(),
+    };
+    const keys = Object.keys(byCid);
+    if (keys.length > 80) {
+      keys
+        .sort((a, b) => Number(byCid[a]?.at || 0) - Number(byCid[b]?.at || 0))
+        .slice(0, keys.length - 80)
+        .forEach((k) => delete byCid[k]);
+    }
+    writeComposerPrefs({ ...prefs, byCid });
+  }
+
+  function getConversationPrefs(cid) {
+    const cleanCid = normalizeId(cid);
+    if (!cleanCid) return null;
+    const prefs = readComposerPrefs();
+    const entry = prefs.byCid?.[cleanCid];
+    if (!entry || typeof entry !== "object") return null;
+    return {
+      mode: CHAT_MODES.includes(entry.mode) ? entry.mode : "",
+      model: String(entry.model ?? "").trim(),
+    };
+  }
+
+  const persistedPrefs = readComposerPrefs();
+
   const initialUser = initial.user ?? null;
   const initialOwnedCids = initialUser?.id
     ? safeReadOwnedCidsStorage(themeStorage, initialUser.id)
@@ -289,8 +348,8 @@ export function createAppStore(options = {}) {
     conversationsError: initial.conversationsError ?? null,
     activeStream: createIdleStream(0),
     queueState: null,
-    mode: CHAT_MODES.includes(initial.mode) ? initial.mode : "chat",
-    model: String(initial.model ?? ""),
+    mode: CHAT_MODES.includes(initial.mode) ? initial.mode : persistedPrefs.mode || "chat",
+    model: String(initial.model ?? "") || persistedPrefs.model || "",
     models: Array.isArray(initial.models) ? [...initial.models] : [],
     thinkingLevel: normalizeThinkingLevel(initial.thinkingLevel),
     tools: Array.isArray(initial.tools)
@@ -789,8 +848,19 @@ export function createAppStore(options = {}) {
     return isActiveStreamValid(payload.userId, payload.cid, payload.requestId);
   }
 
-  function updateStreamPhase(userId, cid, requestId, phase, statusText) {
-    if (!isActiveStreamValid(userId, cid, requestId)) return false;
+  function updateStreamPhase(arg1, arg2, arg3, arg4, arg5) {
+    // Support BOTH 2-arg (phase, statusText) and 5-arg (userId, cid, requestId, phase, statusText) signatures
+    let phase;
+    let statusText;
+    if (arguments.length <= 2) {
+      if (!state.activeStream.active) return false;
+      phase = arg1;
+      statusText = arg2;
+    } else {
+      if (!isActiveStreamValid(arg1, arg2, arg3)) return false;
+      phase = arg4;
+      statusText = arg5;
+    }
     const nextStream = {
       ...state.activeStream,
       phase: String(phase ?? state.activeStream.phase),
@@ -848,11 +918,24 @@ export function createAppStore(options = {}) {
     if (!CHAT_MODES.includes(mode)) {
       throw new RangeError(`不支持的输入模式: ${String(mode)}`);
     }
+    const prefs = readComposerPrefs();
+    writeComposerPrefs({ ...prefs, mode });
+    if (state.cid) {
+      recordConversationPrefs(state.cid, { mode });
+    }
     commit({ mode });
   }
 
   function setModel(modelId) {
-    commit({ model: String(modelId ?? "").trim() });
+    const cleanModel = String(modelId ?? "").trim();
+    if (cleanModel) {
+      const prefs = readComposerPrefs();
+      writeComposerPrefs({ ...prefs, model: cleanModel });
+      if (state.cid) {
+        recordConversationPrefs(state.cid, { model: cleanModel });
+      }
+    }
+    commit({ model: cleanModel });
   }
 
   function setModels(models) {
@@ -1062,6 +1145,8 @@ export function createAppStore(options = {}) {
     setMode,
     setModel,
     setModels,
+    recordConversationPrefs,
+    getConversationPrefs,
     setThinkingLevel,
     toggleTool,
     setTools,

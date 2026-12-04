@@ -65,8 +65,35 @@ export function createX11FocusLock() {
     const prev = chain;
     chain = prev.catch(() => {}).then(() => gate);
 
-    return prev
-      .catch(() => {})
+    const waitPrev =
+      signal && typeof signal.addEventListener === "function"
+        ? new Promise((resolve, reject) => {
+            if (signal.aborted) {
+              const err = new Error(String(signal.reason || "USER_STOP"));
+              err.name = "AbortError";
+              return reject(err);
+            }
+            let settled = false;
+            const onAbort = () => {
+              if (settled) return;
+              settled = true;
+              const err = new Error(String(signal.reason || "USER_STOP"));
+              err.name = "AbortError";
+              reject(err);
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            prev.catch(() => {}).then(() => {
+              if (settled) return;
+              settled = true;
+              try {
+                signal.removeEventListener("abort", onAbort);
+              } catch {}
+              resolve();
+            });
+          })
+        : prev.catch(() => {});
+
+    return waitPrev
       .then(async () => {
         if (signal?.aborted) {
           const err = new Error(String(signal.reason || "USER_STOP"));
@@ -251,26 +278,24 @@ export async function x11AttachFilesOnPage(
   const imageFiles = filePayloads.filter((f) => PASTEABLE_IMAGE_MIMES.has(f.mimeType));
   const otherFiles = filePayloads.filter((f) => !PASTEABLE_IMAGE_MIMES.has(f.mimeType));
 
-  const run = async () => {
-    if (typeof page.bringToFront === "function") {
-      await page.bringToFront().catch(() => {});
-      await sleep(220, signal);
-    }
-    await dismissOverlayIfOpen(page, display, signal);
+  const runLocked = (fn) => (typeof withLock === "function" ? withLock(fn, { signal }) : fn());
 
-    let cursor = { x: 240, y: 260 };
-    const editorSel =
-      'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea';
-
-    // 1. Attach images via 100% genuine OS X11 clipboard Ctrl+V (zero JS/CDP clicks -> BotGuard-clean!)
-    for (const img of imageFiles) {
-      const before = await readUploadState();
+  // 1. Attach images via 100% genuine OS X11 clipboard Ctrl+V (release global X11 lock BEFORE network settle wait!)
+  for (const img of imageFiles) {
+    const before = await readUploadState();
+    await runLocked(async () => {
+      if (typeof page.bringToFront === "function") {
+        await page.bringToFront().catch(() => {});
+        await sleep(220, signal);
+      }
+      await dismissOverlayIfOpen(page, display, signal);
+      const editorSel =
+        'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea';
       const edPt = await queryScreenPoint(page, editorSel);
       if (!edPt) {
         throw new Error("未找到 Gemini 文本输入区域以粘贴图片");
       }
-      await smoothMouseMove(display, cursor.x, cursor.y, edPt.x, edPt.y, { steps: 5, signal });
-      cursor = { x: edPt.x, y: edPt.y };
+      await smoothMouseMove(display, 240, 260, edPt.x, edPt.y, { steps: 5, signal });
       await sleep(100, signal);
       await xdo(display, ["click", "1"], signal);
       await sleep(140, signal);
@@ -279,17 +304,26 @@ export async function x11AttachFilesOnPage(
       await writeX11ClipboardBinary(display, img.buffer, clipMime);
       await sleep(120, signal);
       await xdo(display, ["key", "--clearmodifiers", "ctrl+v"], signal);
+      await sleep(150, signal);
+    });
 
-      const ok = await waitForAttachmentSettle(before.previewCount, true);
-      if (!ok) {
-        // Fallback: route this image through OS X11 '+' -> 'Upload files' filechooser below
-        otherFiles.push(img);
-      }
+    const ok = await waitForAttachmentSettle(before.previewCount, true);
+    if (!ok) {
+      otherFiles.push(img);
     }
+  }
 
-    // 2. Attach non-image files (or fallback images) via genuine OS X11 '+' -> 'Upload files' click + filechooser
-    if (otherFiles.length > 0) {
-      const before = await readUploadState();
+  // 2. Attach non-image files (or fallback images) via genuine OS X11 '+' -> 'Upload files' click + filechooser
+  if (otherFiles.length > 0) {
+    const before = await readUploadState();
+    await runLocked(async () => {
+      if (typeof page.bringToFront === "function") {
+        await page.bringToFront().catch(() => {});
+        await sleep(220, signal);
+      }
+      await dismissOverlayIfOpen(page, display, signal);
+
+      let cursor = { x: 240, y: 260 };
       let attachedOther = false;
       const plusPt = await queryScreenPoint(
         page,
@@ -342,17 +376,15 @@ export async function x11AttachFilesOnPage(
       if (!attachedOther) {
         throw new Error("未能通过原生 X11 触发上游文件上传选择器");
       }
+    });
 
-      await waitForAttachmentSettle(
-        before.previewCount,
-        otherFiles.some((f) => /^image\//i.test(f.mimeType))
-      );
-    }
+    await waitForAttachmentSettle(
+      before.previewCount,
+      otherFiles.some((f) => /^image\//i.test(f.mimeType))
+    );
+  }
 
-    return { ok: true, count: filePayloads.length };
-  };
-
-  return typeof withLock === "function" ? await withLock(run, { signal }) : await run();
+  return { ok: true, count: filePayloads.length };
 }
 
 async function queryScreenPoint(page, selector, { textFilter = "", index = 0 } = {}) {

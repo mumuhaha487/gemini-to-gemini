@@ -37,6 +37,7 @@ import {
   exportCanvas,
   approveDeepResearch,
   confirmTurnAction,
+  triggerInteractiveCardAction,
   downloadGeneratedFile,
   validateModifyStyle,
   validateFeedbackRating,
@@ -656,8 +657,10 @@ export function createWorkspaceRouter({
     exportCanvas: chatActionsMod?.exportCanvas || exportCanvas,
     approveDeepResearch: chatActionsMod?.approveDeepResearch || approveDeepResearch,
     confirmTurnAction: chatActionsMod?.confirmTurnAction || confirmTurnAction,
+    triggerInteractiveCardAction: chatActionsMod?.triggerInteractiveCardAction || triggerInteractiveCardAction,
     downloadGeneratedFile: chatActionsMod?.downloadGeneratedFile || downloadGeneratedFile,
   };
+  const bgConvRefreshBySlot = new Set();
   const featureApi = {
     getLibrary: workspaceFeaturesMod?.getLibrary || getLibrary,
     getImagesStudio: workspaceFeaturesMod?.getImagesStudio || getImagesStudio,
@@ -1037,7 +1040,7 @@ export function createWorkspaceRouter({
       // immediately displays active Chat / Task / Image conversations with a live spinner!
       if (!cursor && !q) {
         const activeJobs = Array.from(streamJobs.values())
-          .filter((j) => !j.done && !j.isTemporary && j.userId === userId && j.slotId === slotId)
+          .filter((j) => !j.done && !j.stopping && !j.isTemporary && j.userId === userId && j.slotId === slotId)
           .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
         for (const job of activeJobs) {
           const jobCid = normalizeCid(job.cid);
@@ -1096,7 +1099,7 @@ export function createWorkspaceRouter({
       const force = req.query?.force === "1" || req.query?.force === "true";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
       const activeJob = Array.from(streamJobs.values()).find(
-        (j) => !j.done && j.userId === userId && j.slotId === slotId && normalizeCid(j.cid) === cid
+        (j) => !j.done && !j.stopping && j.userId === userId && j.slotId === slotId && normalizeCid(j.cid) === cid
       ) || null;
 
       if (!force && localCache) {
@@ -1115,29 +1118,44 @@ export function createWorkspaceRouter({
             !runtime.getTaskLease?.();
 
           if (!staleCachedMedia) {
+            // Cap background cache refresh to at most 1 in-flight per slot so rapid sidebar clicks NEVER pile up zombie navigations!
             if (
               !activeJob &&
+              !bgConvRefreshBySlot.has(slotId) &&
               (ageMs >= 5 * 60_000 || isGenericConversationTitle(cachedConv.title)) &&
               !runtime.busy &&
               runtime.queueDepth === 0 &&
               !runtime.isLoginLocked?.() &&
               !runtime.getTaskLease?.()
             ) {
+              bgConvRefreshBySlot.add(slotId);
               void convApi
-                .getConversation(runtime, { userId, cid, force: true })
+                .getConversation(runtime, { userId, cid, force: false })
                 .then((fresh) => {
-                  if (fresh && !fresh.isTemporary && Array.isArray(fresh.turns) && fresh.turns.length > 0) {
+                  if (
+                    fresh &&
+                    !fresh.isTemporary &&
+                    !fresh.isUpstreamGenerating &&
+                    !fresh.taskMeta?.pendingConfirmation &&
+                    Array.isArray(fresh.turns) &&
+                    fresh.turns.length > 0
+                  ) {
                     const mediaUrls = getConversationMediaUrls(runtime, cid);
                     localCache.saveConversationText(slotId, cid, {
                       userId,
                       title: fresh.title || "",
                       turns: fresh.turns,
                       taskMeta: fresh.taskMeta || null,
+                      model: fresh.model || "",
+                      mode: fresh.mode || "",
                       mediaUrlMap: mediaUrls,
                     });
                   }
                 })
-                .catch(() => {});
+                .catch(() => {})
+                .finally(() => {
+                  bgConvRefreshBySlot.delete(slotId);
+                });
             }
             res.json({
               ok: true,
@@ -1155,13 +1173,23 @@ export function createWorkspaceRouter({
         force,
         signal: tracker.signal,
       });
-      if (localCache && result && !result.isTemporary && Array.isArray(result.turns) && result.turns.length > 0) {
+      if (
+        localCache &&
+        result &&
+        !result.isTemporary &&
+        !result.isUpstreamGenerating &&
+        !result.taskMeta?.pendingConfirmation &&
+        Array.isArray(result.turns) &&
+        result.turns.length > 0
+      ) {
         const mediaUrls = getConversationMediaUrls(runtime, cid);
         localCache.saveConversationText(slotId, cid, {
           userId,
           title: result.title || "",
           turns: result.turns,
           taskMeta: result.taskMeta || null,
+          model: result.model || "",
+          mode: result.mode || "",
           mediaUrlMap: mediaUrls,
         });
       }
@@ -1356,11 +1384,13 @@ export function createWorkspaceRouter({
       prompt: String(body.prompt || "").trim(),
       provisionalTitle,
       mode: String(body.mode || "chat"),
+      model: String(body.model || ""),
       isTemporary,
       startedAt: Date.now(),
       seq: 0,
       events: [],
       done: false,
+      stopping: false,
       doneAt: 0,
       terminalEmitted: false,
       subscribers: new Set(),
@@ -1396,6 +1426,7 @@ export function createWorkspaceRouter({
               userId: ctx.userId,
               prompt: body.prompt,
               mode: body.mode || "chat",
+              model: body.model || "",
             });
             invalidateSlotListSwr(ctx.slotId);
           }
@@ -1486,17 +1517,26 @@ export function createWorkspaceRouter({
           (String(result.turn.markdown || "").trim() ||
             (Array.isArray(result.turn.media) && result.turn.media.length > 0) ||
             (Array.isArray(result.turn.generatedFiles) && result.turn.generatedFiles.length > 0) ||
-            (Array.isArray(result.turn.canvases) && result.turn.canvases.length > 0))
+            (Array.isArray(result.turn.canvases) && result.turn.canvases.length > 0) ||
+            (Array.isArray(result.turn.interactiveCards) && result.turn.interactiveCards.length > 0))
       );
-      if (!isTemporary && finalCid && slotPool?.localTextCache?.enabled && result?.turn && (!result?.stopped || hasTurnContent)) {
-        const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, ctx.runtime, finalCid);
-        slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
-          userId: ctx.userId,
-          prompt: body.prompt,
-          modelTurn: result.turn,
-          mediaUrlMap,
-        });
-        scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
+      if (!isTemporary && finalCid && slotPool?.localTextCache?.enabled) {
+        if (result?.turn && (!result?.stopped || hasTurnContent)) {
+          const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, ctx.runtime, finalCid);
+          slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
+            userId: ctx.userId,
+            prompt: body.prompt,
+            modelTurn: result.turn,
+            model: body.model || "",
+            mode: body.mode || "chat",
+            stopped: Boolean(result?.stopped),
+            isContinuation: Boolean(ctx.cid),
+            mediaUrlMap,
+          });
+          scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
+        } else if (result?.stopped) {
+          slotPool.localTextCache.markConversationStopped?.(ctx.slotId, finalCid);
+        }
       }
     } catch (err) {
       if (!job.terminalEmitted) {
@@ -1549,7 +1589,7 @@ export function createWorkspaceRouter({
   geminiSubRouter.post("/chat/stop", async (req, res) => {
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
-      const requestId = String(body.requestId ?? "").trim();
+      let requestId = String(body.requestId ?? "").trim();
       const ctx = resolveIsolatedSlotContext(req, { cid: body.cid, allowDuringLogin: true });
 
       if (requestId && typeof slotPool.getRequestOwner === "function") {
@@ -1559,10 +1599,37 @@ export function createWorkspaceRouter({
         }
       }
 
-      if (requestId) {
-        const job = streamJobs.get(requestId);
-        if (job && !job.done && !job.controller.signal.aborted) {
-          job.controller.abort("USER_STOP");
+      // Collect matching stream jobs by requestId AND/OR by cid+userId so stopping works even after refresh or stale requestId
+      const matchedJobs = [];
+      if (requestId && streamJobs.has(requestId)) {
+        matchedJobs.push(streamJobs.get(requestId));
+      }
+      if (ctx.cid) {
+        const targetCid = normalizeCid(ctx.cid);
+        for (const j of streamJobs.values()) {
+          if (
+            !j.done &&
+            j.slotId === ctx.slotId &&
+            (j.userId === ctx.userId || isAdminUser(req.user)) &&
+            normalizeCid(j.cid) === targetCid &&
+            !matchedJobs.includes(j)
+          ) {
+            matchedJobs.push(j);
+            if (!requestId) requestId = j.requestId;
+          }
+        }
+      }
+
+      for (const job of matchedJobs) {
+        job.stopping = true;
+        if (!job.done) {
+          job.done = true;
+          job.doneAt = Date.now();
+        }
+        if (!job.controller.signal.aborted) {
+          try {
+            job.controller.abort("USER_STOP");
+          } catch {}
         }
       }
 
@@ -1570,6 +1637,13 @@ export function createWorkspaceRouter({
         requestId,
         cid: ctx.cid,
       });
+
+      const resolvedCid = normalizeCid(result?.cid || ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
+      if (resolvedCid && slotPool?.localTextCache?.enabled) {
+        slotPool.localTextCache.markConversationStopped?.(ctx.slotId, resolvedCid);
+      }
+
       res.json({
         ok: true,
         stopped: true,
@@ -1627,6 +1701,8 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
@@ -1681,6 +1757,7 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
@@ -1702,6 +1779,7 @@ export function createWorkspaceRouter({
         draftIndex,
         signal: tracker.signal,
       });
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
       res.json({
         ok: true,
         ...result,
@@ -1762,6 +1840,7 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
@@ -1805,7 +1884,7 @@ export function createWorkspaceRouter({
       const filename = String(req.query?.filename || "").trim();
 
       if (typeof chatApi.downloadGeneratedFile !== "function") {
-        throw createRelayError(501, "UPSTREAM_BUSY", "生成文件下载接口未启用");
+        throw createSlotError(501, "UPSTREAM_BUSY", "生成文件下载接口未启用");
       }
 
       await chatApi.downloadGeneratedFile(ctx.runtime, {
@@ -1917,6 +1996,8 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
@@ -1974,6 +2055,77 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
+    } catch (err) {
+      sse.emitErrorOnce(err);
+    } finally {
+      slotPool.clearRequestOwner?.(requestId);
+      sse.close();
+    }
+  });
+
+  // Universal interactive card / extension permission / elicitation dialog click passthrough (proxied Master -> Slave automatically!)
+  geminiSubRouter.post("/conversations/:cid/turns/:turnIndex/interactive-action", async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    let ctx;
+    let turnIndex;
+    try {
+      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      turnIndex = parseTurnIndexParam(req.params.turnIndex);
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
+
+    const actionLabel = String(body.actionLabel ?? body.label ?? "").trim();
+    const actionIndex = Number.isInteger(Number(body.actionIndex)) ? Number(body.actionIndex) : -1;
+    if (!actionLabel && actionIndex < 0) {
+      sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "缺少需要点击的交互按钮标识"));
+      return;
+    }
+
+    const requestId = String(body.requestId || "").trim() || generateRequestId("iact");
+    if (typeof slotPool.registerRequestOwner === "function") {
+      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
+    }
+
+    const sse = createSseSession(req, res, {
+      userId: ctx.userId,
+      cid: ctx.cid,
+      requestId,
+      heartbeatIntervalMs: sseHeartbeatIntervalMs,
+      onCidResolved: (resolvedCid) => {
+        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(resolvedCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: false,
+          });
+        }
+      },
+    });
+
+    try {
+      await chatApi.triggerInteractiveCardAction(
+        ctx.runtime,
+        {
+          userId: ctx.userId,
+          cid: ctx.cid,
+          requestId,
+          turnIndex,
+          cardId: String(body.cardId || "").trim(),
+          cardTitle: String(body.cardTitle || "").trim(),
+          actionIndex,
+          actionLabel,
+          inputValues: body.inputValues && typeof body.inputValues === "object" ? body.inputValues : null,
+          signal: sse.signal,
+          heartbeatIntervalMs: sseHeartbeatIntervalMs,
+        },
+        sse.emit
+      );
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
@@ -2062,6 +2214,7 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {

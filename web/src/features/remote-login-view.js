@@ -424,7 +424,12 @@ export function createRemoteLoginView({
       }
     }
     if (typeof api?.stopSlotLogin === "function") {
-      void Promise.resolve(api.stopSlotLogin(activeSlotId, { useBeacon: true })).catch(() => {});
+      void Promise.resolve(
+        api.stopSlotLogin(activeSlotId, {
+          useBeacon: true,
+          ...(activeNodeId ? { nodeId: activeNodeId } : {}),
+        }),
+      ).catch(() => {});
       return true;
     }
     return false;

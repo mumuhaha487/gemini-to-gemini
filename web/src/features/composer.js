@@ -599,6 +599,7 @@ export function createComposer(options = {}) {
   let rootEl = null;
   let dragDepth = 0;
   let taskAutoSwitchedModel = false;
+  let submitting = false;
 
   function nextItemId() {
     itemSeq += 1;
@@ -627,7 +628,7 @@ export function createComposer(options = {}) {
       return neonDefault || available[0];
     }
     const autoDefault = available.find((m) => m.id === "auto");
-    return autoDefault || available[0];
+    return autoDefault || available.find((m) => m.id === "neon") || available[0];
   }
 
   function serializeAttachment(item) {
@@ -1672,7 +1673,11 @@ export function createComposer(options = {}) {
     const prevMode = store.getState().mode;
     store.setMode(mode);
     const st = store.getState();
+    const hadTools = Array.isArray(st.tools) && st.tools.length > 0;
     if (mode === "task") {
+      if (hadTools) {
+        store.setTools([]);
+      }
       const taskModels = resolveAvailableModels(st.models, "task");
       const currentAllowed = taskModels.some((m) => m.id === st.model);
       if (!currentAllowed && taskModels[0]) {
@@ -1689,7 +1694,7 @@ export function createComposer(options = {}) {
       taskAutoSwitchedModel = false;
     }
     syncAmbientGlow();
-    if (!syncModeInPlace(store.getState())) {
+    if (hadTools || !syncModeInPlace(store.getState())) {
       render();
     }
     notifyStateChange();
@@ -1793,6 +1798,9 @@ export function createComposer(options = {}) {
   }
 
   async function submit() {
+    if (submitting) {
+      return { submitted: false, reason: "submitting" };
+    }
     const snap = computeSnapshot();
     if (snap.isStreaming) {
       return { submitted: false, reason: "streaming" };
@@ -1807,79 +1815,84 @@ export function createComposer(options = {}) {
       return { submitted: false, reason: "empty" };
     }
 
-    const st = store.getState();
-    const effectiveModel = getEffectiveModel(st);
-    const uploads = attachments
-      .filter((a) => a.status === ATTACHMENT_STATUS.UPLOADED && a.uploadPath)
-      .map((a) => ({
-        uploadId: a.uploadId,
-        uploadPath: a.uploadPath,
-        name: a.name,
-        mimeType: a.mimeType,
-        size: a.size,
-      }));
+    submitting = true;
+    try {
+      const st = store.getState();
+      const effectiveModel = getEffectiveModel(st);
+      const uploads = attachments
+        .filter((a) => a.status === ATTACHMENT_STATUS.UPLOADED && a.uploadPath)
+        .map((a) => ({
+          uploadId: a.uploadId,
+          uploadPath: a.uploadPath,
+          name: a.name,
+          mimeType: a.mimeType,
+          size: a.size,
+        }));
 
-    const attachmentsPreview = attachments
-      .filter((a) => a.status === ATTACHMENT_STATUS.UPLOADED && a.uploadPath)
-      .map((a) => ({
-        uploadId: a.uploadId,
-        uploadPath: a.uploadPath,
-        name: a.name,
-        mimeType: a.mimeType,
-        size: a.size,
-        kind: a.kind,
-        previewUrl: a.previewUrl || "",
-      }));
+      const attachmentsPreview = attachments
+        .filter((a) => a.status === ATTACHMENT_STATUS.UPLOADED && a.uploadPath)
+        .map((a) => ({
+          uploadId: a.uploadId,
+          uploadPath: a.uploadPath,
+          name: a.name,
+          mimeType: a.mimeType,
+          size: a.size,
+          kind: a.kind,
+          previewUrl: a.previewUrl || "",
+        }));
 
-    const payload = {
-      cid: currentCid,
-      requestId: generateRequestId(),
-      prompt: text,
-      mode: st.mode,
-      model: effectiveModel?.id || st.model || "",
-      thinkingLevel: normalizeThinkingLevel(st.thinkingLevel),
-      tools: [...st.tools],
-      uploads,
-      attachmentsPreview,
-      gemId: st.activeGemId || null,
-      temporary: isCurrentTemporary(),
-      ...(st.tools.includes("image_gen") ? { imageOptions: { ...imageOptions } } : {}),
-    };
+      const payload = {
+        cid: currentCid,
+        requestId: generateRequestId(),
+        prompt: text,
+        mode: st.mode,
+        model: effectiveModel?.id || st.model || "",
+        thinkingLevel: normalizeThinkingLevel(st.thinkingLevel),
+        tools: [...st.tools],
+        uploads,
+        attachmentsPreview,
+        gemId: st.activeGemId || null,
+        temporary: isCurrentTemporary(),
+        ...(st.tools.includes("image_gen") ? { imageOptions: { ...imageOptions } } : {}),
+      };
 
-    if (onSubmit) {
-      const result = await onSubmit(payload);
-      if (result === false) {
-        return { submitted: false, reason: "rejected", payload };
+      if (onSubmit) {
+        const result = await onSubmit(payload);
+        if (result === false) {
+          return { submitted: false, reason: "rejected", payload };
+        }
       }
-    }
 
-    // 提交成功：清空当前输入文本与附件，保留 blob previewUrl 供用户气泡缩略图渲染，并完整保留同会话 canvasEdits
-    clearDraftTimer();
-    text = "";
-    attachments = [];
-    if (textareaEl) {
-      textareaEl.value = "";
-    }
-    if (!isCurrentTemporary()) {
-      drafts.saveDraft(currentCid, { text: "", attachments: [] }, { isTemporary: false });
-    }
-    // 移动端发完生图消息后自动收起为官网单行紧凑胶囊（桌面端保留紧凑三行生图卡，1:1 对齐双端官网）
-    if (
-      st.tools.includes("image_gen") &&
-      typeof win !== "undefined" &&
-      Number(win?.innerWidth) > 0 &&
-      Number(win?.innerWidth) <= 768
-    ) {
-      store.setTools(st.tools.filter((t) => t !== "image_gen"));
-    }
-    closeAllMenus({ unregisterOverlays: true });
-    render();
-    notifyStateChange();
+      // 提交成功：清空当前输入文本与附件，保留 blob previewUrl 供用户气泡缩略图渲染，并完整保留同会话 canvasEdits
+      clearDraftTimer();
+      text = "";
+      attachments = [];
+      if (textareaEl) {
+        textareaEl.value = "";
+      }
+      if (!isCurrentTemporary()) {
+        drafts.saveDraft(currentCid, { text: "", attachments: [] }, { isTemporary: false });
+      }
+      // 移动端发完生图消息后自动收起为官网单行紧凑胶囊（桌面端保留紧凑三行生图卡，1:1 对齐双端官网）
+      if (
+        st.tools.includes("image_gen") &&
+        typeof win !== "undefined" &&
+        Number(win?.innerWidth) > 0 &&
+        Number(win?.innerWidth) <= 768
+      ) {
+        store.setTools(st.tools.filter((t) => t !== "image_gen"));
+      }
+      closeAllMenus({ unregisterOverlays: true });
+      render();
+      notifyStateChange();
 
-    return {
-      submitted: true,
-      payload,
-    };
+      return {
+        submitted: true,
+        payload,
+      };
+    } finally {
+      submitting = false;
+    }
   }
 
   async function stopGeneration() {
@@ -1887,19 +1900,23 @@ export function createComposer(options = {}) {
     const requestId = String(st.activeStream?.requestId || st.queueState?.requestId || "").trim();
     const cid = String(st.activeStream?.cid || currentCid || "").trim();
 
+    let handledByCallback = false;
     if (onStop) {
       try {
         await onStop({ requestId, cid });
+        handledByCallback = true;
       } catch {
         // 停止回调异常仍继续幂等调用后端停止接口
       }
     }
-    try {
-      if (typeof api.stopGeneration === "function") {
-        await api.stopGeneration({ requestId, cid });
+    if (!handledByCallback) {
+      try {
+        if (typeof api.stopGeneration === "function") {
+          await api.stopGeneration({ requestId, cid });
+        }
+      } catch {
+        // 幂等停止接口失败不阻塞 UI 退出流式态
       }
-    } catch {
-      // 幂等停止接口失败不阻塞 UI 退出流式态
     }
     store.endStream(requestId);
     render();
@@ -2393,20 +2410,22 @@ export function createComposer(options = {}) {
       actionBtn.setAttribute("aria-label", UI_COPY.composer.stopGeneration);
       actionBtn.setAttribute("title", UI_COPY.composer.stopGeneration);
       actionBtn.innerHTML = Icons.stop;
-      actionBtn.addEventListener("click", () => {
-        awaitingConfirmation = false;
-        void stopGeneration();
-      });
     } else {
       actionBtn.className = `gem-composer-action-btn${snap.canSubmit ? " send-ready" : ""}`;
       actionBtn.disabled = !snap.canSubmit;
       actionBtn.setAttribute("aria-label", UI_COPY.composer.send);
       actionBtn.setAttribute("title", UI_COPY.composer.send);
       actionBtn.innerHTML = Icons.sendUp;
-      actionBtn.addEventListener("click", () => {
-        void submit();
-      });
     }
+    actionBtn.addEventListener("click", () => {
+      const liveSnap = computeSnapshot();
+      if (liveSnap.isStreaming || awaitingConfirmation) {
+        awaitingConfirmation = false;
+        void stopGeneration();
+      } else {
+        void submit();
+      }
+    });
 
     if (snap.isImageMode) {
       // 1:1 复刻官网图像创作输入卡（三行紧凑结构）：输入行 -> [+ 生成图像× ... 模型 🎤] -> 双等宽圆角画幅/格式按钮

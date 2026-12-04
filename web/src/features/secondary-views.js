@@ -2089,7 +2089,7 @@ export function createSecondaryViews(options = {}) {
     menu.appendChild(heading);
 
     if (targetKind === "model") {
-      const rawModels = Array.isArray(store.getState().availableModels) ? store.getState().availableModels : [];
+      const rawModels = Array.isArray(store.getState().models) ? store.getState().models : [];
       const fallbackModels = [
         { id: "auto", label: "Auto" },
         { id: "hydrogen", label: "Hydrogen" },
@@ -2257,6 +2257,11 @@ export function createSecondaryViews(options = {}) {
           UI_COPY.nav.newChat,
           () => {
             store.startNewConversation({ temporary: false });
+            try {
+              onBack?.({ reason: "empty_new_chat" });
+            } catch {
+              // 忽略回调异常
+            }
           },
         ),
       );
