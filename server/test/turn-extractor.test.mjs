@@ -34,6 +34,7 @@ const {
   parseDurationSeconds,
   classifyCanvasArtifact,
   extractSafeHttpUrl,
+  hydrateMultiStepElicitationCard,
   resolveInteractiveGenUiFrames,
   normalizeExtractedTurn,
   normalizeConversationTurns,
@@ -1009,6 +1010,245 @@ EOF</code></pre>
     assert.equal(turns[1].goalStatus, null, "0 高度隐藏 remy-goal-status-footer 绝不可误报 Waiting for your input");
     assert.equal(turns[3].waitingForUser?.active, true, "真实可见且非空的等待横幅必须正常提取");
     assert.equal(turns[3].goalStatus?.status, "waiting");
+  });
+
+  it("extracts bottom-docked <remy-elicitation-card> (single-select + multi-step 1/3 hydration), <remy-scheduled-task-chip>, <follow-up>, <base-video> YouTube cards, <gmail-v2>, <agentic-plan-card>, <remy-output-artifact-card>, and <generated-file-senna-preview>", async () => {
+    const html = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+  <div class="conversation-container">
+    <user-query><div class="query-text"><div class="query-text-line">规划日本自由行并展示所有 Task 卡片</div></div></user-query>
+    <model-response>
+      <message-content>
+        <p>以下是综合测试结果。</p>
+        <base-carousel class="has-video-cards">
+          <base-video>
+            <div class="base-video-card" role="button" aria-label="Play video: 金门大桥深度解说, 17:35">
+              <div class="base-video-thumbnail" style="background-image: url('https://i.ytimg.com/vi/VYZjasmn3og/maxresdefault.jpg');"></div>
+              <div class="base-video-timestamp-badge">17:35</div>
+              <div class="base-video-title" title="金门大桥深度解说">金门大桥深度解说</div>
+              <div class="base-video-subtitle">
+                <span class="base-video-platform-name">YouTube</span>
+                <span class="base-video-creator-name">户外天堂</span>
+              </div>
+            </div>
+          </base-video>
+        </base-carousel>
+        <remy-output-artifact-card href="https://docs.google.com/document/d/abc123">
+          <div class="artifact-title">调研报告文档</div>
+          <div class="artifact-subtitle">Google Docs</div>
+        </remy-output-artifact-card>
+        <generated-file>
+          <generated-file-senna-preview>
+            <div class="senna-preview-container">
+              <div class="title" title="weather.csv">weather</div>
+              <img class="file-icon" src="https://drive-thirdparty.googleusercontent.com/32/type/text/csv">
+              <table>
+                <tr><th></th><th>A</th><th>B</th></tr>
+                <tr><td>1</td><td>城市</td><td>平均气温(°C)</td></tr>
+                <tr><td>2</td><td>北京</td><td>3.2</td></tr>
+                <tr><td>3</td><td>上海</td><td>11.8</td></tr>
+              </table>
+            </div>
+          </generated-file-senna-preview>
+        </generated-file>
+        <remy-scheduled-task-chip>
+          <button type="button" data-test-id="remy-scheduled-task-chip">
+            <span data-test-id="header-title">总结全球AI行业头条新闻</span>
+            <span data-test-id="frequency-badge">每天</span>
+          </button>
+        </remy-scheduled-task-chip>
+        <follow-up>
+          <div class="follow-up-text">要不要再补充几道进阶题？</div>
+          <div class="follow-up-button-container">
+            <button type="button" class="follow-up-button">Yes</button>
+          </div>
+        </follow-up>
+        <action-card>
+          <gmail-v2>
+            <img src="https://www.gstatic.com/images/branding/productlogos/gmail_2026/v2/web/192px.svg">
+            <mat-chip-row>test@example.com</mat-chip-row>
+            <input aria-label="To recipients" value="">
+            <button type="button">Cc</button>
+            <button type="button">Bcc</button>
+            <input aria-label="Email subject" placeholder="Subject" value="本周工作进展">
+            <textarea aria-label="Email message" placeholder="Message">您好，本周顺利推进。</textarea>
+            <gmail-v2-export-block style="display:none;">HIDDEN_EXPORT_SHOULD_NOT_LEAK</gmail-v2-export-block>
+            <button type="button">Send via Gmail</button>
+          </gmail-v2>
+        </action-card>
+        <agentic-plan-card>
+          <div class="plan-card-title">多步骤执行计划</div>
+          <div data-test-id="plan-step"><div class="plan-step-title">检索资料</div></div>
+          <div data-test-id="plan-step"><div class="plan-step-title">生成报告</div></div>
+          <button type="button" data-test-id="confirm-button">Confirm</button>
+        </agentic-plan-card>
+      </message-content>
+      <remy-goal-status-footer><span>Complete</span></remy-goal-status-footer>
+    </model-response>
+  </div>
+
+  <input-container>
+    <div class="input-area-container">
+      <fieldset class="input-area-fieldset">
+        <remy-elicitation-card id="test-elicit">
+          <div class="qa-card" role="region">
+            <div class="card-header">
+              <div class="card-title" id="elicitation-card-question">您的预算范围是？</div>
+              <div class="card-actions">
+                <button type="button" aria-label="Previous" id="elicit-prev" disabled>Prev</button>
+                <span class="pagination-text" id="elicit-pag">1/3</span>
+                <button type="button" aria-label="Next" id="elicit-next">Next</button>
+                <button type="button" aria-label="Close" id="elicit-close">X</button>
+              </div>
+            </div>
+            <div class="card-options" role="listbox" id="elicit-opts">
+              <div class="option-row single-select" role="option" aria-selected="false"><div class="option-prefix">1</div><span class="option-text">经济型</span></div>
+              <div class="option-row single-select" role="option" aria-selected="false"><div class="option-prefix">2</div><span class="option-text">舒适型</span></div>
+            </div>
+            <div class="card-footer">
+              <div class="elicitation-input-footer">
+                <textarea class="elicitation-custom-input" placeholder="Add something else"></textarea>
+                <div class="footer-actions"><button type="button" id="elicit-footer-btn">Skip</button></div>
+              </div>
+            </div>
+          </div>
+        </remy-elicitation-card>
+      </fieldset>
+    </div>
+  </input-container>
+
+  <script>
+    const STEPS = [
+      { title: "您的预算范围是？", multi: false, opts: ["经济型", "舒适型"], btn: "Skip", ph: "Add something else" },
+      { title: "您感兴趣哪些旅行主题？", multi: true, opts: ["美食", "动漫", "温泉"], btn: "Skip", ph: "Add something else" },
+      { title: "请填写出发城市和人数", multi: false, opts: [], btn: "Submit", ph: "Your answer" }
+    ];
+    let cur = 0;
+    function renderStep() {
+      const s = STEPS[cur];
+      document.getElementById("elicitation-card-question").textContent = s.title;
+      document.getElementById("elicit-pag").textContent = (cur + 1) + "/" + STEPS.length;
+      document.getElementById("elicit-prev").disabled = cur <= 0;
+      document.getElementById("elicit-next").disabled = cur >= STEPS.length - 1;
+      document.getElementById("elicit-footer-btn").textContent = s.btn;
+      const ta = document.querySelector(".elicitation-custom-input");
+      ta.setAttribute("placeholder", s.ph);
+      const opts = document.getElementById("elicit-opts");
+      opts.innerHTML = s.opts.map((label, idx) => s.multi
+        ? '<div class="option-row" role="option" aria-selected="false"><span class="multi-checkbox-wrapper"><span class="multi-checkbox"></span></span><span class="option-text">' + label + '</span></div>'
+        : '<div class="option-row single-select" role="option" aria-selected="false"><div class="option-prefix">' + (idx + 1) + '</div><span class="option-text">' + label + '</span></div>'
+      ).join("");
+    }
+    document.getElementById("elicit-next").addEventListener("click", () => { if (cur < STEPS.length - 1) { cur++; renderStep(); } });
+    document.getElementById("elicit-prev").addEventListener("click", () => { if (cur > 0) { cur--; renderStep(); } });
+  </script>
+</body>
+</html>`;
+
+    await page.setContent(html, { waitUntil: "domcontentloaded" });
+    const hydrated = await hydrateMultiStepElicitationCard(page, { stepWaitMs: 15 });
+    assert.equal(hydrated, true, "Multi-step <remy-elicitation-card> must hydrate all 3 steps");
+
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+
+    const turns = normalizeConversationTurns(rawTurns, {
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      cid: "conv-task-widgets-all",
+      secretHex: TEST_SECRET_HEX,
+    });
+
+    assert.equal(turns.length, 2);
+    const modelTurn = turns[1];
+
+    // 1. Multi-step <remy-elicitation-card>
+    const elicit = modelTurn.interactiveCards.find((c) => c.kind === "elicitation");
+    assert.ok(elicit, "<remy-elicitation-card> inside <input-container> must be extracted");
+    assert.equal(elicit.dismissible, true);
+    assert.equal(elicit.nonBlocking, false);
+    assert.equal(elicit.elicitation?.totalSteps, 3);
+    assert.equal(elicit.elicitation?.questions.length, 3);
+    assert.equal(elicit.elicitation.questions[0].mode, "single");
+    assert.deepEqual(elicit.elicitation.questions[0].options.map((o) => o.label), ["经济型", "舒适型"]);
+    assert.equal(elicit.elicitation.questions[1].mode, "multi");
+    assert.deepEqual(elicit.elicitation.questions[1].options.map((o) => o.label), ["美食", "动漫", "温泉"]);
+    assert.equal(elicit.elicitation.questions[2].mode, "text");
+    assert.equal(elicit.elicitation.questions[2].options.length, 0);
+
+    // 2. <remy-scheduled-task-chip>
+    const sched = modelTurn.interactiveCards.find((c) => c.kind === "scheduled_task");
+    assert.ok(sched, "<remy-scheduled-task-chip> must be extracted cleanly as scheduled_task");
+    assert.equal(sched.title, "总结全球AI行业头条新闻");
+    assert.equal(sched.body, "每天");
+    assert.equal(sched.nonBlocking, true);
+    assert.equal(sched.status, "resolved");
+
+    // 3. <follow-up>
+    const fu = modelTurn.interactiveCards.find((c) => c.kind === "follow_up");
+    assert.ok(fu, "<follow-up> must be extracted as nonBlocking follow_up");
+    assert.equal(fu.nonBlocking, true);
+    assert.equal(fu.title, "要不要再补充几道进阶题？");
+    assert.deepEqual(fu.actions.map((a) => a.label), ["Yes"]);
+
+    // 4. <gmail-v2>
+    const gmail = modelTurn.interactiveCards.find((c) => c.sourceTag === "gmail-v2");
+    assert.ok(gmail, "<gmail-v2> draft must be extracted cleanly");
+    assert.equal(gmail.title, "Gmail 草稿");
+    assert.ok(!gmail.body.includes("HIDDEN_EXPORT_SHOULD_NOT_LEAK"));
+    assert.ok(gmail.body.includes("test@example.com"));
+    assert.deepEqual(gmail.actions.map((a) => a.label), ["Send via Gmail"]);
+    assert.equal(gmail.inputs[0].value, "test@example.com");
+
+    // 5. <base-video> YouTube card & <remy-output-artifact-card>
+    const ytCard = modelTurn.richCards.find((rc) => rc.type === "youtube");
+    assert.ok(ytCard, "<base-video> inside <base-carousel> must be extracted as YouTube richCard");
+    assert.equal(ytCard.url, "https://www.youtube.com/watch?v=VYZjasmn3og");
+    assert.equal(ytCard.title, "金门大桥深度解说");
+    assert.equal(ytCard.meta.duration, "17:35");
+    assert.equal(ytCard.meta.channel, "户外天堂");
+    assert.ok(ytCard.thumbnailUrl.startsWith("/api/gemini/media/"), "YouTube thumbnail must be signed via media proxy");
+
+    const artCard = modelTurn.richCards.find((rc) => rc.type === "workspace");
+    assert.ok(artCard, "<remy-output-artifact-card> must be extracted as richCard");
+    assert.equal(artCard.title, "调研报告文档");
+
+    // 6. <generated-file-senna-preview> inline CSV previewTable
+    assert.equal(modelTurn.generatedFiles.length, 1);
+    assert.equal(modelTurn.generatedFiles[0].filename, "weather.csv");
+    assert.deepEqual(modelTurn.generatedFiles[0].previewTable, {
+      headers: ["城市", "平均气温(°C)"],
+      rows: [["北京", "3.2"], ["上海", "11.8"]],
+    });
+
+    // 7. <agentic-plan-card>
+    assert.deepEqual(modelTurn.deepResearchPlan, {
+      status: "pending_approval",
+      title: "多步骤执行计划",
+      steps: ["检索资料", "生成报告"],
+      sourcesCount: 0,
+    });
+  });
+
+  it("does NOT falsely set waitingForUser when a Complete turn only contains nonBlocking <remy-scheduled-task-chip> and <follow-up>", () => {
+    const turn = normalizeExtractedTurn(
+      {
+        role: "model",
+        markdown: "已为您创建定时任务。",
+        goalStatus: { status: "complete", label: "Complete" },
+        interactiveCards: [
+          { sourceTag: "remy-scheduled-task-chip", kind: "scheduled_task", status: "resolved", nonBlocking: true, title: "每日AI简报", body: "每天", actions: [] },
+          { sourceTag: "follow-up", kind: "follow_up", status: "pending", nonBlocking: true, title: "是否继续补充？", actions: [{ index: 0, label: "Yes", variant: "primary", role: "option" }] },
+        ],
+      },
+      { userId: TEST_USER_ID, slotId: TEST_SLOT_ID, cid: "conv-nonblocking-only", secretHex: TEST_SECRET_HEX }
+    );
+    assert.equal(turn.waitingForUser, null, "nonBlocking scheduled_task & follow_up must NEVER set waitingForUser");
+    assert.equal(turn.goalStatus?.status, "complete");
   });
 });
 

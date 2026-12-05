@@ -116,6 +116,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
         mimeType: String(f?.mimeType || "application/octet-stream"),
         downloadUrl: safeDownloadUrl,
         ...(f?.sizeLabel ? { sizeLabel: String(f.sizeLabel) } : {}),
+        ...(f?.previewTable && typeof f.previewTable === "object" ? { previewTable: f.previewTable } : {}),
       };
     });
 
@@ -216,9 +217,33 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
     return { ...publicItem, streamUrl: "" };
   };
 
+  const signRichCard = (rc) => {
+    const thumb = String(rc?.thumbnailUrl || "").trim();
+    if (!thumb || !isAllowedGoogleUrl(thumb)) {
+      return rc;
+    }
+    if (typeof runtime?.signMediaToken === "function" && userId) {
+      try {
+        const signed = runtime.signMediaToken(userId, {
+          slotId: slotId || runtime.slotId || "",
+          url: thumb,
+          kind: "image",
+          filename: "thumbnail.jpg",
+          mimeType: "image/jpeg",
+        });
+        const streamUrl = typeof signed === "string" ? signed : String(signed?.streamUrl || "");
+        if (streamUrl) {
+          return { ...rc, streamThumbnailUrl: streamUrl };
+        }
+      } catch {}
+    }
+    return rc;
+  };
+
   const turns = storedTurns.map((t) => ({
     ...t,
     media: Array.isArray(t?.media) ? t.media.map(signOne) : [],
+    richCards: Array.isArray(t?.richCards) ? t.richCards.map(signRichCard) : [],
     userAttachments: Array.isArray(t?.userAttachments)
       ? t.userAttachments.map((a) => {
           if (a?._upstreamUrl) return signOne(a);
@@ -690,7 +715,8 @@ export class LocalTextCacheStore {
       const hasTaskSteps = Array.isArray(normalizedModel?.thinking?.steps) && normalizedModel.thinking.steps.length > 0;
       const hasPendingCard =
         normalizedModel?.actionConfirmation?.status === "pending" ||
-        (Array.isArray(normalizedModel?.interactiveCards) && normalizedModel.interactiveCards.some((c) => c?.status === "pending")) ||
+        (Array.isArray(normalizedModel?.interactiveCards) &&
+          normalizedModel.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking)) ||
         Boolean(normalizedModel?.waitingForUser?.active);
       const resolvedHasComputerUse = Boolean(hasComputerUse || existing?.taskMeta?.hasComputerUse);
       const isTask = Boolean(

@@ -230,6 +230,62 @@ export function normalizeActionConfirmation(raw) {
   };
 }
 
+const EDIT_PENCIL_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+const CLOSE_X_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
+const CHEVRON_LEFT_SM_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>`;
+const CHEVRON_RIGHT_SM_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>`;
+const SCHEDULE_CLOCK_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`;
+const FOLLOWUP_SPARK_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>`;
+
+function localizeElicitationPlaceholder(raw, mode = "single") {
+  const s = String(raw ?? "").trim();
+  if (!s || /^add something else$/i.test(s)) return "添加其他回答";
+  if (/^your answer$/i.test(s)) return "输入您的回答";
+  return s;
+}
+
+function normalizeElicitationClientSpec(rawElicitation) {
+  if (!rawElicitation || typeof rawElicitation !== "object") return null;
+  const rawQuestions = Array.isArray(rawElicitation.questions) ? rawElicitation.questions : [];
+  const questions = rawQuestions
+    .map((q, qIdx) => {
+      if (!q || typeof q !== "object") return null;
+      const options = (Array.isArray(q.options) ? q.options : [])
+        .map((o, oIdx) => {
+          const label = String(o?.label ?? o?.text ?? "").trim();
+          if (!label) return null;
+          return {
+            index: Number.isInteger(o?.index) ? o.index : oIdx,
+            prefix: String(o?.prefix ?? oIdx + 1).trim(),
+            label,
+            selected: Boolean(o?.selected),
+          };
+        })
+        .filter(Boolean);
+      const rawMode = String(q.mode || "").trim().toLowerCase();
+      const mode =
+        rawMode === "multi" || rawMode === "single" || rawMode === "text"
+          ? rawMode
+          : options.length === 0
+            ? "text"
+            : "single";
+      return {
+        index: Number.isInteger(q.index) ? q.index : qIdx,
+        title: String(q.title || "请选择一项以继续").trim(),
+        mode,
+        options,
+        allowCustomInput: q.allowCustomInput !== false,
+        customInputPlaceholder: localizeElicitationPlaceholder(q.customInputPlaceholder, mode),
+        customInputValue: String(q.customInputValue || "").trim(),
+      };
+    })
+    .filter(Boolean);
+  if (questions.length === 0) return null;
+  const totalSteps = Math.max(questions.length, Number(rawElicitation.totalSteps) || questions.length);
+  const currentStepIndex = Math.max(0, Math.min(totalSteps - 1, Number(rawElicitation.currentStepIndex) || 0));
+  return { currentStepIndex, totalSteps, questions };
+}
+
 export function normalizeInteractiveCardsList(rawCards) {
   if (!Array.isArray(rawCards) || rawCards.length === 0) return [];
   const out = [];
@@ -260,20 +316,32 @@ export function normalizeInteractiveCardsList(rawCards) {
       value: String(inp?.value || "").trim(),
       checked: Boolean(inp?.checked),
     }));
-    if (actions.length === 0 && inputs.length === 0) continue;
+    const kind = String(c.kind || "confirmation").trim().toLowerCase();
+    const elicitation = normalizeElicitationClientSpec(c.elicitation);
+    if (actions.length === 0 && inputs.length === 0 && !elicitation && kind !== "scheduled_task") continue;
     const links = (Array.isArray(c.links) ? c.links : [])
       .filter((l) => l && isSafeHref(String(l.url || "")))
       .map((l) => ({ label: String(l.label || "Learn more").trim(), url: String(l.url).trim() }));
+    const nonBlocking = Boolean(c.nonBlocking) || kind === "follow_up" || kind === "scheduled_task";
     const rawStatus = String(c.status || "pending").trim().toLowerCase();
-    const status = ["pending", "executing", "resolved"].includes(rawStatus)
-      ? rawStatus
-      : actions.some((a) => !a.disabled)
-        ? "pending"
-        : "resolved";
+    const status =
+      kind === "scheduled_task"
+        ? "resolved"
+        : ["pending", "executing", "resolved"].includes(rawStatus)
+          ? rawStatus
+          : actions.some((a) => !a.disabled) || Boolean(elicitation)
+            ? "pending"
+            : "resolved";
     out.push({
       cardId: String(c.cardId || `ic_${i}`),
-      kind: String(c.kind || "confirmation").trim().toLowerCase(),
+      sourceTag: String(c.sourceTag || "").trim(),
+      kind,
       status,
+      nonBlocking,
+      dismissible: Boolean(c.dismissible),
+      dismissLabel: String(c.dismissLabel || "Close").trim(),
+      submitLabel: String(c.submitLabel || "提交").trim(),
+      selectedSummary: String(c.selectedSummary || "").trim(),
       title: String(c.title || "需要确认").trim(),
       body: String(c.body || "").trim(),
       codeBlock: String(c.codeBlock || "").trim(),
@@ -281,6 +349,7 @@ export function normalizeInteractiveCardsList(rawCards) {
       links,
       actions,
       inputs,
+      ...(elicitation ? { elicitation } : {}),
       isRemyConfirm: Boolean(c.isRemyConfirm),
       selectedLabel: String(c.selectedLabel || "").trim(),
     });
@@ -1294,10 +1363,471 @@ export function createInteractiveCardsStrip({
   let currentCards = normalizeInteractiveCardsList(cards);
   let isBusy = Boolean(disabled);
   let destroyed = false;
+  const elicitStateByCardId = new Map();
 
   const rootEl = doc && typeof doc.createElement === "function" ? doc.createElement("div") : null;
   if (rootEl) {
     rootEl.className = "gem-interactive-cards-list";
+  }
+
+  function ensureElicitState(card) {
+    const spec = card.elicitation;
+    let st = elicitStateByCardId.get(card.cardId);
+    if (!st || st.totalSteps !== spec.questions.length) {
+      const answersByStep = new Map();
+      spec.questions.forEach((q, idx) => {
+        const preSel = new Set();
+        (q.options || []).forEach((o) => {
+          if (o.selected) preSel.add(o.index);
+        });
+        answersByStep.set(idx, {
+          selectedIndices: preSel,
+          customText: String(q.customInputValue || ""),
+        });
+      });
+      st = {
+        activeStep: Math.max(0, Math.min(spec.questions.length - 1, spec.currentStepIndex || 0)),
+        totalSteps: spec.questions.length,
+        answersByStep,
+      };
+      elicitStateByCardId.set(card.cardId, st);
+    }
+    return st;
+  }
+
+  function renderElicitationCard(card) {
+    const spec = card.elicitation;
+    const state = ensureElicitState(card);
+    const totalSteps = spec.questions.length;
+    const stepIdx = Math.max(0, Math.min(totalSteps - 1, state.activeStep));
+    const question = spec.questions[stepIdx] || spec.questions[0];
+    const stepAns = state.answersByStep.get(stepIdx) || { selectedIndices: new Set(), customText: "" };
+    if (!state.answersByStep.has(stepIdx)) state.answersByStep.set(stepIdx, stepAns);
+
+    const sec = doc.createElement("section");
+    sec.className = "gem-elicit-card";
+    sec.setAttribute("data-interactive-card-id", card.cardId);
+    sec.setAttribute("data-interactive-kind", "elicitation");
+    sec.setAttribute("data-interactive-status", card.status);
+    sec.setAttribute("role", "region");
+    sec.setAttribute("aria-label", question.title || card.title);
+
+    const locked = isBusy || card.status === "executing";
+
+    if (card.status === "executing") {
+      const execHead = doc.createElement("div");
+      execHead.className = "gem-elicit-resolved is-executing";
+      const spinSpan = doc.createElement("span");
+      spinSpan.className = "gem-btn-inline-spin";
+      setSvgIcon(spinSpan, Icons.spinnerRing);
+      execHead.appendChild(spinSpan);
+      const txt = doc.createElement("span");
+      txt.textContent = card.selectedLabel
+        ? card.selectedLabel === "已关闭"
+          ? "正在关闭选择卡片…"
+          : `正在提交选择：${card.selectedLabel}…`
+        : "正在提交选择…";
+      execHead.appendChild(txt);
+      sec.appendChild(execHead);
+      return sec;
+    }
+
+    if (card.status === "resolved") {
+      const resolvedHead = doc.createElement("div");
+      resolvedHead.className = "gem-elicit-resolved";
+      const iconSpan = doc.createElement("span");
+      iconSpan.className = "gem-elicit-resolved-icon";
+      setSvgIcon(iconSpan, Icons.check);
+      resolvedHead.appendChild(iconSpan);
+      const txt = doc.createElement("span");
+      txt.textContent = card.selectedLabel
+        ? card.selectedLabel === "已关闭"
+          ? "已关闭选择卡片"
+          : `已选择：${card.selectedLabel}`
+        : card.selectedSummary
+          ? `已选择：${card.selectedSummary}`
+          : "已提交选择";
+      resolvedHead.appendChild(txt);
+      sec.appendChild(resolvedHead);
+      return sec;
+    }
+
+    // Header: Question Title + optional multi-step pager (‹ 1/3 ›) + Close (×)
+    const header = doc.createElement("div");
+    header.className = "gem-elicit-header";
+
+    const titleEl = doc.createElement("div");
+    titleEl.className = "gem-elicit-title";
+    titleEl.textContent = question.title;
+    header.appendChild(titleEl);
+
+    const headActions = doc.createElement("div");
+    headActions.className = "gem-elicit-header-actions";
+
+    if (totalSteps > 1) {
+      const pager = doc.createElement("div");
+      pager.className = "gem-elicit-pager";
+
+      const prevBtn = doc.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "gem-elicit-icon-btn";
+      prevBtn.setAttribute("aria-label", "上一题");
+      prevBtn.setAttribute("data-elicit-nav", "prev");
+      prevBtn.disabled = locked || stepIdx <= 0;
+      setSvgIcon(prevBtn, CHEVRON_LEFT_SM_SVG);
+      prevBtn.addEventListener("click", () => {
+        if (prevBtn.disabled) return;
+        state.activeStep = Math.max(0, stepIdx - 1);
+        render();
+      });
+      pager.appendChild(prevBtn);
+
+      const pageLbl = doc.createElement("span");
+      pageLbl.className = "gem-elicit-page-text";
+      pageLbl.textContent = `${stepIdx + 1}/${totalSteps}`;
+      pager.appendChild(pageLbl);
+
+      const nextBtn = doc.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "gem-elicit-icon-btn";
+      nextBtn.setAttribute("aria-label", "下一题");
+      nextBtn.setAttribute("data-elicit-nav", "next");
+      nextBtn.disabled = locked || stepIdx >= totalSteps - 1;
+      setSvgIcon(nextBtn, CHEVRON_RIGHT_SM_SVG);
+      nextBtn.addEventListener("click", () => {
+        if (nextBtn.disabled) return;
+        state.activeStep = Math.min(totalSteps - 1, stepIdx + 1);
+        render();
+      });
+      pager.appendChild(nextBtn);
+
+      headActions.appendChild(pager);
+    }
+
+    if (card.dismissible) {
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "gem-elicit-icon-btn gem-elicit-close-btn";
+      closeBtn.setAttribute("aria-label", "关闭选择卡片");
+      closeBtn.setAttribute("data-elicit-dismiss", "true");
+      closeBtn.disabled = locked;
+      setSvgIcon(closeBtn, CLOSE_X_SVG);
+      closeBtn.addEventListener("click", () => {
+        if (closeBtn.disabled) return;
+        onTriggerAction?.({
+          cardId: card.cardId,
+          cardTitle: card.title,
+          cardKind: "elicitation",
+          actionLabel: "已关闭",
+          elicitationAction: "dismiss",
+        });
+      });
+      headActions.appendChild(closeBtn);
+    }
+
+    header.appendChild(headActions);
+    sec.appendChild(header);
+
+    const buildAllAnswersPayload = () => {
+      const answers = [];
+      const summaryParts = [];
+      spec.questions.forEach((q, qIdx) => {
+        const ans = state.answersByStep.get(qIdx) || { selectedIndices: new Set(), customText: "" };
+        const selIndices = Array.from(ans.selectedIndices).sort((a, b) => a - b);
+        const selLabels = selIndices
+          .map((idx) => (q.options || []).find((o) => o.index === idx)?.label || "")
+          .filter(Boolean);
+        const customText = String(ans.customText || "").trim();
+        answers.push({
+          stepIndex: qIdx,
+          selectedIndices: selIndices,
+          selectedLabels: selLabels,
+          customText,
+        });
+        const joined = [...selLabels, ...(customText ? [customText] : [])].join("、");
+        if (joined) summaryParts.push(joined);
+      });
+      return {
+        answers,
+        summaryLabel: summaryParts.join(" / ").slice(0, 120) || "提交",
+      };
+    };
+
+    const submitElicitation = () => {
+      if (locked) return;
+      const { answers, summaryLabel } = buildAllAnswersPayload();
+      const firstSelected = answers[0]?.selectedIndices?.[0];
+      onTriggerAction?.({
+        cardId: card.cardId,
+        cardTitle: card.title,
+        cardKind: "elicitation",
+        actionIndex: Number.isInteger(firstSelected) ? firstSelected : -1,
+        actionLabel: summaryLabel,
+        elicitationAction: "submit",
+        elicitationAnswers: answers,
+      });
+    };
+
+    // Options list (single-select numbered badges OR multi-select checkboxes)
+    if (Array.isArray(question.options) && question.options.length > 0) {
+      const optsList = doc.createElement("div");
+      optsList.className = `gem-elicit-options ${question.mode === "multi" ? "is-multi" : "is-single"}`;
+      optsList.setAttribute("role", "listbox");
+      if (question.mode === "multi") optsList.setAttribute("aria-multiselectable", "true");
+
+      for (const opt of question.options) {
+        const isSelected = stepAns.selectedIndices.has(opt.index);
+        const rowBtn = doc.createElement("button");
+        rowBtn.type = "button";
+        rowBtn.className = `gem-elicit-option${question.mode === "multi" ? " is-multi" : " is-single"}${isSelected ? " is-selected" : ""}`;
+        rowBtn.setAttribute("role", "option");
+        rowBtn.setAttribute("aria-selected", isSelected ? "true" : "false");
+        rowBtn.setAttribute("data-elicit-option-index", String(opt.index));
+        rowBtn.disabled = locked;
+
+        if (question.mode === "multi") {
+          const cb = doc.createElement("span");
+          cb.className = `gem-elicit-checkbox${isSelected ? " is-checked" : ""}`;
+          cb.setAttribute("aria-hidden", "true");
+          if (isSelected) setSvgIcon(cb, Icons.check);
+          rowBtn.appendChild(cb);
+        } else {
+          const numBadge = doc.createElement("span");
+          numBadge.className = "gem-elicit-num";
+          numBadge.setAttribute("aria-hidden", "true");
+          numBadge.textContent = opt.prefix || String(opt.index + 1);
+          rowBtn.appendChild(numBadge);
+        }
+
+        const optText = doc.createElement("span");
+        optText.className = "gem-elicit-opt-text";
+        optText.textContent = opt.label;
+        rowBtn.appendChild(optText);
+
+        rowBtn.addEventListener("click", () => {
+          if (locked) return;
+          if (question.mode === "multi") {
+            if (stepAns.selectedIndices.has(opt.index)) {
+              stepAns.selectedIndices.delete(opt.index);
+            } else {
+              stepAns.selectedIndices.add(opt.index);
+            }
+            render();
+          } else {
+            if (stepAns.selectedIndices.has(opt.index) && stepAns.selectedIndices.size === 1) {
+              stepAns.selectedIndices.clear();
+            } else {
+              stepAns.selectedIndices.clear();
+              stepAns.selectedIndices.add(opt.index);
+              stepAns.customText = "";
+            }
+            // On multi-step single-select, selecting an option smoothly advances to next step
+            if (totalSteps > 1 && stepIdx < totalSteps - 1 && stepAns.selectedIndices.size > 0) {
+              state.activeStep = stepIdx + 1;
+            }
+            render();
+          }
+        });
+
+        optsList.appendChild(rowBtn);
+      }
+      sec.appendChild(optsList);
+    }
+
+    // Footer: pencil icon + inline custom textarea + Next/Skip/Submit pill button
+    const footer = doc.createElement("div");
+    footer.className = "gem-elicit-footer";
+
+    const isLastStep = stepIdx >= totalSteps - 1;
+    const stepHasAnswer = stepAns.selectedIndices.size > 0 || String(stepAns.customText || "").trim().length > 0;
+    const anyStepHasAnswer = spec.questions.some((_, qIdx) => {
+      const a = state.answersByStep.get(qIdx);
+      return Boolean(a && (a.selectedIndices.size > 0 || String(a.customText || "").trim().length > 0));
+    });
+
+    if (question.allowCustomInput) {
+      const inputWrap = doc.createElement("div");
+      inputWrap.className = "gem-elicit-input-wrap";
+
+      const editIcon = doc.createElement("span");
+      editIcon.className = "gem-elicit-edit-icon";
+      setSvgIcon(editIcon, EDIT_PENCIL_SVG);
+      inputWrap.appendChild(editIcon);
+
+      const ta = doc.createElement("textarea");
+      ta.className = "gem-elicit-input";
+      ta.rows = 1;
+      ta.placeholder = question.customInputPlaceholder || "添加其他回答";
+      ta.value = stepAns.customText || "";
+      ta.disabled = locked;
+      ta.setAttribute("aria-label", ta.placeholder);
+      ta.setAttribute("data-elicit-custom-input", "true");
+
+      const updateSubmitVisual = () => {
+        const curHas = stepAns.selectedIndices.size > 0 || String(stepAns.customText || "").trim().length > 0;
+        const anyHas = spec.questions.some((_, qIdx) => {
+          const a = state.answersByStep.get(qIdx);
+          return Boolean(a && (a.selectedIndices.size > 0 || String(a.customText || "").trim().length > 0));
+        });
+        if (!isLastStep) {
+          submitBtn.textContent = curHas ? "下一步" : "跳过";
+          submitBtn.classList.toggle("is-active", curHas);
+        } else {
+          submitBtn.classList.toggle("is-active", anyHas);
+        }
+      };
+
+      ta.addEventListener("input", () => {
+        stepAns.customText = String(ta.value ?? "");
+        if (question.mode === "single" && stepAns.customText.trim()) {
+          // Typing custom text clears single-select radio highlight
+          if (stepAns.selectedIndices.size > 0) {
+            stepAns.selectedIndices.clear();
+            sec.querySelectorAll(".gem-elicit-option.is-selected").forEach((el) => {
+              el.classList.remove("is-selected");
+              el.setAttribute("aria-selected", "false");
+            });
+          }
+        }
+        updateSubmitVisual();
+      });
+      ta.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+          ev.preventDefault();
+          if (locked) return;
+          if (!isLastStep) {
+            state.activeStep = Math.min(totalSteps - 1, stepIdx + 1);
+            render();
+          } else if (String(ta.value || "").trim() || anyStepHasAnswer) {
+            submitElicitation();
+          }
+        }
+      });
+
+      inputWrap.appendChild(ta);
+      footer.appendChild(inputWrap);
+    }
+
+    const submitBtn = doc.createElement("button");
+    submitBtn.type = "button";
+    submitBtn.className = `gem-elicit-submit-btn${(isLastStep ? anyStepHasAnswer : stepHasAnswer) ? " is-active" : ""}`;
+    submitBtn.setAttribute("data-elicit-submit", isLastStep ? "submit" : "next");
+    submitBtn.disabled = locked;
+    if (card.status === "executing") {
+      submitBtn.innerHTML = `<span class="gem-btn-inline-spin">${Icons.spinnerRing}</span><span>提交中…</span>`;
+    } else if (!isLastStep) {
+      submitBtn.textContent = stepHasAnswer ? "下一步" : "跳过";
+    } else {
+      const rawSubmit = String(card.submitLabel || "").trim();
+      submitBtn.textContent =
+        !rawSubmit || /^(submit|skip|next|add option|跳过|下一步|添加选项)$/i.test(rawSubmit)
+          ? "提交"
+          : rawSubmit;
+    }
+    submitBtn.addEventListener("click", () => {
+      if (submitBtn.disabled) return;
+      if (!isLastStep) {
+        state.activeStep = Math.min(totalSteps - 1, stepIdx + 1);
+        render();
+        return;
+      }
+      const { answers } = buildAllAnswersPayload();
+      const hasAny = answers.some((a) => a.selectedIndices.length > 0 || Boolean(a.customText));
+      if (!hasAny) return;
+      submitElicitation();
+    });
+    footer.appendChild(submitBtn);
+    sec.appendChild(footer);
+
+    return sec;
+  }
+
+  function renderScheduledTaskChip(card) {
+    const chip = doc.createElement("div");
+    chip.className = "gem-scheduled-task-chip";
+    chip.setAttribute("data-interactive-card-id", card.cardId);
+    chip.setAttribute("data-interactive-kind", "scheduled_task");
+    chip.setAttribute("data-interactive-status", "resolved");
+
+    const left = doc.createElement("div");
+    left.className = "gem-scheduled-task-left";
+    const ico = doc.createElement("span");
+    ico.className = "gem-scheduled-task-icon";
+    setSvgIcon(ico, SCHEDULE_CLOCK_SVG);
+    left.appendChild(ico);
+
+    const title = doc.createElement("span");
+    title.className = "gem-scheduled-task-title";
+    title.textContent = card.title;
+    left.appendChild(title);
+    chip.appendChild(left);
+
+    if (card.body) {
+      const badge = doc.createElement("span");
+      badge.className = "gem-scheduled-task-freq";
+      badge.textContent = card.body;
+      chip.appendChild(badge);
+    }
+    return chip;
+  }
+
+  function renderFollowUpCard(card) {
+    const sec = doc.createElement("section");
+    sec.className = "gem-followup-card";
+    sec.setAttribute("data-interactive-card-id", card.cardId);
+    sec.setAttribute("data-interactive-kind", "follow_up");
+    sec.setAttribute("data-interactive-status", card.status);
+
+    if (card.title) {
+      const titleEl = doc.createElement("div");
+      titleEl.className = "gem-followup-title";
+      titleEl.textContent = card.title;
+      sec.appendChild(titleEl);
+    }
+
+    if (card.status === "pending" || card.status === "executing") {
+      const row = doc.createElement("div");
+      row.className = "gem-followup-actions";
+      const locked = isBusy || card.status === "executing";
+      for (const act of card.actions) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = "gem-followup-btn";
+        btn.setAttribute("data-interactive-action-index", String(act.index));
+        btn.setAttribute("data-interactive-action-label", act.label);
+        btn.disabled = locked || Boolean(act.disabled);
+        if (card.status === "executing" && card.selectedLabel === act.label) {
+          btn.innerHTML = `<span class="gem-btn-inline-spin">${Icons.spinnerRing}</span><span>${act.label}</span>`;
+        } else {
+          const ico = doc.createElement("span");
+          ico.className = "gem-followup-btn-icon";
+          setSvgIcon(ico, FOLLOWUP_SPARK_SVG);
+          btn.appendChild(ico);
+          const lbl = doc.createElement("span");
+          lbl.textContent = act.label;
+          btn.appendChild(lbl);
+        }
+        btn.addEventListener("click", () => {
+          if (btn.disabled) return;
+          onTriggerAction?.({
+            cardId: card.cardId,
+            cardTitle: card.title,
+            cardKind: "follow_up",
+            actionIndex: act.index,
+            actionLabel: act.label,
+            inputValues: null,
+          });
+        });
+        row.appendChild(btn);
+      }
+      sec.appendChild(row);
+    } else {
+      const resolvedEl = doc.createElement("div");
+      resolvedEl.className = "gem-confirm-resolved is-resolved";
+      resolvedEl.textContent = card.selectedLabel ? `已选择：${card.selectedLabel}` : "已继续";
+      sec.appendChild(resolvedEl);
+    }
+    return sec;
   }
 
   function render() {
@@ -1310,6 +1840,19 @@ export function createInteractiveCardsStrip({
     rootEl.hidden = false;
 
     for (const card of currentCards) {
+      if (card.kind === "elicitation" && card.elicitation) {
+        rootEl.appendChild(renderElicitationCard(card));
+        continue;
+      }
+      if (card.kind === "scheduled_task") {
+        rootEl.appendChild(renderScheduledTaskChip(card));
+        continue;
+      }
+      if (card.kind === "follow_up") {
+        rootEl.appendChild(renderFollowUpCard(card));
+        continue;
+      }
+
       const sec = doc.createElement("section");
       sec.className = "gem-interactive-card";
       sec.setAttribute("data-interactive-card-id", card.cardId);
@@ -1431,6 +1974,7 @@ export function createInteractiveCardsStrip({
             onTriggerAction?.({
               cardId: card.cardId,
               cardTitle: card.title,
+              cardKind: card.kind,
               actionIndex: act.index,
               actionLabel: act.label,
               inputValues: inputEls.length > 0 ? inputValues : null,
@@ -1464,6 +2008,7 @@ export function createInteractiveCardsStrip({
 
   function destroy() {
     destroyed = true;
+    elicitStateByCardId.clear();
     clearChildren(rootEl);
   }
 

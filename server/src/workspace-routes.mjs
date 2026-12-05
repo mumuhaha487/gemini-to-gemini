@@ -1302,11 +1302,26 @@ export function createWorkspaceRouter({
         });
         if (cachedConv) {
           const ageMs = Date.now() - Number(cachedConv.syncedAt || 0);
-          // Never serve an incomplete pending placeholder ([userTurn] only or "Getting started") when no job is running!
+          // Never serve an incomplete pending placeholder ([userTurn] only, empty last model turn, or "Getting started") when no job is running!
+          const lastCachedTurn =
+            Array.isArray(cachedConv.turns) && cachedConv.turns.length > 0
+              ? cachedConv.turns[cachedConv.turns.length - 1]
+              : null;
+          const hasEmptyLastModelTurn = Boolean(
+            lastCachedTurn?.role === "model" &&
+              !String(lastCachedTurn.markdown || "").trim() &&
+              (!Array.isArray(lastCachedTurn.media) || lastCachedTurn.media.length === 0) &&
+              (!Array.isArray(lastCachedTurn.canvases) || lastCachedTurn.canvases.length === 0) &&
+              (!Array.isArray(lastCachedTurn.generatedFiles) || lastCachedTurn.generatedFiles.length === 0) &&
+              (!Array.isArray(lastCachedTurn.interactiveCards) || lastCachedTurn.interactiveCards.length === 0) &&
+              !lastCachedTurn.actionConfirmation &&
+              !lastCachedTurn.deepResearchPlan
+          );
           const isIncompletePendingCache =
             !activeJob &&
             Array.isArray(cachedConv.turns) &&
             ((cachedConv.turns.length === 1 && cachedConv.turns[0]?.role === "user") ||
+              hasEmptyLastModelTurn ||
               /^getting started$/i.test(String(cachedConv.taskMeta?.planStatusText || "").trim()));
           // Ephemeral Google /rd-gg/ image URLs expire after ~20-30 min; if cached media is >15 min old
           // and the slot is idle, fall through to live extraction so images load immediately on first paint!
@@ -1384,12 +1399,27 @@ export function createWorkspaceRouter({
         signal: tracker.signal,
         allowInternalSharedRead: Boolean(isSharedRead),
       });
+      const lastResTurn =
+        Array.isArray(result?.turns) && result.turns.length > 0
+          ? result.turns[result.turns.length - 1]
+          : null;
+      const resHasEmptyLastModelTurn = Boolean(
+        lastResTurn?.role === "model" &&
+          !String(lastResTurn.markdown || "").trim() &&
+          (!Array.isArray(lastResTurn.media) || lastResTurn.media.length === 0) &&
+          (!Array.isArray(lastResTurn.canvases) || lastResTurn.canvases.length === 0) &&
+          (!Array.isArray(lastResTurn.generatedFiles) || lastResTurn.generatedFiles.length === 0) &&
+          (!Array.isArray(lastResTurn.interactiveCards) || lastResTurn.interactiveCards.length === 0) &&
+          !lastResTurn.actionConfirmation &&
+          !lastResTurn.deepResearchPlan
+      );
       if (
         localCache &&
         result &&
         !result.isTemporary &&
         !result.isUpstreamGenerating &&
         !result.taskMeta?.pendingConfirmation &&
+        !resHasEmptyLastModelTurn &&
         Array.isArray(result.turns) &&
         result.turns.length > 0
       ) {
@@ -2374,7 +2404,10 @@ export function createWorkspaceRouter({
 
     const actionLabel = String(body.actionLabel ?? body.label ?? "").trim();
     const actionIndex = Number.isInteger(Number(body.actionIndex)) ? Number(body.actionIndex) : -1;
-    if (!actionLabel && actionIndex < 0) {
+    const cardKind = String(body.cardKind ?? "").trim().toLowerCase();
+    const elicitationAction = String(body.elicitationAction ?? "").trim().toLowerCase();
+    const elicitationAnswers = Array.isArray(body.elicitationAnswers) ? body.elicitationAnswers : null;
+    if (!actionLabel && actionIndex < 0 && !elicitationAction) {
       sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "缺少需要点击的交互按钮标识"));
       return;
     }
@@ -2410,8 +2443,11 @@ export function createWorkspaceRouter({
           turnIndex,
           cardId: String(body.cardId || "").trim(),
           cardTitle: String(body.cardTitle || "").trim(),
+          cardKind,
           actionIndex,
           actionLabel,
+          elicitationAction,
+          elicitationAnswers,
           inputValues: body.inputValues && typeof body.inputValues === "object" ? body.inputValues : null,
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,

@@ -2411,3 +2411,546 @@ html.dark .gem-interactive-card-btn.is-primary:hover:not(:disabled) {
 html.dark .gem-goal-status-icon.is-waiting {
   color: #8ab4f8;
 }
+
+/* ==================== 官网交互式澄清选择卡（remy-elicitation-card 1:1） ==================== */
+.gem-elicit-card {
+  width: 100%;
+  max-width: 660px;
+  margin: 12px 0 8px;
+  padding: 20px 22px 16px;
+  border-radius: 24px;
+  background: var(--surface-bright, #ffffff);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  color: var(--on-surface, #1f1f1f);
+}
+
+html.dark .gem-elicit-card {
+  background: #1e1f20;
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 4px 22px rgba(0, 0, 0, 0.35);
+  color: #e3e3e3;
+}
+
+.gem-elicit-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gem-elicit-title {
+  font-size: 16.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: inherit;
+  flex: 1;
+  min-width: 0;
+}
+
+.gem-elicit-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.gem-elicit-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 4px;
+}
+
+.gem-elicit-page-text {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--on-surface-muted, #5f6368);
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+html.dark .gem-elicit-page-text {
+  color: #9aa0a6;
+}
+
+.gem-elicit-icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--on-surface-muted, #444746);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.gem-elicit-icon-btn:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.06);
+  color: var(--on-surface, #1f1f1f);
+}
+
+html.dark .gem-elicit-icon-btn {
+  color: #c4c7c5;
+}
+
+html.dark .gem-elicit-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+}
+
+.gem-elicit-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.gem-elicit-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gem-elicit-option {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.gem-elicit-option:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+html.dark .gem-elicit-option:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.gem-elicit-option.is-selected {
+  background: rgba(26, 115, 232, 0.08);
+  border-color: rgba(26, 115, 232, 0.28);
+}
+
+html.dark .gem-elicit-option.is-selected {
+  background: rgba(138, 180, 248, 0.14);
+  border-color: rgba(138, 180, 248, 0.38);
+}
+
+.gem-elicit-option:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.gem-elicit-num {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: #f1f3f4;
+  color: #444746;
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+html.dark .gem-elicit-num {
+  background: #303134;
+  color: #c4c7c5;
+}
+
+.gem-elicit-option.is-selected .gem-elicit-num {
+  background: #1a73e8;
+  color: #ffffff;
+}
+
+html.dark .gem-elicit-option.is-selected .gem-elicit-num {
+  background: #8ab4f8;
+  color: #0b192c;
+}
+
+.gem-elicit-checkbox {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  margin: 2px 4px 0;
+  border-radius: 6px;
+  border: 2px solid #747775;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+html.dark .gem-elicit-checkbox {
+  border-color: #8e918f;
+}
+
+.gem-elicit-checkbox.is-checked {
+  background: #1a73e8;
+  border-color: #1a73e8;
+}
+
+html.dark .gem-elicit-checkbox.is-checked {
+  background: #8ab4f8;
+  border-color: #8ab4f8;
+  color: #0b192c;
+}
+
+.gem-elicit-checkbox svg {
+  width: 14px;
+  height: 14px;
+}
+
+.gem-elicit-opt-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  line-height: 1.55;
+  color: inherit;
+  word-break: break-word;
+}
+
+.gem-elicit-footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+html.dark .gem-elicit-footer {
+  border-top-color: rgba(255, 255, 255, 0.09);
+}
+
+.gem-elicit-input-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 4px;
+}
+
+.gem-elicit-edit-icon {
+  flex-shrink: 0;
+  color: #747775;
+  display: inline-flex;
+  align-items: center;
+}
+
+html.dark .gem-elicit-edit-icon {
+  color: #9aa0a6;
+}
+
+.gem-elicit-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 14.5px;
+  line-height: 1.45;
+  max-height: 84px;
+}
+
+.gem-elicit-input::placeholder {
+  color: #8e918f;
+}
+
+.gem-elicit-submit-btn {
+  flex-shrink: 0;
+  min-height: 36px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: none;
+  background: #f1f3f4;
+  color: #444746;
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.gem-elicit-submit-btn:hover:not(:disabled) {
+  background: #e4e7eb;
+}
+
+.gem-elicit-submit-btn.is-active {
+  background: #1a73e8;
+  color: #ffffff;
+}
+
+.gem-elicit-submit-btn.is-active:hover:not(:disabled) {
+  background: #1557b0;
+}
+
+html.dark .gem-elicit-submit-btn {
+  background: #303134;
+  color: #c4c7c5;
+}
+
+html.dark .gem-elicit-submit-btn:hover:not(:disabled) {
+  background: #3c4043;
+}
+
+html.dark .gem-elicit-submit-btn.is-active {
+  background: #8ab4f8;
+  color: #0b192c;
+}
+
+html.dark .gem-elicit-submit-btn.is-active:hover:not(:disabled) {
+  background: #aecbfa;
+}
+
+.gem-elicit-submit-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.gem-elicit-resolved {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--on-surface-muted, #444746);
+}
+
+.gem-elicit-resolved-icon {
+  display: inline-flex;
+  color: #188038;
+}
+
+html.dark .gem-elicit-resolved {
+  color: #c4c7c5;
+}
+
+html.dark .gem-elicit-resolved-icon {
+  color: #81c995;
+}
+
+.gem-elicit-answered-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--on-surface-muted, #5f6368);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-container-low, #f4f6f9);
+}
+
+html.dark .gem-elicit-answered-note {
+  color: #9aa0a6;
+  background: #282a2c;
+}
+
+/* ==================== 官网定时任务完成徽章（remy-scheduled-task-chip 1:1） ==================== */
+.gem-scheduled-task-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  max-width: 100%;
+  margin: 8px 0;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: var(--surface-container, #f0f4f9);
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  color: var(--on-surface, #1f1f1f);
+}
+
+html.dark .gem-scheduled-task-chip {
+  background: #282a2c;
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #e3e3e3;
+}
+
+.gem-scheduled-task-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.gem-scheduled-task-icon {
+  display: inline-flex;
+  color: #1a73e8;
+  flex-shrink: 0;
+}
+
+html.dark .gem-scheduled-task-icon {
+  color: #8ab4f8;
+}
+
+.gem-scheduled-task-title {
+  font-size: 14.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-scheduled-task-freq {
+  flex-shrink: 0;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(26, 115, 232, 0.1);
+  color: #1a73e8;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+html.dark .gem-scheduled-task-freq {
+  background: rgba(138, 180, 248, 0.16);
+  color: #8ab4f8;
+}
+
+/* ==================== 官网继续追问建议卡（follow-up 1:1） ==================== */
+.gem-followup-card {
+  width: 100%;
+  margin: 10px 0 6px;
+  padding: 14px 16px;
+  border-radius: 18px;
+  background: var(--surface-container-low, #f8fafd);
+  border: 1px solid rgba(0, 0, 0, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+html.dark .gem-followup-card {
+  background: #232426;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.gem-followup-title {
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--on-surface, #1f1f1f);
+}
+
+html.dark .gem-followup-title {
+  color: #e3e3e3;
+}
+
+.gem-followup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gem-followup-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  background: var(--surface-bright, #ffffff);
+  color: var(--on-surface, #1f1f1f);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.gem-followup-btn:hover:not(:disabled) {
+  background: #e8f0fe;
+  border-color: rgba(26, 115, 232, 0.35);
+  color: #1a73e8;
+}
+
+html.dark .gem-followup-btn {
+  background: #2d2f31;
+  border-color: rgba(255, 255, 255, 0.15);
+  color: #e3e3e3;
+}
+
+html.dark .gem-followup-btn:hover:not(:disabled) {
+  background: rgba(138, 180, 248, 0.16);
+  border-color: rgba(138, 180, 248, 0.4);
+  color: #8ab4f8;
+}
+
+.gem-followup-btn-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* ==================== CSV/表格生成文件内联预览（generated-file-senna-preview） ==================== */
+.gem-generated-file-table-preview {
+  width: 100%;
+  overflow-x: auto;
+  margin-top: 6px;
+  border-radius: 14px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: var(--surface-bright, #ffffff);
+}
+
+html.dark .gem-generated-file-table-preview {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: #1e1f20;
+}
+
+.gem-generated-file-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.gem-generated-file-table th,
+.gem-generated-file-table td {
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  white-space: nowrap;
+}
+
+.gem-generated-file-table th {
+  font-weight: 600;
+  background: var(--surface-container-low, #f4f6f9);
+  color: var(--on-surface, #1f1f1f);
+}
+
+html.dark .gem-generated-file-table th {
+  background: #282a2c;
+  color: #e3e3e3;
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+}
+
+html.dark .gem-generated-file-table td {
+  border-bottom-color: rgba(255, 255, 255, 0.07);
+  color: #d2d5d9;
+}
+
+.gem-generated-file-table tbody tr:last-child td {
+  border-bottom: none;
+}

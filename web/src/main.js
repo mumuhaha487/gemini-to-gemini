@@ -1597,7 +1597,7 @@ function createAppController() {
     const hasPendingInteractive = Boolean(
       Array.isArray(lastTurn?.interactiveCards) &&
         lastTurn.interactiveCards.some(
-          (c) => c && (c.status === "pending" || c.status === "executing"),
+          (c) => c && !c.nonBlocking && (c.status === "pending" || c.status === "executing"),
         ),
     );
     const isWaitingGoal = Boolean(
@@ -2575,7 +2575,7 @@ function createAppController() {
           const hasWaiting =
             Boolean(data?.waitingForUser?.active) ||
             data?.actionConfirmation?.status === "pending" ||
-            (Array.isArray(data?.interactiveCards) && data.interactiveCards.some((c) => c?.status === "pending"));
+            (Array.isArray(data?.interactiveCards) && data.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking));
           if (hasWaiting) {
             activeConvTaskMeta = {
               ...(activeConvTaskMeta || {}),
@@ -2898,7 +2898,7 @@ function createAppController() {
             const hasWaiting =
               Boolean(data?.waitingForUser?.active) ||
               data?.actionConfirmation?.status === "pending" ||
-              (Array.isArray(data?.interactiveCards) && data.interactiveCards.some((c) => c?.status === "pending"));
+              (Array.isArray(data?.interactiveCards) && data.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking));
             if (hasWaiting) {
               activeConvTaskMeta = {
                 ...(activeConvTaskMeta || {}),
@@ -3368,7 +3368,28 @@ function createAppController() {
         },
         onTurnsChange: (turns) => {
           appStore.setActiveTurns(turns);
+          const nextPending = computeAwaitingConfirmation(turns);
+          const prevPending = Boolean(activeConvTaskMeta?.pendingConfirmation);
+          if (activeConvTaskMeta) {
+            const lastTurn = Array.isArray(turns) && turns.length > 0 ? turns[turns.length - 1] : null;
+            const lastGoalLabel = String(lastTurn?.goalStatus?.label || "").trim();
+            if (prevPending !== nextPending || (lastGoalLabel && lastGoalLabel !== activeConvTaskMeta.planStatusText)) {
+              activeConvTaskMeta = {
+                ...activeConvTaskMeta,
+                pendingConfirmation: nextPending,
+                planStatusText:
+                  lastGoalLabel ||
+                  (!nextPending && /waiting for your (?:input|answer)|waiting for input/i.test(String(activeConvTaskMeta.planStatusText || ""))
+                    ? ""
+                    : activeConvTaskMeta.planStatusText),
+              };
+            }
+          }
+          if (prevPending && !nextPending) {
+            clearSidebarGeneratingState({ cid: appStore.getState().cid });
+          }
           syncChatEmptyState(turns);
+          syncViewVisibility(appStore.getState());
         },
         onRetryTurn: (turnIdxOrObj, turnSnapshot) => {
           let retryPrompt = "";

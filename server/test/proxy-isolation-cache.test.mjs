@@ -285,8 +285,23 @@ test("LocalTextCacheStore persists text-only conversations, strips binary/data U
           markdown: "今日热点表格内容",
           thinking: { title: "完成思考", text: "检索过程", steps: [{ label: "打开 B 站" }], durationSec: 4 },
           media: [{ mediaId: "med_1", kind: "image", name: "shot.png", streamUrl: "data:image/png;base64,AAAA" }],
-          generatedFiles: [{ name: "report.zip", sizeLabel: "2.0 MB", downloadHref: "https://googleusercontent.com/dl/report.zip" }],
-          richCards: [{ title: "卡片", thumbnailUrl: "data:image/jpeg;base64,BBBB" }],
+          generatedFiles: [
+            {
+              name: "report.zip",
+              sizeLabel: "2.0 MB",
+              downloadHref: "https://googleusercontent.com/dl/report.zip",
+              previewTable: { headers: ["City", "Temp"], rows: [["SH", "24"]], totalRows: 1 },
+            },
+          ],
+          richCards: [
+            { title: "卡片", thumbnailUrl: "data:image/jpeg;base64,BBBB" },
+            {
+              type: "youtube",
+              title: "金门大桥",
+              url: "https://www.youtube.com/watch?v=abc123def45",
+              thumbnailUrl: "https://i.ytimg.com/vi/abc123def45/hqdefault.jpg",
+            },
+          ],
         },
       ],
       taskMeta: { hasComputerUse: true, planStatusText: "Complete" },
@@ -303,7 +318,7 @@ test("LocalTextCacheStore persists text-only conversations, strips binary/data U
       signMediaToken: (uid, meta) => `/api/gemini/media/signed_${uid}_${encodeURIComponent(meta.filename)}`,
     };
 
-    // User A reads cleanly with freshly re-signed media streamUrl and NO leaked _upstreamUrl
+    // User A reads cleanly with freshly re-signed media streamUrl, richCard thumbnail, previewTable, and NO leaked _upstreamUrl
     const convA = store.getConversationForUser("slot-1", "abc123", { userId: "user-A", runtime: fakeRuntime });
     assert.ok(convA);
     assert.equal(convA.fromLocalTextCache, true);
@@ -311,6 +326,33 @@ test("LocalTextCacheStore persists text-only conversations, strips binary/data U
     assert.equal(convA.turns[1].media[0].streamUrl, "/api/gemini/media/signed_user-A_shot.png");
     assert.equal("_upstreamUrl" in convA.turns[1].media[0], false, "Must never leak _upstreamUrl to client JSON");
     assert.equal(convA.turns[1].generatedFiles[0].name, "report.zip");
+    assert.deepEqual(convA.turns[1].generatedFiles[0].previewTable, {
+      headers: ["City", "Temp"],
+      rows: [["SH", "24"]],
+      totalRows: 1,
+    });
+    assert.equal(convA.turns[1].richCards[1].streamThumbnailUrl, "/api/gemini/media/signed_user-A_thumbnail.jpg");
+
+    // Non-blocking interactive cards (follow_up / scheduled_task) must NOT set pendingConfirmation=true on append
+    const appendedOk = store.appendChatTurnText("slot-1", "sched999", {
+      userId: "user-A",
+      prompt: "创建定时任务",
+      mode: "task",
+      model: "neon",
+      modelTurn: {
+        role: "model",
+        markdown: "已为你创建定时任务",
+        interactiveCards: [
+          { cardId: "ic_1", kind: "scheduled_task", status: "resolved", nonBlocking: true, title: "每周汇报", body: "每周" },
+          { cardId: "ic_2", kind: "follow_up", status: "pending", nonBlocking: true, title: "继续？", actions: [{ label: "Yes" }] },
+        ],
+      },
+    });
+    assert.equal(appendedOk, true);
+    const convSched = store.getConversationForUser("slot-1", "sched999", { userId: "user-A", runtime: fakeRuntime });
+    assert.equal(convSched.taskMeta.pendingConfirmation, false);
+    assert.equal(convSched.turns[1].interactiveCards.length, 2);
+    store.deleteConversation("slot-1", "sched999");
 
     // User B on the SAME slot MUST NOT access User A's cached text!
     const convB = store.getConversationForUser("slot-1", "abc123", { userId: "user-B", runtime: fakeRuntime });

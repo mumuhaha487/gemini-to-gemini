@@ -443,6 +443,7 @@ test("Bug #4: actionConfirmation 字段兼容与通用交互卡片（Google Driv
   assert.deepEqual(clicked[0], {
     cardId: "card_drive_0",
     cardTitle: "Google Drive",
+    cardKind: "permission",
     actionIndex: 1,
     actionLabel: "Connect",
     inputValues: null,
@@ -1206,4 +1207,147 @@ test("Admin-only top-left yellow version badge: visible ONLY for admin with hasU
   sidebar.destroy();
   overlays.destroy();
   adminStore.destroy();
+});
+
+test("Task 模式全量组件透传：remy-elicitation-card 单选/多选/多步/自定义回答/关闭、scheduled_task 徽章、follow_up 与 CSV 表格预览", () => {
+  const { doc } = createMinimalDom();
+  const triggered = [];
+
+  const cards = [
+    {
+      cardId: "ic_elicit_wizard",
+      sourceTag: "remy-elicitation-card",
+      kind: "elicitation",
+      status: "pending",
+      nonBlocking: false,
+      dismissible: true,
+      submitLabel: "Skip",
+      title: "您的预算范围是？",
+      actions: [{ index: 0, label: "Submit", variant: "primary", role: "confirm" }],
+      elicitation: {
+        currentStepIndex: 0,
+        totalSteps: 3,
+        questions: [
+          {
+            index: 0,
+            title: "您的预算范围是？",
+            mode: "single",
+            options: [
+              { index: 0, prefix: "1", label: "经济型", selected: false },
+              { index: 1, prefix: "2", label: "舒适型", selected: false },
+            ],
+            allowCustomInput: true,
+            customInputPlaceholder: "Add something else",
+            customInputValue: "",
+          },
+          {
+            index: 1,
+            title: "您感兴趣哪些旅行主题？",
+            mode: "multi",
+            options: [
+              { index: 0, prefix: "1", label: "美食", selected: false },
+              { index: 1, prefix: "2", label: "温泉", selected: false },
+              { index: 2, prefix: "3", label: "动漫", selected: false },
+            ],
+            allowCustomInput: true,
+            customInputPlaceholder: "Add something else",
+            customInputValue: "",
+          },
+          {
+            index: 2,
+            title: "出发城市与人数",
+            mode: "text",
+            options: [],
+            allowCustomInput: true,
+            customInputPlaceholder: "Your answer",
+            customInputValue: "",
+          },
+        ],
+      },
+    },
+    {
+      cardId: "ic_sched_1",
+      sourceTag: "remy-scheduled-task-chip",
+      kind: "scheduled_task",
+      status: "resolved",
+      nonBlocking: true,
+      title: "总结全球AI行业头条新闻",
+      body: "每天",
+      actions: [],
+    },
+    {
+      cardId: "ic_fu_1",
+      sourceTag: "follow-up",
+      kind: "follow_up",
+      status: "pending",
+      nonBlocking: true,
+      title: "要不要补充进阶题？",
+      actions: [{ index: 0, label: "Yes", variant: "primary", role: "option" }],
+    },
+  ];
+
+  const norm = normalizeInteractiveCardsList(cards);
+  assert.equal(norm.length, 3);
+  assert.equal(norm[0].elicitation.questions[0].customInputPlaceholder, "添加其他回答");
+  assert.equal(norm[0].elicitation.questions[2].customInputPlaceholder, "输入您的回答");
+  assert.equal(norm[1].nonBlocking, true);
+  assert.equal(norm[2].nonBlocking, true);
+
+  const strip = createInteractiveCardsStrip({
+    cards,
+    doc,
+    onTriggerAction: (payload) => triggered.push(payload),
+  });
+
+  // 1. Step 1 (single-select): click option 2 ("舒适型") -> smoothly advances to Step 2 (multi-select)
+  assert.equal(strip.element.querySelector(".gem-elicit-page-text")?.textContent, "1/3");
+  const step1Opt2 = strip.element.querySelector('[data-elicit-option-index="1"]');
+  assert.ok(step1Opt2);
+  step1Opt2.click();
+  assert.equal(strip.element.querySelector(".gem-elicit-page-text")?.textContent, "2/3");
+
+  // 2. Step 2 (multi-select checkboxes): toggle option 0 ("美食") & option 1 ("温泉"), then click Next ("下一步")
+  strip.element.querySelector('[data-elicit-option-index="0"]').click();
+  strip.element.querySelector('[data-elicit-option-index="1"]').click();
+  const nextBtn = strip.element.querySelector('[data-elicit-submit="next"]');
+  assert.equal(nextBtn?.textContent, "下一步");
+  nextBtn.click();
+  assert.equal(strip.element.querySelector(".gem-elicit-page-text")?.textContent, "3/3");
+
+  // 3. Step 3 (free-text): type custom text & click Submit ("提交")
+  const customInput = strip.element.querySelector('[data-elicit-custom-input="true"]');
+  assert.ok(customInput);
+  customInput.value = "上海出发，2人";
+  customInput.dispatchEvent({ type: "input" });
+  const submitBtn = strip.element.querySelector('[data-elicit-submit="submit"]');
+  assert.equal(submitBtn?.textContent, "提交");
+  submitBtn.click();
+
+  assert.equal(triggered.length, 1);
+  assert.equal(triggered[0].cardKind, "elicitation");
+  assert.equal(triggered[0].elicitationAction, "submit");
+  assert.deepEqual(triggered[0].elicitationAnswers, [
+    { stepIndex: 0, selectedIndices: [1], selectedLabels: ["舒适型"], customText: "" },
+    { stepIndex: 1, selectedIndices: [0, 1], selectedLabels: ["美食", "温泉"], customText: "" },
+    { stepIndex: 2, selectedIndices: [], selectedLabels: [], customText: "上海出发，2人" },
+  ]);
+
+  // 4. Dismiss button (×)
+  strip.element.querySelector('[data-elicit-dismiss="true"]').click();
+  assert.equal(triggered.length, 2);
+  assert.equal(triggered[1].elicitationAction, "dismiss");
+
+  // 5. Scheduled task chip & Follow-up button
+  const schedEl = strip.element.querySelector(".gem-scheduled-task-chip");
+  assert.ok(schedEl?.textContent.includes("总结全球AI行业头条新闻"));
+  assert.ok(schedEl?.textContent.includes("每天"));
+
+  const fuBtn = strip.element.querySelector(".gem-followup-btn");
+  assert.ok(fuBtn);
+  fuBtn.click();
+  assert.equal(triggered.length, 3);
+  assert.equal(triggered[2].cardKind, "follow_up");
+  assert.equal(triggered[2].actionLabel, "Yes");
+
+  strip.destroy();
 });

@@ -204,6 +204,14 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
   if (!name && !filename) return null;
   const rawUrl = String(raw.downloadUrl ?? "").trim();
   const safeDownloadUrl = rawUrl.startsWith("/api/gemini/") ? rawUrl : "";
+  const rawPreview = raw.previewTable && typeof raw.previewTable === "object" ? raw.previewTable : null;
+  const previewTable =
+    rawPreview && Array.isArray(rawPreview.headers) && Array.isArray(rawPreview.rows) && rawPreview.headers.length > 0
+      ? {
+          headers: rawPreview.headers.map((h) => String(h ?? "")),
+          rows: rawPreview.rows.filter(Array.isArray).map((r) => r.map((c) => String(c ?? ""))),
+        }
+      : null;
   return {
     fileId: String(raw.fileId ?? `gfile_${idx}`).trim() || `gfile_${idx}`,
     fileIndex: Number.isInteger(Number(raw.fileIndex)) && Number(raw.fileIndex) >= 0 ? Number(raw.fileIndex) : idx,
@@ -212,6 +220,7 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
     fileType: String(raw.fileType ?? "").trim().toUpperCase() || "FILE",
     mimeType: String(raw.mimeType ?? "").trim(),
     downloadUrl: safeDownloadUrl,
+    ...(previewTable ? { previewTable } : {}),
   };
 }
 
@@ -1427,6 +1436,35 @@ export function createTurnRenderer(options = {}) {
       }
 
       wrap.appendChild(card);
+
+      if (file.previewTable && file.previewTable.headers.length > 0 && file.previewTable.rows.length > 0) {
+        const previewWrap = doc.createElement("div");
+        previewWrap.className = "gem-generated-file-table-preview";
+        const tbl = doc.createElement("table");
+        tbl.className = "gem-generated-file-table";
+        const thead = doc.createElement("thead");
+        const htr = doc.createElement("tr");
+        for (const h of file.previewTable.headers) {
+          const th = doc.createElement("th");
+          th.textContent = h;
+          htr.appendChild(th);
+        }
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+        const tbody = doc.createElement("tbody");
+        for (const row of file.previewTable.rows) {
+          const tr = doc.createElement("tr");
+          for (const cell of row) {
+            const td = doc.createElement("td");
+            td.textContent = cell;
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        tbl.appendChild(tbody);
+        previewWrap.appendChild(tbl);
+        wrap.appendChild(previewWrap);
+      }
     }
     return wrap;
   }
@@ -1784,7 +1822,7 @@ export function createTurnRenderer(options = {}) {
         turn.thinking?.isThinking &&
         turn.goalStatus?.status === "waiting" &&
         !turn.waitingForUser?.active &&
-        !(Array.isArray(turn.interactiveCards) && turn.interactiveCards.some((c) => c?.status === "pending")) &&
+        !(Array.isArray(turn.interactiveCards) && turn.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking)) &&
         turn.actionConfirmation?.status !== "pending",
     );
     if (turn.goalStatus && !suppressStaleWaitingFooter) {
@@ -1821,7 +1859,23 @@ export function createTurnRenderer(options = {}) {
         String(turn.thinking?.text || "").trim() ||
         (Array.isArray(turn.thinking?.steps) && turn.thinking.steps.length > 0)
     );
-    const isEmptyCompletedTurn = !turn.isStreaming && !turn.stopped && !turn.error && !hasVisibleModelContent;
+    const curArrPosition = turns.findIndex((t) => t.turnIndex === turnIdx);
+    const nextTurnInList = curArrPosition >= 0 && curArrPosition + 1 < turns.length ? turns[curArrPosition + 1] : null;
+    const isAnsweredClarificationTurn = Boolean(
+      !hasVisibleModelContent &&
+        nextTurnInList &&
+        nextTurnInList.role === "user" &&
+        /^responded to \d+ question/i.test(String(nextTurnInList.markdown || "").trim()),
+    );
+    const isEmptyCompletedTurn =
+      !turn.isStreaming && !turn.stopped && !turn.error && !hasVisibleModelContent && !nextTurnInList;
+
+    if (isAnsweredClarificationTurn) {
+      const noteEl = doc.createElement("div");
+      noteEl.className = "gem-elicit-answered-note";
+      noteEl.textContent = "已发起澄清选择";
+      bodyCol.appendChild(noteEl);
+    }
 
     if (turn.stopped || isEmptyCompletedTurn) {
       const stoppedBanner = doc.createElement("div");
@@ -3370,13 +3424,21 @@ export function createTurnRenderer(options = {}) {
     const targetIdx = turns[arrIdx].turnIndex;
     const cardId = String(actionPayload.cardId ?? "").trim();
     const cardTitle = String(actionPayload.cardTitle ?? "").trim();
+    const cardKind = String(actionPayload.cardKind ?? "").trim().toLowerCase();
     const actionLabel = String(actionPayload.actionLabel ?? "").trim();
     const actionIndex = Number.isInteger(Number(actionPayload.actionIndex)) ? Number(actionPayload.actionIndex) : -1;
+    const elicitationAction = String(actionPayload.elicitationAction ?? "").trim().toLowerCase();
+    const elicitationAnswers = Array.isArray(actionPayload.elicitationAnswers) ? actionPayload.elicitationAnswers : null;
     const inputValues = actionPayload.inputValues && typeof actionPayload.inputValues === "object" ? actionPayload.inputValues : null;
+
+    const isAppendingSubmit = elicitationAction === "submit" || cardKind === "follow_up";
+    const baseMaxTurnIdx = turns.length > 0 ? Math.max(...turns.map((t) => t.turnIndex)) : targetIdx;
+    const optimisticUserTurnIdx = isAppendingSubmit ? baseMaxTurnIdx + 1 : -1;
+    const streamTargetTurnIdx = isAppendingSubmit ? baseMaxTurnIdx + 2 : targetIdx;
 
     return runTurnSseMutation({
       kind: "interactive_action",
-      targetTurnIndex: targetIdx,
+      targetTurnIndex: streamTargetTurnIdx,
       snapshot,
       changeReason: "interactive_action",
       prepareOptimisticTurns: () => {
@@ -3387,25 +3449,146 @@ export function createTurnRenderer(options = {}) {
               : c,
           );
         }
-        turns[arrIdx].isStreaming = true;
+        if (isAppendingSubmit) {
+          turns[arrIdx].isStreaming = false;
+          turns[arrIdx].waitingForUser = null;
+          if (turns[arrIdx].goalStatus?.status === "waiting") {
+            turns[arrIdx].goalStatus = null;
+          }
+          const optUserSummary =
+            elicitationAction === "submit" && Array.isArray(elicitationAnswers)
+              ? actionLabel || "已提交选择"
+              : actionLabel || "继续";
+          turns.push(
+            cloneTurnSnapshot(
+              {
+                turnIndex: optimisticUserTurnIdx,
+                role: "user",
+                markdown: optUserSummary,
+                isStreaming: false,
+              },
+              optimisticUserTurnIdx,
+            ),
+          );
+          turns.push(
+            cloneTurnSnapshot(
+              {
+                turnIndex: streamTargetTurnIdx,
+                role: "model",
+                markdown: "",
+                thinking: { title: "正在继续执行任务…", text: "", steps: [], durationSec: 0, isThinking: true },
+                isStreaming: true,
+              },
+              streamTargetTurnIdx,
+            ),
+          );
+        } else {
+          turns[arrIdx].isStreaming = elicitationAction !== "dismiss";
+        }
       },
       onDoneCustom: (doneData) => {
         const curIdx = resolveTurnArrayIndex(targetIdx);
-        if (doneData?.appendedNewTurn && doneData?.turn) {
+        if (doneData?.dismissed) {
           if (curIdx >= 0) {
             turns[curIdx].isStreaming = false;
             turns[curIdx].thinking.isThinking = false;
             turns[curIdx].waitingForUser = null;
+            if (turns[curIdx].goalStatus?.status === "waiting") {
+              turns[curIdx].goalStatus = null;
+            }
             if (Array.isArray(turns[curIdx].interactiveCards)) {
               turns[curIdx].interactiveCards = turns[curIdx].interactiveCards.map((c) =>
                 (!cardId || c.cardId === cardId)
-                  ? { ...c, status: "resolved", selectedLabel: actionLabel }
+                  ? { ...c, status: "resolved", selectedLabel: "已关闭" }
                   : c,
               );
             }
           }
-          const nextTurnIdx =
+          return;
+        }
+        if (isAppendingSubmit) {
+          if (curIdx >= 0) {
+            turns[curIdx].isStreaming = false;
+            turns[curIdx].thinking.isThinking = false;
+            turns[curIdx].waitingForUser = null;
+            if (turns[curIdx].goalStatus?.status === "waiting") {
+              turns[curIdx].goalStatus = null;
+            }
+            if (Array.isArray(turns[curIdx].interactiveCards)) {
+              turns[curIdx].interactiveCards = turns[curIdx].interactiveCards.map((c) =>
+                (!cardId || c.cardId === cardId)
+                  ? { ...c, status: "resolved", selectedLabel: actionLabel || doneData?.actionLabel || "已提交" }
+                  : c,
+              );
+            }
+          }
+          const optUserPos = resolveTurnArrayIndex(optimisticUserTurnIdx);
+          if (
+            optUserPos >= 0 &&
+            doneData?.submittedUserTurn &&
+            typeof doneData.submittedUserTurn === "object" &&
+            String(doneData.submittedUserTurn.markdown || "").trim()
+          ) {
+            turns[optUserPos] = cloneTurnSnapshot(
+              {
+                ...doneData.submittedUserTurn,
+                role: "user",
+                turnIndex: optimisticUserTurnIdx,
+              },
+              optimisticUserTurnIdx,
+            );
+            turns[optUserPos].isStreaming = false;
+          }
+          const streamPos = resolveTurnArrayIndex(streamTargetTurnIdx);
+          if (streamPos >= 0) {
+            if (doneData?.turn && typeof doneData.turn === "object") {
+              turns[streamPos] = cloneTurnSnapshot(
+                {
+                  ...doneData.turn,
+                  turnIndex: streamTargetTurnIdx,
+                },
+                streamTargetTurnIdx,
+              );
+            }
+            turns[streamPos].isStreaming = false;
+            turns[streamPos].thinking.isThinking = false;
+            turns[streamPos].stopped = Boolean(doneData?.stopped);
+          }
+          return;
+        }
+        if (doneData?.appendedNewTurn && doneData?.turn) {
+          if (curIdx >= 0) {
+            const origSnap = snapshot[arrIdx] ? cloneTurnSnapshot(snapshot[arrIdx], targetIdx) : turns[curIdx];
+            origSnap.isStreaming = false;
+            origSnap.thinking.isThinking = false;
+            origSnap.waitingForUser = null;
+            if (origSnap.goalStatus?.status === "waiting") {
+              origSnap.goalStatus = null;
+            }
+            if (Array.isArray(origSnap.interactiveCards)) {
+              origSnap.interactiveCards = origSnap.interactiveCards.map((c) =>
+                (!cardId || c.cardId === cardId)
+                  ? { ...c, status: "resolved", selectedLabel: actionLabel || doneData.actionLabel || "已提交" }
+                  : c,
+              );
+            }
+            turns[curIdx] = origSnap;
+          }
+          let nextTurnIdx =
             turns.length > 0 ? Math.max(...turns.map((t) => t.turnIndex)) + 1 : 0;
+          if (doneData?.submittedUserTurn && typeof doneData.submittedUserTurn === "object" && String(doneData.submittedUserTurn.markdown || "").trim()) {
+            const userTurn = cloneTurnSnapshot(
+              {
+                ...doneData.submittedUserTurn,
+                role: "user",
+                turnIndex: nextTurnIdx,
+              },
+              nextTurnIdx,
+            );
+            userTurn.isStreaming = false;
+            turns.push(userTurn);
+            nextTurnIdx += 1;
+          }
           const appended = cloneTurnSnapshot(
             {
               ...doneData.turn,
@@ -3433,7 +3616,17 @@ export function createTurnRenderer(options = {}) {
         api.triggerInteractiveCardAction(
           currentCid,
           targetIdx,
-          { requestId, cardId, cardTitle, actionIndex, actionLabel, inputValues },
+          {
+            requestId,
+            cardId,
+            cardTitle,
+            cardKind,
+            actionIndex,
+            actionLabel,
+            elicitationAction,
+            elicitationAnswers,
+            inputValues,
+          },
           streamOpts,
         ),
     });

@@ -16,6 +16,7 @@ import {
   BROWSER_TURN_EXTRACTOR_SCRIPT,
   classifyCanvasArtifact,
   createStableId,
+  hydrateMultiStepElicitationCard,
   normalizeExtractedTurn,
   resolveInteractiveGenUiFrames,
 } from "./turn-extractor.mjs";
@@ -810,8 +811,9 @@ async function navigatePageIfNeeded(
 async function evaluateWithExtractor(page, fn, arg = undefined) {
   return page.evaluate(
     ({ extractorSrc, fnSrc, payload }) => {
-      if (!window.__gemM04Extractor) {
+      if (!window.__gemM04Extractor || window.__gemM04ExtractorSrc !== extractorSrc) {
         window.__gemM04Extractor = new Function(`return (${extractorSrc});`)();
+        window.__gemM04ExtractorSrc = extractorSrc;
       }
       if (!window.__gemM04FnCache) {
         window.__gemM04FnCache = new Map();
@@ -1230,7 +1232,12 @@ function fingerprintRawTurn(rawTurn) {
     ? `${rawTurn.actionConfirmation.status || ""}|${rawTurn.actionConfirmation.title || ""}|${String(rawTurn.actionConfirmation.command || "").length}`
     : "";
   const ic = Array.isArray(rawTurn.interactiveCards)
-    ? rawTurn.interactiveCards.map((c) => `${c.status || ""}:${c.title || ""}:${(c.actions || []).length}`).join(",")
+    ? rawTurn.interactiveCards
+        .map(
+          (c) =>
+            `${c.kind || ""}:${c.status || ""}:${c.nonBlocking ? "nb" : "b"}:${c.title || ""}:${(c.actions || []).length}:${c.elicitation?.questions?.length || 0}`
+        )
+        .join(",")
     : "";
   const wu = rawTurn.waitingForUser?.active ? `w:${rawTurn.waitingForUser.message || ""}` : "";
   const med = Array.isArray(rawTurn.media) ? rawTurn.media.length : 0;
@@ -1270,6 +1277,7 @@ async function runPageStreamingLoop({
   let lastTurnIndex = activeRecord.turnIndex ?? 0;
   let lastTaskUiSig = "";
   let observedHasComputer = false;
+  let observedTaskUi = false;
   let lastStepsCount = 0;
   let lastThinkingTitle = "";
   let lastNormalizedFp = null;
@@ -1306,6 +1314,7 @@ async function runPageStreamingLoop({
       observedHasComputer = true;
     }
     if (snap && (snap.taskProgressBadge || snap.hasComputer || snap.remoteBrowserOpen)) {
+      observedTaskUi = true;
       const taskUiSig = `${snap.taskProgressBadge || ""}|${snap.hasComputer ? 1 : 0}|${snap.remoteBrowserOpen ? 1 : 0}`;
       if (taskUiSig !== lastTaskUiSig) {
         lastTaskUiSig = taskUiSig;
@@ -1460,9 +1469,11 @@ async function runPageStreamingLoop({
           stableTicks += 1;
           const needed = snap.awaitingConfirmation
             ? Math.max(2, stableTicksRequired)
-            : snap.hasActionBar
-              ? Math.max(1, stableTicksRequired - 1)
-              : stableTicksRequired;
+            : observedTaskUi
+              ? Math.max(2, stableTicksRequired)
+              : snap.hasActionBar
+                ? Math.max(1, stableTicksRequired - 1)
+                : stableTicksRequired;
           if (stableTicks >= needed) {
             break;
           }
@@ -1529,9 +1540,48 @@ async function runPageStreamingLoop({
     };
   }
 
-  // Normal completion: one final read with interactive GenUI frame resolution
+  // Normal completion: one final read with interactive GenUI frame resolution.
+  // In Task Mode, official Gemini often mounts post-completion widgets (<remy-scheduled-task-chip>,
+  // <follow-up>, <remy-output-artifact-card>) ~600–2000ms after the text & Complete pill appear.
+  // Poll briefly (exiting the instant a widget mounts) so they are never dropped from done or cache.
   let finalTurn = activeRecord.latestTurn;
   if (!isPageClosed(page)) {
+    if (
+      observedTaskUi &&
+      !controller.signal.aborted &&
+      (!Array.isArray(activeRecord.latestTurn?.interactiveCards) ||
+        activeRecord.latestTurn.interactiveCards.length === 0) &&
+      !activeRecord.latestTurn?.actionConfirmation
+    ) {
+      const latestMd = String(activeRecord.latestTurn?.markdown || "");
+      const latestStepsTxt = Array.isArray(activeRecord.latestTurn?.thinking?.steps)
+        ? activeRecord.latestTurn.thinking.steps.map((s) => String(s?.label || s?.detail || "")).join(" ")
+        : "";
+      const likelyScheduledOrFollowup = /schedules|定时任务|scheduled\s+task|已为你创建定时任务/i.test(
+        `${latestStepsTxt} ${latestMd}`
+      );
+      const settleMaxMs = likelyScheduledOrFollowup ? 2600 : 800;
+      const settleDeadline = Date.now() + settleMaxMs;
+      while (Date.now() < settleDeadline && !controller.signal.aborted && !isPageClosed(page)) {
+        const hasAsyncWidget = await page
+          .evaluate(() => {
+            const els = document.querySelectorAll(
+              "remy-scheduled-task-chip, follow-up, remy-output-artifact-card, remy-elicitation-card"
+            );
+            for (const el of els) {
+              const r = el.getBoundingClientRect();
+              if (r.width >= 1 && r.height >= 1) return true;
+            }
+            return false;
+          })
+          .catch(() => false);
+        if (hasAsyncWidget) break;
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 180);
+          t.unref?.();
+        });
+      }
+    }
     const finalSnap = await readSnapshot().catch(() => null);
     if (finalSnap?.cid && !tripletEmitter.getCid()) {
       tripletEmitter.setCid(finalSnap.cid);
@@ -1556,6 +1606,29 @@ async function runPageStreamingLoop({
           for (const ev of events) {
             tripletEmitter.emitEvent(ev.event, ev.data);
           }
+        }
+        const finalInteractiveSig = JSON.stringify({
+          cards: norm.interactiveCards || [],
+          waiting: norm.waitingForUser || null,
+          goalStatus: norm.goalStatus || null,
+        });
+        const finalHasInteractive = Boolean(
+          (Array.isArray(norm.interactiveCards) && norm.interactiveCards.length > 0) ||
+            norm.waitingForUser?.active ||
+            norm.goalStatus
+        );
+        if (
+          finalInteractiveSig !== activeRecord._lastInteractiveSig &&
+          (finalHasInteractive || Boolean(activeRecord._emittedInteractive))
+        ) {
+          activeRecord._lastInteractiveSig = finalInteractiveSig;
+          activeRecord._emittedInteractive = finalHasInteractive;
+          tripletEmitter.emitEvent("interactive_cards", {
+            interactiveCards: norm.interactiveCards || [],
+            waitingForUser: norm.waitingForUser || null,
+            goalStatus: norm.goalStatus || null,
+            turnIndex: lastTurnIndex,
+          });
         }
       }
     }
@@ -1648,6 +1721,7 @@ async function readModelTurnSnapshotFromPage(
   page,
   { targetMode = "latest", beforeModelCount = 0, turnIndex = -1, isTaskMode = false, elapsedMs = 0 } = {}
 ) {
+  await hydrateMultiStepElicitationCard(page).catch(() => false);
   return evaluateWithExtractor(
     page,
     (extractor, opts) => {
@@ -1780,6 +1854,12 @@ async function readModelTurnSnapshotFromPage(
       );
 
       const rawTurn = targetEl ? extractor.extractModelTurnElement(targetEl) : null;
+      const isLatestModelNode = Boolean(
+        targetEl && effectiveModelNodes.length > 0 && targetEl === effectiveModelNodes[effectiveModelNodes.length - 1]
+      );
+      if (rawTurn && isLatestModelNode && typeof extractor.attachPageLevelWidgetsToTurn === "function") {
+        extractor.attachPageLevelWidgetsToTurn(document, rawTurn);
+      }
       // CRITICAL: Google Angular mounts an empty invisible <spark-waiting-for-user-banner><!----></spark-waiting-for-user-banner>
       // inside EVERY Task Mode <model-response> from T+0s! Must strictly require visibility + non-empty text!
       const hasVisibleWaitingBanner = Boolean(
@@ -1788,12 +1868,17 @@ async function readModelTurnSnapshotFromPage(
             (b) => isVis(b) && String(b.textContent || "").trim().length > 0
           )
       );
+      const hasVisibleElicitation = Boolean(
+        isLatestModelNode && Array.from(document.querySelectorAll("remy-elicitation-card")).some(isVis)
+      );
       const hasPendingInteractive = Boolean(
-        Array.isArray(rawTurn?.interactiveCards) && rawTurn.interactiveCards.some((c) => c?.status === "pending")
+        Array.isArray(rawTurn?.interactiveCards) &&
+          rawTurn.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking)
       );
       const awaitingConfirmation = Boolean(
         rawTurn?.actionConfirmation?.status === "pending" ||
           hasPendingInteractive ||
+          hasVisibleElicitation ||
           rawTurn?.waitingForUser?.active ||
           hasVisibleWaitingBanner
       );
@@ -6390,8 +6475,11 @@ export async function triggerInteractiveCardAction(
     turnIndex: rawTurnIndex = -1,
     cardId = "",
     cardTitle = "",
+    cardKind = "",
     actionIndex = -1,
     actionLabel = "",
+    elicitationAction = "",
+    elicitationAnswers = null,
     inputValues = null,
     requestId: rawRequestId = "",
     signal = null,
@@ -6406,7 +6494,10 @@ export async function triggerInteractiveCardAction(
   const reqActionIndex = Number.isInteger(Number(actionIndex)) ? Number(actionIndex) : -1;
   const reqActionLabel = String(actionLabel ?? "").trim();
   const reqCardTitle = String(cardTitle ?? "").trim();
-  if (!reqActionLabel && reqActionIndex < 0) {
+  const reqCardKind = String(cardKind ?? "").trim().toLowerCase();
+  const reqElicitAction = String(elicitationAction ?? "").trim().toLowerCase();
+  const reqElicitAnswers = Array.isArray(elicitationAnswers) ? elicitationAnswers : null;
+  if (!reqActionLabel && reqActionIndex < 0 && !reqElicitAction) {
     throw createRelayError(400, "FORBIDDEN", "缺少需要点击的交互按钮标识");
   }
   assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
@@ -6416,7 +6507,7 @@ export async function triggerInteractiveCardAction(
   const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
   const { controller, cleanup: cleanupLink } = createLinkedController(signal);
   const tracker = new TurnDeltaTracker({
-    meta: { cid: cleanCid, action: `interactive_${reqActionLabel || reqActionIndex}` },
+    meta: { cid: cleanCid, action: `interactive_${reqElicitAction || reqActionLabel || reqActionIndex}` },
   });
 
   const activeRecord = createActiveStreamRecord({
@@ -6457,14 +6548,604 @@ export async function triggerInteractiveCardAction(
         const clickTag = `gem-iact-${crypto.randomBytes(6).toString("hex")}`;
 
         try {
+          const isElicitationRequest = Boolean(
+            reqCardKind === "elicitation" ||
+              reqElicitAction === "submit" ||
+              reqElicitAction === "dismiss" ||
+              Boolean(reqElicitAnswers)
+          );
           await navigatePageIfNeeded(page, activeRt, {
             cid: cleanCid,
-            waitSelector: "action-card, remy-confirmation-card-v2, .elicitations-container, model-response",
+            waitSelector: isElicitationRequest
+              ? "remy-elicitation-card, model-response"
+              : "remy-elicitation-card, action-card, remy-confirmation-card-v2, .elicitations-container, follow-up, model-response",
             signal: controller.signal,
           });
 
+          // CRITICAL: <remy-elicitation-card> mounts ~1-2.5s AFTER <model-response>, AND if this pool
+          // tab was previously on the same /app/:cid where Close (×) locally hid the card, we MUST wait
+          // briefly and force-reload the tab if the card is still missing so the user's click NEVER fails!
+          if (isElicitationRequest) {
+            const waitForElicitCard = async (maxMs = 2800) => {
+              const deadline = Date.now() + maxMs;
+              while (Date.now() < deadline && !controller.signal.aborted) {
+                const found = await page
+                  .evaluate(() => {
+                    const c = document.querySelector("remy-elicitation-card");
+                    if (!c) return false;
+                    const st = window.getComputedStyle(c);
+                    const r = c.getBoundingClientRect();
+                    return st.display !== "none" && st.visibility !== "hidden" && r.width >= 1 && r.height >= 1;
+                  })
+                  .catch(() => false);
+                if (found) return true;
+                await new Promise((r) => {
+                  const t = setTimeout(r, 150);
+                  t.unref?.();
+                });
+              }
+              return false;
+            };
+            let cardReady = await waitForElicitCard(2400);
+            if (!cardReady && !controller.signal.aborted) {
+              const curUrl = String(page.url?.() || "");
+              if (curUrl.includes(cleanCid) && typeof page.reload === "function") {
+                await page
+                  .reload({ waitUntil: "domcontentloaded", timeout: 28_000 })
+                  .catch(() => {});
+              } else if (typeof page.goto === "function") {
+                await page
+                  .goto(`${GEMINI_APP_URL}/${cleanCid}`, { waitUntil: "domcontentloaded", timeout: 28_000 })
+                  .catch(() => {});
+              }
+              cardReady = await waitForElicitCard(7000);
+            }
+          }
+
           wakeup = createWakeupChannel();
           observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+
+          // =========================================================================
+          // DEDICATED UPSTREAM RELAY FOR OFFICIAL <remy-elicitation-card>
+          // Supports: single-select, multi-select checkboxes, custom "Add option" /
+          // free-text, multi-step 1/N wizard answers, Skip, Submit, and Close (×)!
+          // =========================================================================
+          const elicitationCheck = await evaluateWithExtractor(page, (extractor) => {
+            const card = document.querySelector("remy-elicitation-card");
+            if (!card) return { visible: false };
+            const st = window.getComputedStyle(card);
+            const r = card.getBoundingClientRect();
+            if (st.display === "none" || st.visibility === "hidden" || r.width < 1 || r.height < 1) {
+              return { visible: false };
+            }
+            const allTurns = Array.from(
+              document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+            );
+            const modelNodes = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+            const userNodes = Array.from(document.querySelectorAll("user-query, [data-role='user']"));
+            const lastModelEl = modelNodes[modelNodes.length - 1] || null;
+            const resolvedTurnIdx = lastModelEl ? allTurns.indexOf(lastModelEl) : Math.max(0, allTurns.length - 1);
+            const pagText = String(card.querySelector(".pagination-text")?.textContent || "").trim();
+            const pm = pagText.match(/(\d+)\s*(?:\/|of|／)\s*(\d+)/i);
+            const currentStepIndex = pm ? Math.max(0, Number.parseInt(pm[1], 10) - 1) : 0;
+            const totalSteps = pm ? Math.max(1, Number.parseInt(pm[2], 10)) : 1;
+            const beforeRawTurn = lastModelEl ? extractor.extractModelTurnElement(lastModelEl) : null;
+            if (beforeRawTurn && typeof extractor.attachPageLevelWidgetsToTurn === "function") {
+              extractor.attachPageLevelWidgetsToTurn(document, beforeRawTurn);
+            }
+            return {
+              visible: true,
+              currentStepIndex,
+              totalSteps,
+              beforeModelCount: modelNodes.length,
+              beforeUserCount: userNodes.length,
+              turnIndex: resolvedTurnIdx >= 0 ? resolvedTurnIdx : Math.max(0, allTurns.length - 1),
+              beforeRawTurn,
+            };
+          });
+
+          const shouldUseElicitationFlow = Boolean(
+            elicitationCheck?.visible &&
+              (reqCardKind === "elicitation" ||
+                reqElicitAction === "submit" ||
+                reqElicitAction === "dismiss" ||
+                Boolean(reqElicitAnswers))
+          );
+
+          if (shouldUseElicitationFlow) {
+            const sleepMs = (ms) =>
+              new Promise((resolve) => {
+                const t = setTimeout(resolve, ms);
+                t.unref?.();
+              });
+
+            const performClickSelector = async (selector) => {
+              let ok = false;
+              if (activeRt.nativeX11Display) {
+                ok = await x11ClickElementOnPage(page, {
+                  display: activeRt.nativeX11Display,
+                  selector,
+                  withLock: activeRt.pool?.withX11InputLock?.bind(activeRt.pool) || null,
+                  signal: controller.signal,
+                }).catch(() => false);
+              }
+              if (!ok && typeof page.locator === "function") {
+                ok = await page
+                  .locator(selector)
+                  .first()
+                  .click({ timeout: 4000 })
+                  .then(() => true)
+                  .catch(() => false);
+              }
+              if (!ok) {
+                ok = await page
+                  .evaluate((sel) => {
+                    const el = document.querySelector(sel);
+                    if (!el) return false;
+                    el.click();
+                    return true;
+                  }, selector)
+                  .catch(() => false);
+              }
+              return ok;
+            };
+
+            const baseTurnIndex = Number(elicitationCheck.turnIndex) || 0;
+            activeRecord.turnIndex = baseTurnIndex;
+
+            // Case 1: Close / Dismiss (×)
+            if (reqElicitAction === "dismiss") {
+              const closeSel =
+                'remy-elicitation-card .card-actions button[aria-label*="Close" i], remy-elicitation-card .card-actions button[aria-label*="关闭"], remy-elicitation-card .card-actions gem-icon-button[fonticonname="close"] button, remy-elicitation-card button[aria-label*="Close" i], remy-elicitation-card button[aria-label*="关闭"]';
+              const isElicitStillVis = async () =>
+                page
+                  .evaluate(() => {
+                    const c = document.querySelector("remy-elicitation-card");
+                    if (!c) return false;
+                    const r = c.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                  })
+                  .catch(() => false);
+              const waitUntilHidden = async (maxChecks = 8, intervalMs = 150) => {
+                for (let w = 0; w < maxChecks; w += 1) {
+                  await sleepMs(intervalMs);
+                  if (!(await isElicitStillVis())) return true;
+                }
+                return !(await isElicitStillVis());
+              };
+
+              // Attempt 1: Fast direct Playwright locator click (avoids X11 offset misses on 32x32 icon button)
+              let cardHidden = false;
+              if (typeof page.locator === "function") {
+                await page
+                  .locator(closeSel)
+                  .first()
+                  .click({ timeout: 3000 })
+                  .catch(() => {});
+                tripletEmitter.emitEvent("status", {
+                  stage: "cancelling_action",
+                  message: "已关闭选择卡片，正在恢复输入框…",
+                });
+                cardHidden = await waitUntilHidden(6, 120);
+              }
+
+              // Attempt 2: Native X11 click fallback
+              if (!cardHidden) {
+                await performClickSelector(closeSel);
+                cardHidden = await waitUntilHidden(6, 150);
+              }
+
+              // Attempt 3: Direct DOM click fallback
+              if (!cardHidden) {
+                await page
+                  .evaluate((sel) => {
+                    const el = document.querySelector(sel);
+                    if (el) el.click();
+                  }, closeSel)
+                  .catch(() => {});
+                cardHidden = await waitUntilHidden(6, 150);
+              }
+
+              if (!cardHidden) {
+                throw createRelayError(502, "UPSTREAM_BUSY", "关闭选择卡片未生效，请重试");
+              }
+
+              await sleepMs(350);
+              const afterDismissSnap = await readModelTurnSnapshotFromPage(page, {
+                targetMode: "byTurnIndex",
+                turnIndex: baseTurnIndex,
+                isTaskMode: false,
+                elapsedMs: 0,
+              }).catch(() => null);
+              const normAfter =
+                afterDismissSnap?.rawTurn
+                  ? await normalizeTurnWithGenUi(page, afterDismissSnap.rawTurn, {
+                      runtime,
+                      userId: tripletEmitter.getTriplet().userId,
+                      cid: cleanCid,
+                      turnIndex: baseTurnIndex,
+                      resolveFrames: false,
+                    }).catch(() => null)
+                  : null;
+              const resolvedTurn = normAfter || {
+                ...(elicitationCheck.beforeRawTurn || { role: "model", markdown: "" }),
+                turnIndex: baseTurnIndex,
+                interactiveCards: [],
+                waitingForUser: null,
+              };
+              resolvedTurn.waitingForUser = null;
+              safeInvalidateConvCache(runtime, cleanCid);
+              const donePayload = activeRecord.emitDoneOnce({
+                stopped: false,
+                turn: resolvedTurn,
+                extra: {
+                  cardId: String(cardId || ""),
+                  actionLabel: "已关闭",
+                  dismissed: true,
+                  appendedNewTurn: false,
+                  sourceTurnIndex: baseTurnIndex,
+                },
+              });
+              return {
+                ok: true,
+                cid: cleanCid,
+                requestId,
+                cardId: String(cardId || ""),
+                actionLabel: "已关闭",
+                dismissed: true,
+                stopped: false,
+                turn: donePayload?.turn || resolvedTurn,
+              };
+            }
+
+            // Case 2: Submit answers (single-step OR multi-step wizard)
+            const totalSteps = Math.max(1, Number(elicitationCheck.totalSteps) || 1);
+            const normalizedAnswers = Array.isArray(reqElicitAnswers)
+              ? reqElicitAnswers
+              : [
+                  {
+                    stepIndex: 0,
+                    selectedIndices: reqActionIndex >= 0 ? [reqActionIndex] : [],
+                    selectedLabels: reqActionLabel && !/^(submit|提交|next|下一步|skip|跳过)$/i.test(reqActionLabel) ? [reqActionLabel] : [],
+                    customText:
+                      inputValues && typeof inputValues === "object"
+                        ? String(inputValues.custom_answer ?? inputValues["0"] ?? "").trim()
+                        : "",
+                  },
+                ];
+
+            const answerSummaryParts = [];
+            for (const a of normalizedAnswers) {
+              const chosen = [
+                ...(Array.isArray(a?.selectedLabels) ? a.selectedLabels.map((s) => String(s || "").trim()).filter(Boolean) : []),
+                ...(String(a?.customText || "").trim() ? [String(a.customText).trim()] : []),
+              ];
+              if (chosen.length > 0) answerSummaryParts.push(chosen.join("、"));
+            }
+            const summaryLabel = answerSummaryParts.join(" / ").slice(0, 120) || reqActionLabel || "提交";
+
+            // Return card to step 0 before stepping sequentially through all questions
+            for (let b = 0; b < (Number(elicitationCheck.currentStepIndex) || 0); b += 1) {
+              const moved = await page
+                .evaluate(() => {
+                  const btn = document.querySelector(
+                    'remy-elicitation-card .card-actions button[aria-label*="Previous" i], remy-elicitation-card .card-actions gem-icon-button[fonticonname="chevron_left"] button'
+                  );
+                  if (!btn || btn.disabled || btn.getAttribute("aria-disabled") === "true") return false;
+                  btn.click();
+                  return true;
+                })
+                .catch(() => false);
+              if (!moved) break;
+              await sleepMs(120);
+            }
+
+            const readLiveElicitStep = async () =>
+              page
+                .evaluate(() => {
+                  const card = document.querySelector("remy-elicitation-card");
+                  if (!card) return { visible: false };
+                  const r = card.getBoundingClientRect();
+                  if (r.width < 1 || r.height < 1) return { visible: false };
+                  const pag = String(card.querySelector(".pagination-text")?.textContent || "").trim();
+                  const pm = pag.match(/(\d+)\s*(?:\/|of|／)\s*(\d+)/i);
+                  const stepIdx = pm ? Math.max(0, Number.parseInt(pm[1], 10) - 1) : 0;
+                  const rows = Array.from(card.querySelectorAll('.card-options .option-row, .card-options [role="option"]'));
+                  const hasMulti = rows.some(
+                    (row) =>
+                      Boolean(row.querySelector(".multi-checkbox, .multi-checkbox-wrapper")) ||
+                      !String(row.className || "").toLowerCase().includes("single-select")
+                  );
+                  const mode = rows.length === 0 ? "text" : hasMulti ? "multi" : "single";
+                  const options = rows.map((row, idx) => ({
+                    index: idx,
+                    label: String(row.querySelector(".option-text")?.textContent || row.textContent || "")
+                      .replace(/\s+/g, " ")
+                      .trim(),
+                    selected:
+                      row.getAttribute("aria-selected") === "true" ||
+                      String(row.className || "").toLowerCase().includes("selected"),
+                  }));
+                  const footerBtn = card.querySelector(".footer-actions button");
+                  const footerText = footerBtn ? String(footerBtn.textContent || "").replace(/\s+/g, " ").trim() : "";
+                  return { visible: true, stepIdx, mode, options, footerText };
+                })
+                .catch(() => ({ visible: false }));
+
+            const fillCustomInputOnCard = async (text) => {
+              const cleanVal = String(text ?? "").trim();
+              if (!cleanVal) return false;
+              const taSel = "remy-elicitation-card textarea.elicitation-custom-input, remy-elicitation-card textarea";
+              let filled = false;
+              if (typeof page.locator === "function") {
+                filled = await page
+                  .locator(taSel)
+                  .first()
+                  .fill(cleanVal, { timeout: 3000 })
+                  .then(() => true)
+                  .catch(() => false);
+              }
+              if (!filled) {
+                filled = await page
+                  .evaluate(
+                    ({ sel, val }) => {
+                      const ta = document.querySelector(sel);
+                      if (!ta) return false;
+                      ta.focus?.();
+                      ta.value = val;
+                      ta.dispatchEvent(new Event("input", { bubbles: true }));
+                      ta.dispatchEvent(new Event("change", { bubbles: true }));
+                      return true;
+                    },
+                    { sel: taSel, val: cleanVal }
+                  )
+                  .catch(() => false);
+              }
+              return filled;
+            };
+
+            const clickAndVerify = async (selector, verifyFn, waitMs = 360) => {
+              // Tier 1: Native X11 click (or selector click)
+              await performClickSelector(selector);
+              await sleepMs(waitMs);
+              if (await verifyFn()) return true;
+              // Tier 2: Direct Playwright locator click if X11 coordinates missed
+              if (typeof page.locator === "function") {
+                await page
+                  .locator(selector)
+                  .first()
+                  .click({ timeout: 4000 })
+                  .catch(() => {});
+                await sleepMs(waitMs);
+                if (await verifyFn()) return true;
+              }
+              // Tier 3: Direct DOM click fallback
+              await page
+                .evaluate((sel) => {
+                  const el = document.querySelector(sel);
+                  if (el) el.click();
+                }, selector)
+                .catch(() => {});
+              await sleepMs(waitMs);
+              return Boolean(await verifyFn());
+            };
+
+            let submittedSuccessfully = false;
+            for (let s = 0; s < totalSteps; s += 1) {
+              const live = await readLiveElicitStep();
+              if (!live.visible) {
+                submittedSuccessfully = true;
+                break;
+              }
+              const ans =
+                normalizedAnswers.find((a) => Number(a?.stepIndex) === s) ||
+                normalizedAnswers[s] ||
+                {};
+              const selectedIndices = Array.isArray(ans.selectedIndices)
+                ? ans.selectedIndices.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0)
+                : [];
+              const selectedLabels = Array.isArray(ans.selectedLabels)
+                ? ans.selectedLabels.map((x) => String(x || "").trim()).filter(Boolean)
+                : [];
+              const customText = String(ans.customText ?? "").trim();
+              const isLastStep = s === totalSteps - 1;
+
+              // Resolve target row indices from indices or label matching
+              const resolvedIndices = [];
+              if (selectedIndices.length > 0) {
+                for (const idx of selectedIndices) {
+                  if (idx < live.options.length && !resolvedIndices.includes(idx)) resolvedIndices.push(idx);
+                }
+              }
+              if (resolvedIndices.length === 0 && selectedLabels.length > 0) {
+                for (const lbl of selectedLabels) {
+                  const low = lbl.toLowerCase();
+                  const hit = live.options.find(
+                    (o) => o.label.toLowerCase() === low || o.label.toLowerCase().includes(low) || low.includes(o.label.toLowerCase())
+                  );
+                  if (hit && !resolvedIndices.includes(hit.index)) resolvedIndices.push(hit.index);
+                }
+              }
+
+              if (live.mode === "single" && !customText && resolvedIndices.length > 0) {
+                // Single-select row click either auto-advances/submits OR highlights the row for Submit!
+                const targetIdx = resolvedIndices[0];
+                const rowTag = `${clickTag}-s${s}-o${targetIdx}`;
+                await page.evaluate(
+                  ({ idx, tag }) => {
+                    const rows = document.querySelectorAll('remy-elicitation-card .card-options .option-row, remy-elicitation-card .card-options [role="option"]');
+                    if (rows[idx]) rows[idx].setAttribute("data-gem-iact-target", tag);
+                  },
+                  { idx: targetIdx, tag: rowTag }
+                );
+                await clickAndVerify(`[data-gem-iact-target="${rowTag}"]`, async () => {
+                  const st = await readLiveElicitStep();
+                  return !st.visible || st.stepIdx !== s || Boolean(st.options[targetIdx]?.selected);
+                }, 380);
+                const afterClick = await readLiveElicitStep();
+                if (!afterClick.visible) {
+                  submittedSuccessfully = true;
+                  break;
+                }
+                // If still on same step (e.g. single-select highlighted without auto-advancing), click footer button
+                if (afterClick.stepIdx === s) {
+                  await clickAndVerify("remy-elicitation-card .footer-actions button", async () => {
+                    const st = await readLiveElicitStep();
+                    return !st.visible || st.stepIdx !== s;
+                  }, 420);
+                }
+              } else if (live.mode === "multi") {
+                // Toggle every chosen checkbox option and verify each actually toggled selected!
+                for (const targetIdx of resolvedIndices) {
+                  const rowTag = `${clickTag}-m${s}-o${targetIdx}`;
+                  const needsToggle = await page.evaluate(
+                    ({ idx, tag }) => {
+                      const rows = document.querySelectorAll('remy-elicitation-card .card-options .option-row, remy-elicitation-card .card-options [role="option"]');
+                      const row = rows[idx];
+                      if (!row) return false;
+                      const already =
+                        row.getAttribute("aria-selected") === "true" ||
+                        String(row.className || "").toLowerCase().includes("selected");
+                      if (already) return false;
+                      row.setAttribute("data-gem-iact-target", tag);
+                      return true;
+                    },
+                    { idx: targetIdx, tag: rowTag }
+                  );
+                  if (needsToggle) {
+                    await clickAndVerify(`[data-gem-iact-target="${rowTag}"]`, async () => {
+                      const st = await readLiveElicitStep();
+                      return !st.visible || Boolean(st.options[targetIdx]?.selected);
+                    }, 220);
+                  }
+                }
+                if (customText) {
+                  await fillCustomInputOnCard(customText);
+                  await sleepMs(180);
+                  const postFill = await readLiveElicitStep();
+                  if (/add option|添加选项/i.test(postFill.footerText || "")) {
+                    await clickAndVerify("remy-elicitation-card .footer-actions button", async () => {
+                      const st = await readLiveElicitStep();
+                      return !st.visible || !/add option|添加选项/i.test(st.footerText || "");
+                    }, 260);
+                  }
+                }
+                // Click footer button (Next / Skip / Submit) and verify step advanced or card closed
+                await clickAndVerify("remy-elicitation-card .footer-actions button", async () => {
+                  const st = await readLiveElicitStep();
+                  return !st.visible || st.stepIdx !== s;
+                }, 420);
+              } else {
+                // Free-text-only OR custom answer on single-select step OR skipped step
+                if (customText) {
+                  await fillCustomInputOnCard(customText);
+                  await sleepMs(200);
+                }
+                await clickAndVerify("remy-elicitation-card .footer-actions button", async () => {
+                  const st = await readLiveElicitStep();
+                  return !st.visible || st.stepIdx !== s;
+                }, 420);
+              }
+
+              if (isLastStep) {
+                const finalCheck = await readLiveElicitStep();
+                if (!finalCheck.visible) {
+                  submittedSuccessfully = true;
+                } else {
+                  submittedSuccessfully = await clickAndVerify(
+                    "remy-elicitation-card .footer-actions button",
+                    async () => !(await readLiveElicitStep()).visible,
+                    480
+                  );
+                }
+              }
+            }
+
+            if (!submittedSuccessfully) {
+              const checkGone = await readLiveElicitStep();
+              submittedSuccessfully = !checkGone.visible;
+            }
+            if (!submittedSuccessfully) {
+              throw createRelayError(502, "UPSTREAM_BUSY", "提交交互选择卡片失败，请重试");
+            }
+
+            const beforeModelCount = Number(elicitationCheck.beforeModelCount) || 0;
+            const beforeUserCount = Number(elicitationCheck.beforeUserCount) || 0;
+            const previousFingerprint = fingerprintRawTurn(elicitationCheck.beforeRawTurn);
+            const loopStartMs = Date.now();
+
+            tripletEmitter.emitEvent("status", {
+              stage: "executing_action",
+              message: `已提交选择「${summaryLabel}」，正在继续执行任务…`,
+            });
+
+            const loopRes = await runPageStreamingLoop({
+              runtime,
+              page,
+              tripletEmitter,
+              controller,
+              tracker,
+              activeRecord,
+              wakeup,
+              pollIntervalMs,
+              timeoutMs,
+              previousFingerprint,
+              expectChange: true,
+              readSnapshot: async () => {
+                const elapsedMs = Date.now() - loopStartMs;
+                const latestSnap = await readModelTurnSnapshotFromPage(page, {
+                  targetMode: "latest",
+                  beforeModelCount,
+                  isTaskMode: true,
+                  elapsedMs,
+                });
+                if (latestSnap?.found) return latestSnap;
+                return readModelTurnSnapshotFromPage(page, {
+                  targetMode: "byTurnIndex",
+                  turnIndex: baseTurnIndex,
+                  isTaskMode: true,
+                  elapsedMs,
+                });
+              },
+            });
+
+            // Capture the user summary turn that official Gemini appended when submitting <remy-elicitation-card>
+            const submittedUserTurn = await evaluateWithExtractor(
+              page,
+              (extractor, prevCount) => {
+                const userNodes = Array.from(document.querySelectorAll("user-query, [data-role='user']"));
+                if (userNodes.length <= prevCount) return null;
+                const lastUser = userNodes[userNodes.length - 1];
+                return lastUser ? extractor.extractUserTurnElement(lastUser) : null;
+              },
+              beforeUserCount
+            ).catch(() => null);
+
+            safeInvalidateConvCache(runtime, cleanCid);
+
+            const donePayload = activeRecord.emitDoneOnce({
+              stopped: loopRes.stopped,
+              turn: loopRes.turn,
+              extra: {
+                cardId: String(cardId || ""),
+                actionLabel: summaryLabel,
+                appendedNewTurn: loopRes.turnIndex > baseTurnIndex,
+                sourceTurnIndex: baseTurnIndex,
+                ...(submittedUserTurn && submittedUserTurn.markdown ? { submittedUserTurn } : {}),
+              },
+            });
+
+            const finalTurn = donePayload?.turn || loopRes.turn;
+            return {
+              ok: true,
+              cid: cleanCid,
+              requestId,
+              cardId: String(cardId || ""),
+              actionLabel: summaryLabel,
+              stopped: loopRes.stopped,
+              turn: finalTurn,
+            };
+          }
 
           const located = await evaluateWithExtractor(
             page,
@@ -6534,11 +7215,16 @@ export async function triggerInteractiveCardAction(
               let targetTurnEl = null;
               let resolvedTurnIdx = -1;
 
-              // 1. Check active visible non-system dialogs first if matching
-              const dialogs = Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]')).filter(isVis);
-              for (const dlg of dialogs) {
+              // 1. Check active visible non-system dialogs & <prompt-flow-bar> first if matching
+              const pageWidgets = Array.from(
+                document.querySelectorAll(
+                  'mat-dialog-container, [role="dialog"], [role="alertdialog"], remy-mandate-expired-dialog, tool-authorization-dialog, bard-mcp-tool-confirm-dialog, custom-mcp-app-consent-dialog, drive-share-confirmation-dialog, prompt-flow-bar'
+                )
+              ).filter(isVis);
+              for (const dlg of pageWidgets) {
+                if (dlg.closest("model-response")) continue;
                 const txt = norm(dlg.textContent || "");
-                if (targetTitle && !txt.includes(targetTitle)) continue;
+                if (targetTitle && !txt.includes(targetTitle) && dlg.tagName.toLowerCase() !== "prompt-flow-bar") continue;
                 const btn = pickBestButton(dlg);
                 if (btn) {
                   targetBtn = btn;
@@ -6560,13 +7246,15 @@ export async function triggerInteractiveCardAction(
 
               if (!targetBtn) {
                 const cardSel =
-                  "action-card, remy-confirmation-card-v2, remy-confirmation-card, .elicitations-container, elicitation-card, extension-opt-in, workspace-extension-opt-in, tool-consent-card, opt-in-card, consent-card, permission-card, gem-banner, [class*='opt-in'], [class*='permission'], [class*='consent'], [class*='elicitation'], [class*='action-card']";
+                  "follow-up, action-card, gmail-v2, remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-confirmation-card, remy-webview-authorization-card, remy-closed-mandate-card, remy-task-card, .elicitations-container, elicitation-card, actuation-consent-card, mcp-consent-card, inline-consent-card, workspace-inline-consent-card, photos-consent-card, vega-confirmation-card, automation-plan-card, agentic-confirmation-widget, dialog-card, extension-opt-in, workspace-extension-opt-in, tool-consent-card, opt-in-card, consent-card, permission-card, gem-banner, [class*='opt-in'], [class*='permission'], [class*='consent'], [class*='elicitation'], [class*='action-card']";
                 for (const idx of searchOrder) {
                   const turnEl = allTurns[idx];
                   if (!turnEl) continue;
                   const cards = Array.from(turnEl.querySelectorAll(cardSel)).filter(isVis);
                   for (const card of cards) {
-                    if (targetTitle && !norm(card.textContent || "").includes(targetTitle)) continue;
+                    if (targetTitle && !norm(card.textContent || "").includes(targetTitle) && card.tagName.toLowerCase() !== "gmail-v2") {
+                      continue;
+                    }
                     const btn = pickBestButton(card);
                     if (btn) {
                       targetBtn = btn;
@@ -6595,11 +7283,18 @@ export async function triggerInteractiveCardAction(
 
               // Fill optional inline inputs inside the card before clicking submit/confirm
               if (opts.inputValues && typeof opts.inputValues === "object" && targetScope) {
+                const isGmailCard = Boolean(targetScope.matches?.("gmail-v2") || targetScope.querySelector?.("gmail-v2"));
+                const existingChips = isGmailCard
+                  ? Array.from(targetScope.querySelectorAll("mat-chip, mat-chip-row, .recipient-chip"))
+                      .map((c) => cleanTxt(c))
+                      .filter((s) => s.includes("@"))
+                      .join(", ")
+                  : "";
                 const inputs = Array.from(
                   targetScope.querySelectorAll('input:not([type="hidden"]):not([type="file"]), textarea, select')
                 ).filter(isVis);
                 inputs.forEach((inp, idx) => {
-                  const keyByName = inp.getAttribute("name") || "";
+                  const keyByName = inp.getAttribute("name") || inp.getAttribute("aria-label") || "";
                   const val =
                     opts.inputValues[String(idx)] !== undefined
                       ? opts.inputValues[String(idx)]
@@ -6607,6 +7302,11 @@ export async function triggerInteractiveCardAction(
                         ? opts.inputValues[keyByName]
                         : undefined;
                   if (val === undefined) return;
+                  const aria = String(inp.getAttribute("aria-label") || "");
+                  // Do not duplicate already-chip-tokenized Gmail recipients into the empty "To recipients" input
+                  if (isGmailCard && /to recipients/i.test(aria) && existingChips && String(val).trim() === existingChips) {
+                    return;
+                  }
                   const type = String(inp.getAttribute("type") || "text").toLowerCase();
                   if (type === "checkbox" || type === "radio") {
                     const desired = Boolean(val);

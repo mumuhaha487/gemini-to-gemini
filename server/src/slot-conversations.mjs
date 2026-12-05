@@ -12,6 +12,7 @@ import {
 import {
   BROWSER_TURN_EXTRACTOR_SCRIPT,
   createStableId,
+  hydrateMultiStepElicitationCard,
   normalizeConversationTurns,
   resolveInteractiveGenUiFrames,
 } from "./turn-extractor.mjs";
@@ -1683,6 +1684,61 @@ async function extractRawConversationFromUpstream(
       }
       throwIfAborted(signal);
 
+      // Official Gemini hydrates bottom-docked Task widgets (<remy-elicitation-card>, <action-card>,
+      // <remy-confirmation-card-v2>) asynchronously ~500-1500ms AFTER <model-response> mounts.
+      // Only wait when the last <model-response> has empty prose body and isn't already Complete (0ms for normal chats!).
+      if (typeof page.evaluate === "function") {
+        await raceWithSignal(
+          page
+            .evaluate(async () => {
+              const isVis = (el) => {
+                if (!el) return false;
+                const cs = window.getComputedStyle(el);
+                if (!cs || cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return false;
+                const r = el.getBoundingClientRect();
+                return r.width >= 1 && r.height >= 1;
+              };
+              const isHydrated = () => {
+                if (isVis(document.querySelector("remy-elicitation-card"))) return true;
+                const mrs = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+                const lastMr = mrs[mrs.length - 1];
+                if (!lastMr) return false;
+                // Scheduled-task turns hydrate <remy-scheduled-task-chip> ~800-1800ms AFTER prose & Complete pill!
+                const lastMrText = String(lastMr.innerText || lastMr.textContent || "");
+                const looksLikeScheduledTask =
+                  Boolean(document.querySelector("remy-plan-pill")) &&
+                  (/schedules|定时任务|scheduled\s+task|已为你创建定时任务/i.test(lastMrText) ||
+                    Boolean(lastMr.querySelector(".remy-scheduled-task-confirmation-card-container")));
+                if (looksLikeScheduledTask && !isVis(lastMr.querySelector("remy-scheduled-task-chip"))) {
+                  return false;
+                }
+                if (
+                  lastMr.querySelector(
+                    "remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-chip, action-card, generated-image, generated-file, immersive-entry-chip, inline-preview"
+                  )
+                ) {
+                  return true;
+                }
+                const footerTxt = String(lastMr.querySelector("remy-goal-status-footer")?.textContent || "").trim();
+                if (/complete|done|已完成/i.test(footerTxt)) return true;
+                const mc = lastMr.querySelector("message-content, .markdown");
+                const mcTxt = mc ? String(mc.innerText || mc.textContent || "").trim() : "";
+                if (mcTxt.length > 0) return true;
+                return false;
+              };
+              if (isHydrated()) return;
+              const deadline = Date.now() + 3000;
+              while (Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 120));
+                if (isHydrated()) return;
+              }
+            })
+            .catch(() => {}),
+          signal
+        );
+      }
+      throwIfAborted(signal);
+
       // Hydrate virtualized turns, eager images, Canvas chips & GenUI sandboxes
       await raceWithSignal(
         page
@@ -1782,6 +1838,8 @@ async function extractRawConversationFromUpstream(
           await raceWithSignal(page.waitForTimeout(250), signal);
         }
 
+        await raceWithSignal(hydrateMultiStepElicitationCard(page).catch(() => false), signal);
+
         let extracted = await raceWithSignal(
           page.evaluate((extractorScript) => {
             const extractor = new Function(`return (${extractorScript});`)();
@@ -1874,6 +1932,7 @@ async function extractRawConversationFromUpstream(
             );
           }
           throwIfAborted(signal);
+          await raceWithSignal(hydrateMultiStepElicitationCard(page).catch(() => false), signal);
           extracted = await raceWithSignal(
             page.evaluate((extractorScript) => {
               const extractor = new Function(`return (${extractorScript});`)();
@@ -1963,7 +2022,7 @@ async function extractRawConversationFromUpstream(
         const pendingConfirmation = rawTurns.some(
           (rt) =>
             rt?.actionConfirmation?.status === "pending" ||
-            (Array.isArray(rt?.interactiveCards) && rt.interactiveCards.some((c) => c?.status === "pending")) ||
+            (Array.isArray(rt?.interactiveCards) && rt.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking)) ||
             Boolean(rt?.waitingForUser?.active)
         );
         const planStatusStr = String(extracted?.planStatusText || "").trim();
@@ -2126,7 +2185,18 @@ export async function getConversation(
   }
 
   // Cache ONLY non-temporary, completed, non-pending-confirmation, non-empty conversation metadata (unsigned!)
-  if (effectiveIsTemp || hasPendingConfirmation) {
+  const lastRawModelTurn = [...(rawResult.rawTurns || [])].reverse().find((t) => t?.role === "model") || null;
+  const lastModelTurnIsEmpty = Boolean(
+    lastRawModelTurn &&
+      !String(lastRawModelTurn.markdown || "").trim() &&
+      (!Array.isArray(lastRawModelTurn.media) || lastRawModelTurn.media.length === 0) &&
+      (!Array.isArray(lastRawModelTurn.canvases) || lastRawModelTurn.canvases.length === 0) &&
+      (!Array.isArray(lastRawModelTurn.generatedFiles) || lastRawModelTurn.generatedFiles.length === 0) &&
+      (!Array.isArray(lastRawModelTurn.interactiveCards) || lastRawModelTurn.interactiveCards.length === 0) &&
+      !lastRawModelTurn.actionConfirmation &&
+      !lastRawModelTurn.deepResearchPlan
+  );
+  if (effectiveIsTemp || hasPendingConfirmation || lastModelTurnIsEmpty) {
     removeConvCacheEntry(runtime, state, normCid);
   } else if (rawResult.rawTurns.length > 0 && !rawResult.isUpstreamGenerating) {
     setConvCacheEntry(runtime, state, normCid, {
@@ -3160,6 +3230,7 @@ export async function extractLiveConversationFromOpenPage(
   const state = getSlotState(runtime);
   let extracted = null;
   try {
+    await hydrateMultiStepElicitationCard(page).catch(() => false);
     extracted = await page.evaluate((extractorScript) => {
       const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
       const pageCid = m ? m[1] : "";
@@ -3240,7 +3311,7 @@ export async function extractLiveConversationFromOpenPage(
   const pendingConfirmation = rawTurns.some(
     (rt) =>
       rt?.actionConfirmation?.status === "pending" ||
-      (Array.isArray(rt?.interactiveCards) && rt.interactiveCards.some((c) => c?.status === "pending")) ||
+      (Array.isArray(rt?.interactiveCards) && rt.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking)) ||
       Boolean(rt?.waitingForUser?.active)
   );
   const planStatusStr = String(extracted.planStatusText || "").trim();
