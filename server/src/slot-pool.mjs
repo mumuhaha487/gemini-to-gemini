@@ -630,8 +630,8 @@ export class GeminiSlotRuntime {
     // Active abort controllers keyed by requestId
     this._abortControllers = new Map();
 
-    // Single-owner Task takeover lease
-    this._taskLease = null;
+    // Per-conversation (slotId, cid) Task takeover leases (backward-compatible with slot-level lookups)
+    this._taskLeases = new Map();
 
     // Upgraded FIFO queue with real-time position broadcasting & AbortSignal immediate dequeue
     this._queueWaiters = [];
@@ -647,6 +647,11 @@ export class GeminiSlotRuntime {
     this._cidPageMap = new Map();
     this._cidSerialChains = new Map();
     this._tabPoolWaiters = [];
+    this._dedicatedTaskPages = new Map(); // normCid -> dedicated Page for task remote browser
+    this._dedicatedTaskPageSet = new Set();
+    this._taskBrowserPinnedPages = new Map(); // Page -> active task-stream observer refCount
+    this._activeWatchCids = new Set();
+    this._deferredCloseTabs = new Map(); // normCid -> dedicated Page waiting for resumed-task watch to finish
 
     // Zero-tampering Node-side blob: -> Google HTTPS media mapper (for Nano Banana generated images)
     this._recentGoogleImages = [];
@@ -765,12 +770,248 @@ export class GeminiSlotRuntime {
   getPageForCid(cid) {
     const normCid = normalizeCid(cid);
     if (normCid) {
+      const dedicated = this._dedicatedTaskPages.get(normCid);
+      if (dedicated && !this._isSpecificPageClosed(dedicated)) {
+        return dedicated;
+      }
+      const deferred = this._deferredCloseTabs.get(normCid);
+      if (deferred && !this._isSpecificPageClosed(deferred)) {
+        return deferred;
+      }
       const mapped = this._cidPageMap.get(normCid);
       if (mapped && !this._isSpecificPageClosed(mapped)) {
         return mapped;
       }
     }
     return this.page;
+  }
+
+  findOpenPageForCid(cid) {
+    const normCid = normalizeCid(cid);
+    if (!normCid) return null;
+    const dedicated = this._dedicatedTaskPages.get(normCid);
+    if (dedicated && !this._isSpecificPageClosed(dedicated)) return dedicated;
+    const deferred = this._deferredCloseTabs.get(normCid);
+    if (deferred && !this._isSpecificPageClosed(deferred)) return deferred;
+    const mapped = this._cidPageMap.get(normCid);
+    if (mapped && !this._isSpecificPageClosed(mapped)) {
+      try {
+        const u = typeof mapped.url === "function" ? String(mapped.url() || "") : "";
+        if (!u || u.includes(`/app/${normCid}`)) return mapped;
+      } catch {}
+    }
+    if (this.context && typeof this.context.pages === "function") {
+      try {
+        for (const p of this.context.pages()) {
+          if (!p || this._isSpecificPageClosed(p)) continue;
+          const u = typeof p.url === "function" ? String(p.url() || "") : "";
+          if (u && u.includes(`/app/${normCid}`)) {
+            return p;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  pinTaskBrowserPage(page) {
+    if (!page) return;
+    const count = this._taskBrowserPinnedPages.get(page) || 0;
+    this._taskBrowserPinnedPages.set(page, count + 1);
+  }
+
+  unpinTaskBrowserPage(page) {
+    if (!page) return;
+    const count = this._taskBrowserPinnedPages.get(page) || 0;
+    if (count <= 1) {
+      this._taskBrowserPinnedPages.delete(page);
+    } else {
+      this._taskBrowserPinnedPages.set(page, count - 1);
+    }
+  }
+
+  _isPagePinnedByTaskBrowser(page) {
+    return Boolean(page && (this._taskBrowserPinnedPages.get(page) || 0) > 0);
+  }
+
+  _isPrimaryPageTaskLeased() {
+    this._pruneExpiredTaskLeases();
+    if (this._taskLeases.size === 0) return false;
+    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
+    for (const [key, lease] of this._taskLeases.entries()) {
+      if (!lease || lease.active === false) continue;
+      if (maxTabs <= 1 || key === "__slot__") return true;
+      const dedicated = this._dedicatedTaskPages.get(key);
+      if (!dedicated || dedicated === this.page) return true;
+    }
+    return false;
+  }
+
+  setCidWatchActive(cid, active) {
+    const normCid = normalizeCid(cid);
+    if (!normCid) return;
+    if (active) {
+      this._activeWatchCids.add(normCid);
+      return;
+    }
+    this._activeWatchCids.delete(normCid);
+    const deferred = this._deferredCloseTabs.get(normCid);
+    if (deferred && !this._dedicatedTaskPages.has(normCid)) {
+      this._deferredCloseTabs.delete(normCid);
+      this._dedicatedTaskPageSet.delete(deferred);
+      this.unbindCidPage(normCid, deferred);
+      if (deferred !== this.page && !this._isSpecificPageClosed(deferred)) {
+        try {
+          void deferred.close?.().catch?.(() => {});
+        } catch {}
+      }
+    }
+  }
+
+  async acquireDedicatedTabForCid(cid, { signal = null } = {}) {
+    const normCid = normalizeCid(cid);
+    if (!normCid) {
+      return { page: this.page || null, ownedByCaller: false };
+    }
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason || "USER_STOP");
+    }
+    if (this.disposed) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启");
+    }
+    if (this.isLoginLocked()) {
+      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+    }
+
+    // 1. Reuse existing dedicated tab for this exact cid
+    const existingDedicated = this._dedicatedTaskPages.get(normCid);
+    if (existingDedicated && !this._isSpecificPageClosed(existingDedicated)) {
+      return { page: existingDedicated, ownedByCaller: true };
+    }
+    if (existingDedicated) {
+      this._dedicatedTaskPages.delete(normCid);
+      this._dedicatedTaskPageSet.delete(existingDedicated);
+    }
+
+    // 2. Reclaim a deferred-close dedicated tab still open for this exact cid (e.g. reopened during watch)
+    const deferred = this._deferredCloseTabs.get(normCid);
+    if (deferred && !this._isSpecificPageClosed(deferred)) {
+      this._deferredCloseTabs.delete(normCid);
+      this._dedicatedTaskPages.set(normCid, deferred);
+      this._dedicatedTaskPageSet.add(deferred);
+      this.bindCidPage(normCid, deferred);
+      return { page: deferred, ownedByCaller: true };
+    }
+    if (deferred) {
+      this._deferredCloseTabs.delete(normCid);
+      this._dedicatedTaskPageSet.delete(deferred);
+    }
+
+    // 3. Reuse any open tab ALREADY navigated to /app/<normCid> (e.g. an active streamChatMessage tab)
+    if (this.context && typeof this.context.pages === "function") {
+      try {
+        for (const p of this.context.pages()) {
+          if (!p || this._isSpecificPageClosed(p)) continue;
+          const u = typeof p.url === "function" ? String(p.url() || "") : "";
+          if (u && u.includes(`/app/${normCid}`)) {
+            this.bindCidPage(normCid, p);
+            return { page: p, ownedByCaller: false };
+          }
+        }
+      } catch {}
+    }
+
+    // 4. Open an isolated dedicated tab when multi-tab mode is enabled so different cids never collide!
+    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
+    if (maxTabs > 1 && this.context && typeof this.context.newPage === "function") {
+      const maxDedicated = Math.max(4, maxTabs + 2);
+      // Reap any closed tabs before enforcing cap
+      for (const p of Array.from(this._dedicatedTaskPageSet)) {
+        if (this._isSpecificPageClosed(p)) {
+          this._dedicatedTaskPageSet.delete(p);
+        }
+      }
+      if (this._dedicatedTaskPageSet.size >= maxDedicated) {
+        throw createSlotError(503, "UPSTREAM_BUSY", "当前槽位并发云端浏览器窗口数已达上限，请先关闭其他任务的远程画面");
+      }
+
+      let tab = null;
+      while (this._extraIdlePages.length > 0) {
+        const candidate = this._extraIdlePages.pop();
+        if (
+          candidate &&
+          candidate !== this.page &&
+          !this._isSpecificPageClosed(candidate) &&
+          !this._checkedOutPages.has(candidate) &&
+          !this._dedicatedTaskPageSet.has(candidate) &&
+          !this._isPagePinnedByTaskBrowser(candidate)
+        ) {
+          tab = candidate;
+          break;
+        }
+      }
+      if (!tab) {
+        const createTab = () => this.context.newPage();
+        tab =
+          this.nativeX11Display && typeof this.withX11InputLock === "function"
+            ? await this.withX11InputLock(createTab, { signal })
+            : await createTab();
+        if (typeof tab.setDefaultTimeout === "function") {
+          tab.setDefaultTimeout(30_000);
+        }
+      }
+
+      this._dedicatedTaskPages.set(normCid, tab);
+      this._dedicatedTaskPageSet.add(tab);
+      this.bindCidPage(normCid, tab);
+      if (typeof tab.once === "function") {
+        tab.once("close", () => {
+          if (this._dedicatedTaskPages.get(normCid) === tab) {
+            this._dedicatedTaskPages.delete(normCid);
+          }
+          if (this._deferredCloseTabs.get(normCid) === tab) {
+            this._deferredCloseTabs.delete(normCid);
+          }
+          this._dedicatedTaskPageSet.delete(tab);
+          this._taskBrowserPinnedPages.delete(tab);
+          this.unbindCidPage(normCid, tab);
+        });
+      }
+      return { page: tab, ownedByCaller: true };
+    }
+
+    return { page: this.page || null, ownedByCaller: false };
+  }
+
+  async releaseDedicatedTabForCid(cid, page, { ownedByCaller = false } = {}) {
+    const normCid = normalizeCid(cid);
+    if (normCid && (!page || this._dedicatedTaskPages.get(normCid) === page)) {
+      this._dedicatedTaskPages.delete(normCid);
+    }
+    if (!ownedByCaller || !page || page === this.page) {
+      return { closed: false, deferred: false };
+    }
+    if (normCid && this._activeWatchCids.has(normCid) && !this.disposed && !this._isSpecificPageClosed(page)) {
+      this._deferredCloseTabs.set(normCid, page);
+      return { closed: false, deferred: true };
+    }
+    if (normCid && this._deferredCloseTabs.get(normCid) === page) {
+      this._deferredCloseTabs.delete(normCid);
+    }
+    this._dedicatedTaskPageSet.delete(page);
+    this._taskBrowserPinnedPages.delete(page);
+    if (normCid) {
+      this.unbindCidPage(normCid, page);
+    }
+    if (!this._isSpecificPageClosed(page)) {
+      try {
+        await page.close?.();
+        return { closed: true, deferred: false };
+      } catch {
+        return { closed: false, deferred: false };
+      }
+    }
+    return { closed: true, deferred: false };
   }
 
   async _acquirePooledPage({ signal = null } = {}) {
@@ -790,8 +1031,15 @@ export class GeminiSlotRuntime {
       throw createAbortError(signal.reason || "USER_STOP");
     }
 
-    // 1. Primary warm page if completely free and not under another user's Task takeover lease
-    if (!this._primaryPageInUse && !this._runningEntry && this.page && !this._isSpecificPageClosed(this.page)) {
+    // 1. Primary warm page if completely free and not pinned/leased by an active Task browser view or takeover
+    if (
+      !this._primaryPageInUse &&
+      !this._runningEntry &&
+      !this._isPagePinnedByTaskBrowser(this.page) &&
+      !this._isPrimaryPageTaskLeased() &&
+      this.page &&
+      !this._isSpecificPageClosed(this.page)
+    ) {
       this._primaryPageInUse = true;
       this._checkedOutPages.add(this.page);
       return this.page;
@@ -800,7 +1048,12 @@ export class GeminiSlotRuntime {
     // 2. Reuse a pre-warmed idle extra tab if available
     while (this._extraIdlePages.length > 0) {
       const candidate = this._extraIdlePages.pop();
-      if (candidate && !this._isSpecificPageClosed(candidate)) {
+      if (
+        candidate &&
+        !this._isSpecificPageClosed(candidate) &&
+        !this._dedicatedTaskPageSet.has(candidate) &&
+        !this._isPagePinnedByTaskBrowser(candidate)
+      ) {
         this._checkedOutPages.add(candidate);
         return candidate;
       }
@@ -1252,14 +1505,31 @@ export class GeminiSlotRuntime {
     return this._tempSessions.has(clean);
   }
 
-  getTaskLease() {
-    if (!this._taskLease) return null;
-    const now = this.pool.nowFn();
-    if (Number.isFinite(this._taskLease.expiresAt) && this._taskLease.expiresAt <= now) {
-      this._taskLease = null;
-      return null;
+  _pruneExpiredTaskLeases(now = this.pool.nowFn()) {
+    for (const [k, lease] of Array.from(this._taskLeases.entries())) {
+      if (!lease || lease.active === false || (Number.isFinite(lease.expiresAt) && lease.expiresAt <= now)) {
+        this._taskLeases.delete(k);
+      }
     }
-    return { ...this._taskLease };
+  }
+
+  getAllTaskLeases() {
+    this._pruneExpiredTaskLeases();
+    return Array.from(this._taskLeases.values()).map((l) => ({ ...l }));
+  }
+
+  getTaskLease(cid = "") {
+    this._pruneExpiredTaskLeases();
+    if (this._taskLeases.size === 0) return null;
+    const normCid = normalizeCid(cid);
+    if (normCid) {
+      const exact = this._taskLeases.get(normCid) || this._taskLeases.get("__slot__") || null;
+      return exact ? { ...exact } : null;
+    }
+    const slotWide = this._taskLeases.get("__slot__");
+    if (slotWide) return { ...slotWide };
+    const first = this._taskLeases.values().next().value;
+    return first ? { ...first } : null;
   }
 
   acquireTaskLease(userId, cid = "", ttlMs = DEFAULT_TASK_LEASE_TTL_MS) {
@@ -1274,17 +1544,49 @@ export class GeminiSlotRuntime {
       throw createSlotError(403, "FORBIDDEN", "缺少有效的用户身份标识");
     }
     const now = this.pool.nowFn();
-    const existing = this.getTaskLease();
-    if (existing && existing.userId !== uid) {
-      throw createSlotError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
+    this._pruneExpiredTaskLeases(now);
+
+    const normCid = normalizeCid(cid);
+    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
+    let leaseKey = normCid || "__slot__";
+    let existing = null;
+
+    if (normCid) {
+      existing = this._taskLeases.get(normCid) || this._taskLeases.get("__slot__") || null;
+      if (existing && existing.userId !== uid) {
+        throw createSlotError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
+      }
+      // In single-tab mode (maxConcurrentTabs <= 1), only one user can hold the single page at a time
+      if (!existing && maxTabs <= 1) {
+        for (const other of this._taskLeases.values()) {
+          if (other && other.userId !== uid) {
+            throw createSlotError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
+          }
+        }
+      }
+    } else {
+      // Slot-wide lease acquisition (empty cid): reject if any other user holds an active lease
+      for (const other of this._taskLeases.values()) {
+        if (other && other.userId !== uid) {
+          throw createSlotError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
+        }
+        if (other && other.userId === uid && !existing) {
+          existing = other;
+          if (other.cid) leaseKey = other.cid;
+        }
+      }
     }
+
     const effectiveTtlMs = clamp(
       Number(ttlMs) || DEFAULT_TASK_LEASE_TTL_MS,
       DEFAULT_TASK_LEASE_MIN_TTL_MS,
       DEFAULT_TASK_LEASE_MAX_TTL_MS
     );
-    const resolvedCid = normalizeCid(cid) || existing?.cid || "";
-    this._taskLease = {
+    const resolvedCid = normCid || existing?.cid || "";
+    if (resolvedCid && leaseKey === "__slot__") {
+      leaseKey = resolvedCid;
+    }
+    const lease = {
       active: true,
       slotId: this.slotId,
       userId: uid,
@@ -1294,36 +1596,102 @@ export class GeminiSlotRuntime {
       expiresAt: now + effectiveTtlMs,
       ttlMs: effectiveTtlMs,
     };
+    this._taskLeases.set(leaseKey, lease);
     return {
       ok: true,
-      ...this._taskLease,
+      ...lease,
     };
   }
 
   releaseTaskLease(userId = "", cid = "", force = false) {
-    const existing = this.getTaskLease();
-    if (!existing) {
-      this._taskLease = null;
+    this._pruneExpiredTaskLeases();
+    const uid = String(userId ?? "").trim();
+    const normCid = normalizeCid(cid);
+
+    if (this._taskLeases.size === 0) {
       return {
         ok: true,
         slotId: this.slotId,
-        cid: normalizeCid(cid),
+        cid: normCid,
         released: true,
         alreadyReleased: true,
       };
     }
-    const uid = String(userId ?? "").trim();
-    if (!force && (!uid || existing.userId !== uid)) {
+
+    // Force-release ALL leases on this slot when cid is empty (e.g. suspendSlotForLogin / close)
+    if (force && !normCid) {
+      const first = this._taskLeases.values().next().value;
+      this._taskLeases.clear();
+      return {
+        ok: true,
+        slotId: this.slotId,
+        cid: first?.cid || "",
+        released: true,
+        alreadyReleased: false,
+      };
+    }
+
+    // Specific cid targeted
+    if (normCid) {
+      const key = this._taskLeases.has(normCid) ? normCid : this._taskLeases.has("__slot__") ? "__slot__" : "";
+      const existing = key ? this._taskLeases.get(key) : null;
+      if (!existing) {
+        return {
+          ok: true,
+          slotId: this.slotId,
+          cid: normCid,
+          released: true,
+          alreadyReleased: true,
+        };
+      }
+      if (!force && (!uid || existing.userId !== uid)) {
+        throw createSlotError(403, "FORBIDDEN", "无权释放其他用户的任务接管锁");
+      }
+      this._taskLeases.delete(key);
+      return {
+        ok: true,
+        slotId: this.slotId,
+        cid: existing.cid || normCid,
+        released: true,
+        alreadyReleased: false,
+      };
+    }
+
+    // Non-force release with empty cid (e.g. panel-close beacon): release all leases held by uid
+    let releasedCid = "";
+    let releasedCount = 0;
+    for (const [k, lease] of Array.from(this._taskLeases.entries())) {
+      if (uid && lease.userId === uid) {
+        if (!releasedCid) releasedCid = lease.cid || "";
+        this._taskLeases.delete(k);
+        releasedCount += 1;
+      }
+    }
+    if (releasedCount > 0) {
+      return {
+        ok: true,
+        slotId: this.slotId,
+        cid: releasedCid,
+        released: true,
+        alreadyReleased: false,
+      };
+    }
+
+    // If a slot-wide lease exists and belongs to someone else (or caller lacks uid), block with 403
+    const slotWide = this._taskLeases.get("__slot__");
+    if (slotWide && (!uid || slotWide.userId !== uid)) {
       throw createSlotError(403, "FORBIDDEN", "无权释放其他用户的任务接管锁");
     }
-    const releasedCid = existing.cid || normalizeCid(cid);
-    this._taskLease = null;
+    if (!uid && this._taskLeases.size > 0) {
+      throw createSlotError(403, "FORBIDDEN", "无权释放其他用户的任务接管锁");
+    }
+
     return {
       ok: true,
       slotId: this.slotId,
-      cid: releasedCid,
+      cid: "",
       released: true,
-      alreadyReleased: false,
+      alreadyReleased: true,
     };
   }
 
@@ -1448,24 +1816,39 @@ export class GeminiSlotRuntime {
 
   _assertTaskLeaseAllowsEnqueue(opts = {}) {
     if (opts.allowDuringTakeover === true) return;
-    const lease = this.getTaskLease();
-    if (!lease) return;
+    this._pruneExpiredTaskLeases();
+    if (this._taskLeases.size === 0) return;
 
     const callerUserId = String(opts.userId ?? "").trim();
     const callerCid = normalizeCid(opts.cid);
-    const leaseCid = normalizeCid(lease.cid);
     const requiresNav = opts.mutatesPage === true || opts.requiresPageNavigation !== false;
     if (!requiresNav) return;
 
-    // Non-holder page navigation is strictly frozen during active Task takeover
-    if (callerUserId && callerUserId !== lease.userId) {
-      throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位处于任务远程接管中，非接管用户页面导航已冻结");
-    }
-    if (!callerUserId && opts.mutatesPage === true) {
-      throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位处于任务远程接管中，页面导航已冻结");
-    }
-    if (leaseCid && callerCid && callerCid !== leaseCid) {
-      throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位正在执行另一会话的远程任务接管，请稍后再试");
+    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
+    for (const [key, lease] of this._taskLeases.entries()) {
+      if (!lease || lease.active === false) continue;
+      const leaseCid = normalizeCid(lease.cid);
+      const usesDedicatedExtraTab =
+        maxTabs > 1 &&
+        key !== "__slot__" &&
+        this._dedicatedTaskPages.has(key) &&
+        this._dedicatedTaskPages.get(key) !== this.page;
+      // If this lease lives on its own isolated extra tab, enqueue() on primary this.page won't touch it
+      // unless the caller is targeting that exact leased conversation!
+      if (usesDedicatedExtraTab && (!callerCid || callerCid !== leaseCid)) {
+        continue;
+      }
+
+      // Non-holder page navigation on primary this.page (or on the same leased cid) is strictly frozen
+      if (callerUserId && callerUserId !== lease.userId) {
+        throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位处于任务远程接管中，非接管用户页面导航已冻结");
+      }
+      if (!callerUserId && opts.mutatesPage === true) {
+        throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位处于任务远程接管中，页面导航已冻结");
+      }
+      if (leaseCid && callerCid && callerCid !== leaseCid) {
+        throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位正在执行另一会话的远程任务接管，请稍后再试");
+      }
     }
   }
 
@@ -2438,6 +2821,11 @@ export class GeminiSlotRuntime {
     this._primaryPageInUse = false;
     this._checkedOutPages.clear();
     this._cidPageMap.clear();
+    this._dedicatedTaskPages.clear();
+    this._dedicatedTaskPageSet.clear();
+    this._taskBrowserPinnedPages.clear();
+    this._activeWatchCids.clear();
+    this._deferredCloseTabs.clear();
     this._recentGoogleImages = [];
     this._blobMediaMap?.clear?.();
     const idleExtras = this._extraIdlePages.splice(0, this._extraIdlePages.length);
@@ -3135,13 +3523,22 @@ export class SlotPoolManager extends EventEmitter {
         rt.busy ||
         rt.queueDepth > 0 ||
         rt.isLoginLocked() ||
-        rt.getTaskLease()
+        rt.getTaskLease() ||
+        rt._dedicatedTaskPageSet.size > 0 ||
+        rt._taskBrowserPinnedPages.size > 0
       ) {
         continue;
       }
       if (now - (rt.lastActivityAt || 0) >= this.idleHibernateMs) {
         await this.withLifecycleLock(slotId, async () => {
-          if (!rt.busy && rt.queueDepth === 0 && !rt.isLoginLocked() && !rt.getTaskLease()) {
+          if (
+            !rt.busy &&
+            rt.queueDepth === 0 &&
+            !rt.isLoginLocked() &&
+            !rt.getTaskLease() &&
+            rt._dedicatedTaskPageSet.size === 0 &&
+            rt._taskBrowserPinnedPages.size === 0
+          ) {
             await rt._closeBrowserOnly({ reclaimLock: false, saveState: true });
           }
         }).catch(() => {});

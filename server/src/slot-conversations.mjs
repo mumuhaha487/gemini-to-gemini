@@ -1791,9 +1791,18 @@ async function extractRawConversationFromUpstream(
                 'input-area-v2 button[aria-label*="Stop"], input-area-v2 button[aria-label*="停止"], .send-button-container button[aria-label*="Stop"], button.stop-button, button[data-test-id="stop-button"]'
               )
             );
-            const compBtn = document.querySelector(
-              'computer-use-action-menu button, [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
-            );
+            const isElVis = (el) => {
+              if (!el) return false;
+              const cs = window.getComputedStyle(el);
+              if (!cs || cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return false;
+              const r = el.getBoundingClientRect();
+              return Boolean(r && r.width >= 1 && r.height >= 1);
+            };
+            const compVisible = Array.from(
+              document.querySelectorAll(
+                'button[data-test-id="remy-combined-metadata-button"], button[data-test-id="remy-computer-use-button"], button[data-test-id="remy-vm-command-execution-button"], computer-use-action-menu button, computer-use-panel, vnc-viewer'
+              )
+            ).some(isElVis);
             const planPillEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
             const planStatusText = planPillEl
               ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
@@ -1825,7 +1834,7 @@ async function extractRawConversationFromUpstream(
               pageCid: m ? m[1] : "",
               title: rawTitle || "Gemini",
               isUpstreamGenerating: stopVisible,
-              hasComputerUse: Boolean(compBtn),
+              hasComputerUse: Boolean(compVisible),
               planStatusText,
               activeModel,
               rawTurns: Array.isArray(rawTurns) ? rawTurns : [],
@@ -1874,9 +1883,18 @@ async function extractRawConversationFromUpstream(
                   'input-area-v2 button[aria-label*="Stop"], input-area-v2 button[aria-label*="停止"], .send-button-container button[aria-label*="Stop"], button.stop-button, button[data-test-id="stop-button"]'
                 )
               );
-              const compBtn = document.querySelector(
-                'computer-use-action-menu button, [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
-              );
+              const isElVis = (el) => {
+                if (!el) return false;
+                const cs = window.getComputedStyle(el);
+                if (!cs || cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return false;
+                const r = el.getBoundingClientRect();
+                return Boolean(r && r.width >= 1 && r.height >= 1);
+              };
+              const compVisible = Array.from(
+                document.querySelectorAll(
+                  'button[data-test-id="remy-combined-metadata-button"], button[data-test-id="remy-computer-use-button"], button[data-test-id="remy-vm-command-execution-button"], computer-use-action-menu button, computer-use-panel, vnc-viewer'
+                )
+              ).some(isElVis);
               const planPillEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
               const planStatusText = planPillEl
                 ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
@@ -1907,7 +1925,7 @@ async function extractRawConversationFromUpstream(
                 pageCid: m ? m[1] : "",
                 title: rawTitle || "Gemini",
                 isUpstreamGenerating: stopVisible,
-                hasComputerUse: Boolean(compBtn),
+                hasComputerUse: Boolean(compVisible),
                 planStatusText,
                 activeModel,
                 rawTurns: Array.isArray(rawTurns) ? rawTurns : [],
@@ -1963,11 +1981,12 @@ async function extractRawConversationFromUpstream(
             }
           }
         }
-        const hasTaskSignals = Boolean(extracted?.hasComputerUse || planStatusStr || pendingConfirmation);
+        const realHasComputerUse = Boolean(extracted?.hasComputerUse);
+        const hasTaskSignals = Boolean(realHasComputerUse || planStatusStr || pendingConfirmation);
         const activeModel = String(extracted?.activeModel || "").trim();
         const detectedMode = hasTaskSignals ? "task" : "chat";
         const taskMeta = {
-          hasComputerUse: hasTaskSignals,
+          hasComputerUse: realHasComputerUse,
           planStatusText: planStatusStr,
           pendingConfirmation,
           ...(activeModel ? { model: activeModel } : {}),
@@ -3159,9 +3178,11 @@ export async function extractLiveConversationFromOpenPage(
         )
       );
       const stopVisible = stopCandidates.some(isVisible);
-      const compBtn = document.querySelector(
-        'computer-use-action-menu button, [data-test-id="remy-combined-metadata-button"], [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
-      );
+      const compVisible = Array.from(
+        document.querySelectorAll(
+          'button[data-test-id="remy-combined-metadata-button"], button[data-test-id="remy-computer-use-button"], button[data-test-id="remy-vm-command-execution-button"], computer-use-action-menu button, computer-use-panel, vnc-viewer'
+        )
+      ).some(isVisible);
       const planPillEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
       const planStatusText = planPillEl
         ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
@@ -3188,7 +3209,7 @@ export async function extractLiveConversationFromOpenPage(
         pageCid,
         title: rawTitle || "Gemini",
         isUpstreamGenerating: stopVisible,
-        hasComputerUse: Boolean(compBtn),
+        hasComputerUse: Boolean(compVisible),
         planStatusText,
         activeModel,
         rawTurns: Array.isArray(rawTurns) ? rawTurns : [],
@@ -3224,11 +3245,12 @@ export async function extractLiveConversationFromOpenPage(
   );
   const planStatusStr = String(extracted.planStatusText || "").trim();
   const isUpstreamGenerating = Boolean(extracted.isUpstreamGenerating && !pendingConfirmation);
-  const hasTaskSignals = Boolean(extracted.hasComputerUse || planStatusStr || pendingConfirmation);
+  const realHasComputerUse = Boolean(extracted.hasComputerUse);
+  const hasTaskSignals = Boolean(realHasComputerUse || planStatusStr || pendingConfirmation);
   const activeModel = String(extracted.activeModel || "").trim();
   const detectedMode = hasTaskSignals ? "task" : "chat";
   const taskMeta = {
-    hasComputerUse: hasTaskSignals,
+    hasComputerUse: realHasComputerUse,
     planStatusText: planStatusStr,
     pendingConfirmation,
     ...(activeModel ? { model: activeModel } : {}),

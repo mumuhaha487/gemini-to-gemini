@@ -1269,6 +1269,7 @@ async function runPageStreamingLoop({
   let stableTicks = 0;
   let lastTurnIndex = activeRecord.turnIndex ?? 0;
   let lastTaskUiSig = "";
+  let observedHasComputer = false;
   let lastStepsCount = 0;
   let lastThinkingTitle = "";
   let lastNormalizedFp = null;
@@ -1301,6 +1302,9 @@ async function runPageStreamingLoop({
     }
 
     // Emit live Task header badge / Computer / Remote browser transitions immediately
+    if (snap && (snap.hasComputer || snap.remoteBrowserOpen)) {
+      observedHasComputer = true;
+    }
     if (snap && (snap.taskProgressBadge || snap.hasComputer || snap.remoteBrowserOpen)) {
       const taskUiSig = `${snap.taskProgressBadge || ""}|${snap.hasComputer ? 1 : 0}|${snap.remoteBrowserOpen ? 1 : 0}`;
       if (taskUiSig !== lastTaskUiSig) {
@@ -1575,6 +1579,7 @@ async function runPageStreamingLoop({
     },
     turnIndex: lastTurnIndex,
     cid: tripletEmitter.getCid(),
+    hasComputer: observedHasComputer,
     mutationWakeups: wakeup.getMutationCount(),
   };
 }
@@ -1814,11 +1819,11 @@ async function readModelTurnSnapshotFromPage(
         return String(clone.textContent || el.textContent || "").trim().replace(/\s+/g, " ");
       };
       let taskProgressBadge = "";
-      let hasComputer = Boolean(
-        document.querySelector(
-          'computer-use-action-menu button, [data-test-id="remy-vm-command-execution-button"], [data-test-id="remy-computer-use-button"]'
+      let hasComputer = Array.from(
+        document.querySelectorAll(
+          'button[data-test-id="remy-combined-metadata-button"], button[data-test-id="remy-computer-use-button"], button[data-test-id="remy-vm-command-execution-button"], computer-use-action-menu button, computer-use-panel, vnc-viewer'
         )
-      );
+      ).some(isVis);
       const exactPlanPill = document.querySelector("remy-plan-pill button, remy-plan-pill, .remy-plan-pill");
       if (exactPlanPill && isVis(exactPlanPill)) {
         const pt = cleanTopLabel(exactPlanPill);
@@ -3204,6 +3209,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           const donePayload = activeRecord.emitDoneOnce({
             stopped: loopRes.stopped,
             turn: loopRes.turn,
+            extra: {
+              hasComputer: Boolean(loopRes.hasComputer),
+            },
           });
 
           return {
@@ -3211,6 +3219,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             cid: resolvedCid,
             requestId,
             stopped: loopRes.stopped,
+            hasComputer: Boolean(loopRes.hasComputer),
             turn: donePayload?.turn || loopRes.turn,
             meta: {
               ...(donePayload?.meta || tracker.getSnapshot().meta),

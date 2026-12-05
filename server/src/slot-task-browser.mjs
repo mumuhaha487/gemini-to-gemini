@@ -90,9 +90,9 @@ function parseFiniteCoordinate(value) {
   return Number.isFinite(num) ? num : null;
 }
 
-export function isTaskNavigationFrozen(runtime, nowMs = Date.now()) {
+export function isTaskNavigationFrozen(runtime, nowMs = Date.now(), cid = "") {
   if (!runtime || typeof runtime.getTaskLease !== "function") return false;
-  const lease = runtime.getTaskLease();
+  const lease = runtime.getTaskLease(cid);
   if (!lease || typeof lease !== "object" || lease.active === false || !lease.userId) return false;
   const exp = Number(lease.expiresAt);
   if (!Number.isFinite(exp) || exp <= 0) return true;
@@ -525,6 +525,7 @@ export async function inspectRemoteBrowserSurface(page) {
       );
       const canOpenRemoteBrowser = Boolean(
         findFirstVisible(document, 'button[data-test-id="remy-combined-metadata-button"]', 16, 16) ||
+          findFirstVisible(document, 'button[data-test-id="remy-computer-use-button"]', 16, 16) ||
           findFirstVisible(document, 'button[aria-label*="remote browser" i]', 16, 16) ||
           findFirstVisible(document, 'button[aria-label*="远程浏览器"]', 16, 16) ||
           findFirstVisible(document, 'button[aria-label*="远程电脑"]', 16, 16) ||
@@ -592,6 +593,7 @@ export async function ensureGeminiRemoteBrowserOpen(page) {
     const openedMenu = await page.evaluate(() => {
       const btn =
         document.querySelector('button[data-test-id="remy-combined-metadata-button"]') ||
+        document.querySelector('button[data-test-id="remy-computer-use-button"]') ||
         document.querySelector('button[aria-label*="remote browser" i]') ||
         document.querySelector('button[aria-label*="远程浏览器"]') ||
         document.querySelector('button[aria-label*="远程电脑"]') ||
@@ -606,7 +608,13 @@ export async function ensureGeminiRemoteBrowserOpen(page) {
     info = await inspectRemoteBrowserSurface(page);
     if (info.rect) return info;
 
-    const clickedItem = await page.evaluate(() => {
+    const menuAction = await page.evaluate(() => {
+      const menuRoot = document.querySelector(
+        '.remy-computer-use-menu, .cdk-overlay-container [role="menu"], .mat-mdc-menu-content'
+      );
+      if (!menuRoot) {
+        return { hasMenu: false, clicked: false };
+      }
       const items = Array.from(
         document.querySelectorAll(
           '.remy-computer-use-menu button[role="menuitem"], .cdk-overlay-container button[role="menuitem"], [role="menu"] button[role="menuitem"], .mat-mdc-menu-content button'
@@ -625,11 +633,11 @@ export async function ensureGeminiRemoteBrowserOpen(page) {
           (el) => !/executed code|view code|代码/i.test(String(el.innerText || el.textContent || ""))
         );
       }
-      if (!target) return false;
+      if (!target) return { hasMenu: true, clicked: false };
       target.click();
-      return true;
+      return { hasMenu: true, clicked: true };
     });
-    if (clickedItem !== true) {
+    if (menuAction && menuAction.hasMenu === true && menuAction.clicked !== true) {
       // Dismiss menu if "View remote browser" wasn't present (e.g., code-only task)
       await page.keyboard?.press?.("Escape").catch(() => {});
       return info;
@@ -759,15 +767,25 @@ export class SlotTaskBrowserController {
     this._slots = new Map();
   }
 
-  _getSlotState(slotId) {
-    const key = String(slotId || "").trim();
+  _makeStreamKey(slotId, cid = "") {
+    const sid = String(slotId || "").trim();
+    const cleanCid = String(cid || "").trim();
+    return cleanCid ? `${sid}::${cleanCid}` : sid;
+  }
+
+  _getStreamState(slotId, cid = "") {
+    const sid = String(slotId || "").trim();
+    const cleanCid = String(cid || "").trim();
+    const key = this._makeStreamKey(sid, cleanCid);
     let state = this._slots.get(key);
     if (!state) {
       state = {
-        slotId: key,
+        key,
+        slotId: sid,
+        streamCid: cleanCid,
         runtime: null,
         observers: new Set(),
-        mode: "idle", // "idle" | "cdp" | "fallback_screenshot" | "remote_browser_clip"
+        mode: "idle", // "idle" | "cdp" | "fallback_screenshot" | "remote_browser_clip" | "waiting_remote_browser"
         cdpSession: null,
         cdpFrameHandler: null,
         cdpStartupTimer: null,
@@ -777,7 +795,10 @@ export class SlotTaskBrowserController {
         clipTimer: null,
         surfaceProbeTimer: null,
         activeCropRect: null, // { x, y, width, height, targetKind }
-        activeCid: "",
+        activeCid: cleanCid,
+        dedicatedPage: null,
+        ownedDedicatedTab: false,
+        pinnedPage: null,
         lastFrameSig: "",
         lastActivitySig: "",
         lastActivitySyncAt: 0,
@@ -799,9 +820,43 @@ export class SlotTaskBrowserController {
     return state;
   }
 
-  _getActiveLease(runtime) {
+  _getSlotState(slotId) {
+    return this._getStreamState(slotId, "");
+  }
+
+  _getSlotStates(slotId) {
+    const sid = String(slotId || "").trim();
+    const out = [];
+    for (const state of this._slots.values()) {
+      if (state && state.slotId === sid) {
+        out.push(state);
+      }
+    }
+    return out;
+  }
+
+  _findExistingState(slotId, cid = "") {
+    const sid = String(slotId || "").trim();
+    const cleanCid = String(cid || "").trim();
+    if (cleanCid) {
+      const exact = this._slots.get(this._makeStreamKey(sid, cleanCid));
+      if (exact) return exact;
+      const fallback = this._slots.get(sid);
+      if (fallback && (!fallback.activeCid || fallback.activeCid === cleanCid)) {
+        return fallback;
+      }
+      return null;
+    }
+    const slotWide = this._slots.get(sid);
+    if (slotWide) return slotWide;
+    const all = this._getSlotStates(sid);
+    return all.find((s) => s.observers.size > 0 || s.mode !== "idle") || all[0] || null;
+  }
+
+  _getActiveLease(runtime, cid = "") {
     if (!runtime || typeof runtime.getTaskLease !== "function") return null;
-    const lease = runtime.getTaskLease();
+    const cleanCid = String(cid || "").trim();
+    const lease = runtime.getTaskLease(cleanCid);
     if (!lease || typeof lease !== "object" || lease.active === false || !lease.userId) return null;
     const now = this._nowFn();
     const exp = Number(lease.expiresAt);
@@ -862,15 +917,16 @@ export class SlotTaskBrowserController {
   _armIdleTimer(state, runtime, { userId, cid, ttlMs }) {
     this._clearIdleTimer(state);
     if (state.disposing) return;
+    const targetCid = String(cid || state.streamCid || state.activeCid || "").trim();
     const delay = clamp(Number(ttlMs) || this._leaseTtlMs, MIN_LEASE_TTL_MS, MAX_LEASE_TTL_MS);
     state.idleTimer = setTimeout(() => {
       state.idleTimer = null;
       if (state.disposing) return;
-      const currentLease = typeof runtime.getTaskLease === "function" ? runtime.getTaskLease() : null;
+      const currentLease = typeof runtime.getTaskLease === "function" ? runtime.getTaskLease(targetCid) : null;
       if (!currentLease || currentLease.active === false || currentLease.userId !== userId) return;
       this.releaseTask(runtime, {
         userId,
-        cid: currentLease.cid || cid,
+        cid: currentLease.cid || targetCid,
         force: true,
         reason: "idle_timeout",
       }).catch(() => {});
@@ -878,7 +934,7 @@ export class SlotTaskBrowserController {
     state.idleTimer.unref?.();
   }
 
-  async _stopCapture(state) {
+  async _stopCapture(state, { releaseTab = false } = {}) {
     if (state.cdpStartupTimer) {
       clearTimeout(state.cdpStartupTimer);
       state.cdpStartupTimer = null;
@@ -899,9 +955,12 @@ export class SlotTaskBrowserController {
       clearTimeout(state.postInputCaptureTimer);
       state.postInputCaptureTimer = null;
     }
+    const prevCid = state.activeCid || state.streamCid || "";
     state.cdpReceivedFirstFrame = false;
     state.activeCropRect = null;
-    state.activeCid = "";
+    if (releaseTab) {
+      state.activeCid = state.streamCid || "";
+    }
     state.lastFrame = null;
     state.lastFrameSig = "";
     state.lastAutoOpenAttemptAt = 0;
@@ -927,6 +986,30 @@ export class SlotTaskBrowserController {
       try {
         await cdp.detach();
       } catch {}
+    }
+
+    if (releaseTab) {
+      const pinned = state.pinnedPage;
+      state.pinnedPage = null;
+      if (pinned && typeof state.runtime?.unpinTaskBrowserPage === "function") {
+        try {
+          state.runtime.unpinTaskBrowserPage(pinned);
+        } catch {}
+      }
+      const tabToRelease = state.dedicatedPage;
+      const owned = Boolean(state.ownedDedicatedTab);
+      state.dedicatedPage = null;
+      state.ownedDedicatedTab = false;
+      if (tabToRelease && typeof state.runtime?.releaseDedicatedTabForCid === "function") {
+        try {
+          await state.runtime.releaseDedicatedTabForCid(prevCid, tabToRelease, { ownedByCaller: owned });
+        } catch {}
+      }
+      if (!state.disposing && state.observers.size === 0 && !state.idleTimer && !state.disconnectGraceTimer && state.streamCid) {
+        if (this._slots.get(state.key) === state) {
+          this._slots.delete(state.key);
+        }
+      }
     }
   }
 
@@ -1028,7 +1111,7 @@ export class SlotTaskBrowserController {
 
       this._maybeNotifyConversationActivity(state, runtime, page, surface);
 
-      const lease = this._getActiveLease(runtime);
+      const lease = this._getActiveLease(runtime, state.activeCid || state.streamCid);
       if (lease) {
         nextDelay = DEFAULT_CLIP_TAKEOVER_INTERVAL_MS;
       } else if (surface.isUpstreamGenerating) {
@@ -1090,7 +1173,7 @@ export class SlotTaskBrowserController {
       const { url } = safeReadPageMeta(page);
       const frame = {
         slotId: state.slotId,
-        cid: lease?.cid || surface.pageCid || "",
+        cid: lease?.cid || state.activeCid || state.streamCid || surface.pageCid || "",
         dataUrl: base64.startsWith("data:") ? base64 : `data:image/jpeg;base64,${base64}`,
         mimeType: "image/jpeg",
         viewport: { width: rect.width, height: rect.height },
@@ -1135,10 +1218,10 @@ export class SlotTaskBrowserController {
       ? { ...initialSurface.rect, targetKind: initialSurface.targetKind || "vnc_canvas" }
       : null;
 
-    const lease = this._getActiveLease(runtime);
+    const lease = this._getActiveLease(runtime, state.activeCid || state.streamCid);
     this._broadcastEvent(state, "status", {
       slotId: state.slotId,
-      cid: lease?.cid || initialSurface?.pageCid || "",
+      cid: lease?.cid || state.activeCid || state.streamCid || initialSurface?.pageCid || "",
       mode: "remote_browser_clip",
       cropMode: "remote_browser",
       connected: true,
@@ -1151,7 +1234,7 @@ export class SlotTaskBrowserController {
   }
 
   async _startWaitingRemoteBrowserMode(state, runtime, surfaceInfo = null) {
-    const preservedCid = state.activeCid || surfaceInfo?.pageCid || "";
+    const preservedCid = state.activeCid || state.streamCid || surfaceInfo?.pageCid || "";
     await this._stopCapture(state);
     if (state.disposing || state.observers.size === 0) return;
 
@@ -1161,7 +1244,7 @@ export class SlotTaskBrowserController {
     state.lastFrame = null;
 
     // Security: if a takeover lease was active when the cloud browser disappeared, release it immediately!
-    const existingLease = this._getActiveLease(runtime);
+    const existingLease = this._getActiveLease(runtime, preservedCid);
     if (existingLease) {
       this.releaseTask(runtime, {
         userId: existingLease.userId,
@@ -1237,14 +1320,23 @@ export class SlotTaskBrowserController {
   }
 
   _resolveTargetPage(state, runtime, preferredCid = "") {
-    const lease = this._getActiveLease(runtime);
+    if (state?.dedicatedPage && !(typeof state.dedicatedPage.isClosed === "function" && state.dedicatedPage.isClosed())) {
+      return state.dedicatedPage;
+    }
+    const hintCid = String(preferredCid || state?.activeCid || state?.streamCid || "").trim();
+    const lease = this._getActiveLease(runtime, hintCid);
     const activeCid =
-      String(preferredCid || "").trim() ||
+      hintCid ||
       lease?.cid ||
-      state?.activeCid ||
       Array.from(state?.observers || []).find((o) => o?.cid)?.cid ||
       "";
     // Multi-tab aware lookup: if activeCid is open in ANY live tab of this slot's BrowserContext, prefer that exact tab!
+    if (activeCid && typeof runtime?.findOpenPageForCid === "function") {
+      const openTab = runtime.findOpenPageForCid(activeCid);
+      if (openTab && !(typeof openTab.isClosed === "function" && openTab.isClosed())) {
+        return openTab;
+      }
+    }
     if (isRealGeminiConversationCid(activeCid) && typeof runtime?.context?.pages === "function") {
       try {
         const pages = runtime.context.pages();
@@ -1269,24 +1361,32 @@ export class SlotTaskBrowserController {
   async _ensurePageOnTargetCid(state, runtime, page, targetCid) {
     if (!page || !isRealGeminiConversationCid(targetCid)) return;
     if (typeof page.goto !== "function") return;
-    if (runtime?.busy || isTaskNavigationFrozen(runtime, this._nowFn())) return;
+    if (!state.ownedDedicatedTab && (runtime?.busy || isTaskNavigationFrozen(runtime, this._nowFn(), targetCid))) {
+      return;
+    }
 
     const currentUrl = safeReadPageMeta(page).url;
-    if (!currentUrl || !currentUrl.includes("gemini.google.com")) return;
-    if (currentUrl.includes(`/app/${targetCid}`)) return;
+    if (currentUrl && currentUrl.includes(`/app/${targetCid}`)) return;
+    const isBlankDedicated = Boolean(state.ownedDedicatedTab && (!currentUrl || currentUrl === "about:blank"));
+    if (!isBlankDedicated && (!currentUrl || !currentUrl.includes("gemini.google.com"))) return;
 
+    const targetOrigin =
+      state.ownedDedicatedTab && runtime?._testAppOrigin
+        ? String(runtime._testAppOrigin).replace(/\/+$/, "")
+        : "https://gemini.google.com";
+    const lease = this._getActiveLease(runtime, targetCid);
     this._broadcastEvent(state, "status", {
       slotId: state.slotId,
       cid: targetCid,
       mode: state.mode,
       connected: true,
-      takeoverActive: Boolean(this._getActiveLease(runtime)),
-      leaseOwner: this._getActiveLease(runtime)?.userId || null,
+      takeoverActive: Boolean(lease),
+      leaseOwner: lease?.userId || null,
       statusText: "正在定位该会话的官方云端浏览器...",
     });
 
     try {
-      await page.goto(`https://gemini.google.com/app/${encodeURIComponent(targetCid)}`, {
+      await page.goto(`${targetOrigin}/app/${encodeURIComponent(targetCid)}`, {
         waitUntil: "domcontentloaded",
         timeout: 20_000,
       });
@@ -1331,10 +1431,10 @@ export class SlotTaskBrowserController {
       try {
         if (typeof page.title === "function") title = String((await page.title()) || "");
       } catch {}
-      const lease = this._getActiveLease(runtime);
+      const lease = this._getActiveLease(runtime, state.activeCid || state.streamCid);
       const frame = {
         slotId: state.slotId,
-        cid: lease?.cid || "",
+        cid: lease?.cid || state.activeCid || state.streamCid || "",
         dataUrl: base64.startsWith("data:") ? base64 : `data:image/jpeg;base64,${base64}`,
         mimeType: "image/jpeg",
         viewport,
@@ -1360,10 +1460,10 @@ export class SlotTaskBrowserController {
     if (state.disposing || state.observers.size === 0) return;
 
     state.mode = "fallback_screenshot";
-    const lease = this._getActiveLease(runtime);
+    const lease = this._getActiveLease(runtime, state.activeCid || state.streamCid);
     this._broadcastEvent(state, "status", {
       slotId: state.slotId,
-      cid: lease?.cid || "",
+      cid: lease?.cid || state.activeCid || state.streamCid || "",
       mode: "fallback_screenshot",
       connected: true,
       takeoverActive: Boolean(lease),
@@ -1377,7 +1477,7 @@ export class SlotTaskBrowserController {
     const interval = Math.max(25, Number(fallbackIntervalMs) || this._fallbackCaptureIntervalMs);
     state.fallbackTimer = setInterval(() => {
       if (state.disposing || state.observers.size === 0) {
-        this._stopCapture(state).catch(() => {});
+        this._stopCapture(state, { releaseTab: true }).catch(() => {});
         return;
       }
       this._captureFallbackFrame(state, runtime).catch(() => {});
@@ -1389,28 +1489,67 @@ export class SlotTaskBrowserController {
     if (state.disposing || state.mode !== "idle" || state.startingCapture || state.observers.size === 0) return;
     state.startingCapture = true;
     try {
-      const lease = this._getActiveLease(runtime);
-      const targetCid =
+      const hintCid =
         String(cid || "").trim() ||
-        lease?.cid ||
+        state.streamCid ||
         Array.from(state.observers).find((o) => o?.cid)?.cid ||
         "";
+      const lease = this._getActiveLease(runtime, hintCid);
+      const targetCid = hintCid || lease?.cid || "";
       state.activeCid = targetCid;
+
+      // Per-(slotId, cid) multi-tab isolation: acquire a dedicated tab when multi-tab mode is enabled
+      // so concurrent users/conversations on the same slot never hijack each other's tab or block on runtime.busy!
+      if (!state.dedicatedPage && targetCid && typeof runtime?.acquireDedicatedTabForCid === "function") {
+        try {
+          const tabRes = await runtime.acquireDedicatedTabForCid(targetCid);
+          if (state.disposing || state.observers.size === 0) {
+            if (tabRes?.page && typeof runtime.releaseDedicatedTabForCid === "function") {
+              await runtime.releaseDedicatedTabForCid(targetCid, tabRes.page, {
+                ownedByCaller: Boolean(tabRes.ownedByCaller),
+              }).catch(() => {});
+            }
+            return;
+          }
+          if (tabRes?.page) {
+            state.dedicatedPage = tabRes.page;
+            state.ownedDedicatedTab = Boolean(tabRes.ownedByCaller);
+          }
+        } catch {
+          // Fall back cleanly to _resolveTargetPage
+        }
+      }
+
       const page = this._resolveTargetPage(state, runtime, targetCid);
       const context = runtime?.context;
       if (!page) {
         return;
       }
+      if (state.pinnedPage !== page) {
+        if (state.pinnedPage && typeof runtime?.unpinTaskBrowserPage === "function") {
+          try {
+            runtime.unpinTaskBrowserPage(state.pinnedPage);
+          } catch {}
+        }
+        state.pinnedPage = page;
+        if (typeof runtime?.pinTaskBrowserPage === "function") {
+          try {
+            runtime.pinTaskBrowserPage(page);
+          } catch {}
+        }
+      }
 
       // If this conversation was opened from cache while Chromium sat on another tab, navigate to targetCid first!
       await this._ensurePageOnTargetCid(state, runtime, page, targetCid);
       if (state.disposing || state.observers.size === 0) {
+        await this._stopCapture(state, { releaseTab: true });
         return;
       }
 
       // Auto-open & directly connect to Gemini's native cloud Chrome (<vnc-viewer> canvas) when present!
       const initialSurface = await ensureGeminiRemoteBrowserOpen(page);
       if (state.disposing || state.observers.size === 0) {
+        await this._stopCapture(state, { releaseTab: true });
         return;
       }
       if (initialSurface?.rect) {
@@ -1462,10 +1601,10 @@ export class SlotTaskBrowserController {
             const pageMeta = safeReadPageMeta(page);
             const fw = Number(meta.deviceWidth) > 0 ? Math.round(Number(meta.deviceWidth)) : pageMeta.viewport.width;
             const fh = Number(meta.deviceHeight) > 0 ? Math.round(Number(meta.deviceHeight)) : pageMeta.viewport.height;
-            const lease = this._getActiveLease(runtime);
+            const lease = this._getActiveLease(runtime, state.activeCid || state.streamCid);
             const frame = {
               slotId: state.slotId,
-              cid: lease?.cid || "",
+              cid: lease?.cid || state.activeCid || state.streamCid || "",
               dataUrl: String(evt.data).startsWith("data:")
                 ? String(evt.data)
                 : `data:image/jpeg;base64,${evt.data}`,
@@ -1496,16 +1635,16 @@ export class SlotTaskBrowserController {
           });
 
           if (state.disposing || state.observers.size === 0) {
-            await this._stopCapture(state);
+            await this._stopCapture(state, { releaseTab: true });
             return;
           }
 
-          const lease = this._getActiveLease(runtime);
+          const lease = this._getActiveLease(runtime, state.activeCid || state.streamCid);
           const isPlainGeminiWithoutRb =
             Boolean(initialSurface?.pageCid) && !initialSurface?.rect && !initialSurface?.canOpenRemoteBrowser;
           this._broadcastEvent(state, "status", {
             slotId: state.slotId,
-            cid: lease?.cid || "",
+            cid: lease?.cid || state.activeCid || state.streamCid || "",
             mode: "cdp",
             connected: true,
             takeoverActive: Boolean(lease),
@@ -1579,11 +1718,11 @@ export class SlotTaskBrowserController {
     } = {}
   ) {
     assertRuntime(runtime);
-    const state = this._getSlotState(runtime.slotId);
-    state.runtime = runtime;
-
     const uid = String(userId || "").trim();
     const normalizedCid = String(cid || "").trim();
+    const state = this._getStreamState(runtime.slotId, normalizedCid);
+    state.runtime = runtime;
+
     const effectiveHeartbeatMs = Math.max(
       20,
       Number(heartbeatIntervalMs ?? this._heartbeatIntervalMs) || this._heartbeatIntervalMs
@@ -1611,7 +1750,7 @@ export class SlotTaskBrowserController {
     }
 
     // Cancel any pending disconnect-release grace timer when the lease owner reconnects
-    const activeLeaseAtAttach = this._getActiveLease(runtime);
+    const activeLeaseAtAttach = this._getActiveLease(runtime, normalizedCid);
     if (uid && activeLeaseAtAttach && activeLeaseAtAttach.userId === uid) {
       this._clearDisconnectGraceTimer(state);
     }
@@ -1666,9 +1805,10 @@ export class SlotTaskBrowserController {
 
       state.observers.delete(observer);
 
-      // Auto-release lease if the disconnected observer was the owner and has no other SSE stream on this slot
+      // Auto-release lease if the disconnected observer was the owner and has no other SSE stream on this (slotId, cid)
+      let pendingAutoRelease = null;
       if (!suppressAutoRelease && !state.disposing && observer.userId) {
-        const currentLease = this._getActiveLease(runtime);
+        const currentLease = this._getActiveLease(runtime, observer.cid);
         if (currentLease && currentLease.userId === observer.userId) {
           let ownerStillWatching = false;
           for (const other of state.observers) {
@@ -1683,7 +1823,7 @@ export class SlotTaskBrowserController {
               state.disconnectGraceTimer = setTimeout(() => {
                 state.disconnectGraceTimer = null;
                 if (state.disposing) return;
-                const latestLease = this._getActiveLease(runtime);
+                const latestLease = this._getActiveLease(runtime, observer.cid);
                 if (latestLease && latestLease.userId === observer.userId) {
                   this.releaseTask(runtime, {
                     userId: observer.userId,
@@ -1695,7 +1835,7 @@ export class SlotTaskBrowserController {
               }, effectiveGraceMs);
               state.disconnectGraceTimer.unref?.();
             } else {
-              this.releaseTask(runtime, {
+              pendingAutoRelease = this.releaseTask(runtime, {
                 userId: observer.userId,
                 cid: currentLease.cid || observer.cid,
                 force: true,
@@ -1706,9 +1846,18 @@ export class SlotTaskBrowserController {
         }
       }
 
-      // Stop capture completely once all observers disconnect
+      // Stop capture & release dedicated tab AFTER any immediate auto-release finishes relinquishing native control
       if (!state.disposing && state.observers.size === 0) {
-        this._stopCapture(state).catch(() => {});
+        const stopNow = () => {
+          if (!state.disposing && state.observers.size === 0) {
+            this._stopCapture(state, { releaseTab: true }).catch(() => {});
+          }
+        };
+        if (pendingAutoRelease) {
+          void pendingAutoRelease.finally(stopNow);
+        } else {
+          stopNow();
+        }
       }
     };
 
@@ -1737,7 +1886,7 @@ export class SlotTaskBrowserController {
     }, effectiveHeartbeatMs);
     observer.heartbeatTimer.unref?.();
 
-    const lease = this._getActiveLease(runtime);
+    const lease = this._getActiveLease(runtime, normalizedCid);
     this._writeObserverEvent(observer, "status", {
       slotId: state.slotId,
       cid: normalizedCid || lease?.cid || "",
@@ -1773,7 +1922,7 @@ export class SlotTaskBrowserController {
       isRealGeminiConversationCid(normalizedCid) &&
       state.activeCid &&
       state.activeCid !== normalizedCid &&
-      !isTaskNavigationFrozen(runtime, this._nowFn())
+      !isTaskNavigationFrozen(runtime, this._nowFn(), normalizedCid)
     ) {
       await this._stopCapture(state);
     }
@@ -1798,16 +1947,16 @@ export class SlotTaskBrowserController {
       throw createTaskBrowserError(502, "PROXY_10808_ERROR", "槽位未提供任务接管租约能力");
     }
 
-    const state = this._getSlotState(runtime.slotId);
-    state.runtime = runtime;
     const normalizedCid = String(cid ?? "").trim();
+    const state = this._getStreamState(runtime.slotId, normalizedCid);
+    state.runtime = runtime;
     const effectiveTtlMs = clamp(
       Number(ttlMs ?? this._leaseTtlMs) || this._leaseTtlMs,
       MIN_LEASE_TTL_MS,
       MAX_LEASE_TTL_MS
     );
 
-    const existing = this._getActiveLease(runtime);
+    const existing = this._getActiveLease(runtime, normalizedCid);
     if (existing && existing.userId !== uid) {
       throw createTaskBrowserError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
     }
@@ -1890,13 +2039,77 @@ export class SlotTaskBrowserController {
 
   async releaseTask(runtime, { userId = "", cid = "", force = false, reason = "user" } = {}) {
     assertRuntime(runtime);
-    const state = this._getSlotState(runtime.slotId);
-    state.runtime = runtime;
-
     const uid = String(userId ?? "").trim();
     const normalizedCid = String(cid ?? "").trim();
     const now = this._nowFn();
-    const rawLease = typeof runtime.getTaskLease === "function" ? runtime.getTaskLease() : null;
+
+    // Slot-wide forced release (e.g. suspendSlotForLogin / close): release EVERY per-cid lease & notify all streams
+    if (force && !normalizedCid) {
+      const allStates = this._getSlotStates(runtime.slotId);
+      const allLeases =
+        typeof runtime.getAllTaskLeases === "function"
+          ? runtime.getAllTaskLeases()
+          : [typeof runtime.getTaskLease === "function" ? runtime.getTaskLease() : null].filter(
+              (l) => l && l.active !== false && l.userId
+            );
+      for (const st of allStates) {
+        this._clearIdleTimer(st);
+        this._clearDisconnectGraceTimer(st);
+        st.activeLeaseTtlMs = null;
+      }
+      if (typeof runtime.releaseTaskLease === "function") {
+        try {
+          await runtime.releaseTaskLease("", "", true);
+        } catch {}
+      }
+      const effectiveReason = String(reason || "slot_suspended");
+      const firstCid = allLeases[0]?.cid || "";
+      for (const st of allStates) {
+        this._broadcastEvent(st, "lease", {
+          slotId: st.slotId,
+          cid: st.activeCid || st.streamCid || firstCid,
+          active: false,
+          takeoverActive: false,
+          released: true,
+          relinquishedNative: false,
+          expired: false,
+          status: "released",
+          leaseOwner: null,
+          userId: null,
+          reason: effectiveReason,
+        });
+      }
+      return {
+        ok: true,
+        slotId: String(runtime.slotId).trim(),
+        cid: firstCid,
+        released: true,
+        relinquishedNative: false,
+        alreadyReleased: allLeases.length === 0,
+        takeoverActive: false,
+        active: false,
+        leaseOwner: null,
+        reason: effectiveReason,
+      };
+    }
+
+    let rawLease = null;
+    if (normalizedCid) {
+      rawLease = typeof runtime.getTaskLease === "function" ? runtime.getTaskLease(normalizedCid) : null;
+    } else if (typeof runtime.getAllTaskLeases === "function") {
+      const allLeases = runtime.getAllTaskLeases();
+      rawLease = (uid ? allLeases.find((l) => l && l.userId === uid) : null) || (allLeases.length === 1 ? allLeases[0] : null);
+      // If uid holds no lease and other users hold per-cid leases on OTHER cids (no slot-wide lease), stay idempotent 200
+      if (uid && rawLease && rawLease.userId !== uid && rawLease.cid) {
+        rawLease = null;
+      }
+    } else {
+      rawLease = typeof runtime.getTaskLease === "function" ? runtime.getTaskLease() : null;
+    }
+
+    const stateCid = normalizedCid || String(rawLease?.cid || "").trim();
+    const state = this._findExistingState(runtime.slotId, stateCid) || this._getStreamState(runtime.slotId, stateCid);
+    state.runtime = runtime;
 
     // No lease at all or already inactive -> strictly idempotent 200
     if (!rawLease || typeof rawLease !== "object" || rawLease.active === false || !rawLease.userId) {
@@ -1905,7 +2118,7 @@ export class SlotTaskBrowserController {
       state.activeLeaseTtlMs = null;
       let relinquishedNative = false;
       if (!state.disposing && reason !== "slot_suspended" && reason !== "conversation_changed") {
-        const targetPage = this._resolveTargetPage(state, runtime);
+        const targetPage = this._resolveTargetPage(state, runtime, stateCid);
         const pageUrl = typeof targetPage?.url === "function" ? String(targetPage.url() || "") : "";
         if (targetPage && (state.activeCropRect || pageUrl.includes("gemini.google.com"))) {
           const relRes = await relinquishNativeGeminiControl(targetPage);
@@ -1943,7 +2156,7 @@ export class SlotTaskBrowserController {
       effectiveReason !== "slot_suspended" &&
       effectiveReason !== "conversation_changed";
     if (shouldRelinquishNative) {
-      const targetPage = this._resolveTargetPage(state, runtime);
+      const targetPage = this._resolveTargetPage(state, runtime, resolvedCid);
       const pageUrl = typeof targetPage?.url === "function" ? String(targetPage.url() || "") : "";
       if (targetPage && (state.activeCropRect || pageUrl.includes("gemini.google.com"))) {
         const relRes = await relinquishNativeGeminiControl(targetPage);
@@ -2008,7 +2221,8 @@ export class SlotTaskBrowserController {
       throw createTaskBrowserError(409, "UPSTREAM_BUSY", "当前槽位正在执行远程登录验证，无法转发输入");
     }
 
-    const activeLease = this._getActiveLease(runtime);
+    const normalizedCid = String(cid ?? "").trim();
+    const activeLease = this._getActiveLease(runtime, normalizedCid);
     if (!activeLease) {
       throw createTaskBrowserError(403, "FORBIDDEN", "当前未持有任务接管锁，请先接管操作");
     }
@@ -2016,14 +2230,14 @@ export class SlotTaskBrowserController {
       throw createTaskBrowserError(403, "FORBIDDEN", "无权向其他用户接管的任务窗口转发输入");
     }
 
-    const normalizedCid = String(cid ?? "").trim();
     if (normalizedCid && activeLease.cid && normalizedCid !== activeLease.cid) {
       throw createTaskBrowserError(403, "FORBIDDEN", "当前接管锁所属会话与请求会话不一致");
     }
 
-    const state = this._getSlotState(runtime.slotId);
+    const targetCid = normalizedCid || activeLease.cid || "";
+    const state = this._findExistingState(runtime.slotId, targetCid) || this._getStreamState(runtime.slotId, targetCid);
     state.runtime = runtime;
-    const page = this._resolveTargetPage(state, runtime, normalizedCid || activeLease.cid || "");
+    const page = this._resolveTargetPage(state, runtime, targetCid);
     if (!page) {
       throw createTaskBrowserError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
     }
@@ -2084,7 +2298,7 @@ export class SlotTaskBrowserController {
 
     const dispatch = async () => {
       // Re-verify ownership right before dispatching inside serialized queue
-      const latestLease = this._getActiveLease(runtime);
+      const latestLease = this._getActiveLease(runtime, leaseCid);
       if (!latestLease || latestLease.userId !== uid) {
         throw createTaskBrowserError(403, "FORBIDDEN", "任务接管锁已释放或失效");
       }
@@ -2242,19 +2456,53 @@ export class SlotTaskBrowserController {
     };
   }
 
-  getTaskBrowserState(runtime) {
+  getTaskBrowserState(runtime, cid = "") {
     assertRuntime(runtime);
-    const state = this._slots.get(String(runtime.slotId).trim());
+    const sid = String(runtime.slotId).trim();
+    const cleanCid = String(cid || "").trim();
+    if (cleanCid) {
+      const state = this._findExistingState(sid, cleanCid);
+      const lease = this._getActiveLease(runtime, cleanCid);
+      return {
+        slotId: sid,
+        streaming: Boolean(state && state.mode !== "idle" && state.observers.size > 0),
+        mode: state ? state.mode : "idle",
+        cropMode: state?.activeCropRect ? "remote_browser" : "full_page",
+        observerCount: state ? state.observers.size : 0,
+        takeoverActive: Boolean(lease),
+        leaseOwner: lease?.userId || null,
+        cid: lease?.cid || cleanCid,
+        expiresAt: lease?.expiresAt || null,
+        navigationFrozen: Boolean(lease),
+      };
+    }
+
+    const states = this._getSlotStates(sid);
+    let totalObservers = 0;
+    let activeStreamCount = 0;
+    let primaryState = null;
+    for (const st of states) {
+      totalObservers += st.observers.size;
+      if (st.mode !== "idle" && st.observers.size > 0) {
+        activeStreamCount += 1;
+        if (!primaryState || st.mode === "remote_browser_clip") {
+          primaryState = st;
+        }
+      } else if (!primaryState) {
+        primaryState = st;
+      }
+    }
     const lease = this._getActiveLease(runtime);
     return {
-      slotId: String(runtime.slotId).trim(),
-      streaming: Boolean(state && state.mode !== "idle" && state.observers.size > 0),
-      mode: state ? state.mode : "idle",
-      cropMode: state?.activeCropRect ? "remote_browser" : "full_page",
-      observerCount: state ? state.observers.size : 0,
+      slotId: sid,
+      streaming: activeStreamCount > 0,
+      activeStreamCount,
+      mode: primaryState ? primaryState.mode : "idle",
+      cropMode: primaryState?.activeCropRect ? "remote_browser" : "full_page",
+      observerCount: totalObservers,
       takeoverActive: Boolean(lease),
       leaseOwner: lease?.userId || null,
-      cid: lease?.cid || "",
+      cid: lease?.cid || primaryState?.activeCid || "",
       expiresAt: lease?.expiresAt || null,
       navigationFrozen: Boolean(lease),
     };
@@ -2270,48 +2518,50 @@ export class SlotTaskBrowserController {
         ? runtimeOrSlotId.trim()
         : String(runtimeOrSlotId?.slotId || "").trim();
     if (!slotId) return;
-    const state = this._slots.get(slotId);
-    if (!state) return;
+    const states = this._getSlotStates(slotId);
+    if (states.length === 0) return;
 
-    state.disposing = true;
-    this._clearIdleTimer(state);
-    this._clearDisconnectGraceTimer(state);
+    for (const state of states) {
+      state.disposing = true;
+      this._clearIdleTimer(state);
+      this._clearDisconnectGraceTimer(state);
 
-    for (const observer of Array.from(state.observers)) {
-      observer.cleanup({ suppressAutoRelease: true });
-      try {
-        if (!observer.res.writableEnded && !observer.res.destroyed) {
-          observer.res.end();
-        }
-      } catch {}
-    }
+      for (const observer of Array.from(state.observers)) {
+        observer.cleanup({ suppressAutoRelease: true });
+        try {
+          if (!observer.res.writableEnded && !observer.res.destroyed) {
+            observer.res.end();
+          }
+        } catch {}
+      }
 
-    await this._stopCapture(state);
-    this._clearIdleTimer(state);
-    this._clearDisconnectGraceTimer(state);
-    if (state.cdpStartupTimer) {
-      clearTimeout(state.cdpStartupTimer);
-      state.cdpStartupTimer = null;
+      await this._stopCapture(state, { releaseTab: true });
+      this._clearIdleTimer(state);
+      this._clearDisconnectGraceTimer(state);
+      if (state.cdpStartupTimer) {
+        clearTimeout(state.cdpStartupTimer);
+        state.cdpStartupTimer = null;
+      }
+      if (state.fallbackTimer) {
+        clearInterval(state.fallbackTimer);
+        state.fallbackTimer = null;
+      }
+      if (state.clipTimer) {
+        clearTimeout(state.clipTimer);
+        state.clipTimer = null;
+      }
+      if (state.surfaceProbeTimer) {
+        clearInterval(state.surfaceProbeTimer);
+        state.surfaceProbeTimer = null;
+      }
+      if (state.postInputCaptureTimer) {
+        clearTimeout(state.postInputCaptureTimer);
+        state.postInputCaptureTimer = null;
+      }
+      state.activeCropRect = null;
+      state.activeLeaseTtlMs = null;
+      this._slots.delete(state.key);
     }
-    if (state.fallbackTimer) {
-      clearInterval(state.fallbackTimer);
-      state.fallbackTimer = null;
-    }
-    if (state.clipTimer) {
-      clearTimeout(state.clipTimer);
-      state.clipTimer = null;
-    }
-    if (state.surfaceProbeTimer) {
-      clearInterval(state.surfaceProbeTimer);
-      state.surfaceProbeTimer = null;
-    }
-    if (state.postInputCaptureTimer) {
-      clearTimeout(state.postInputCaptureTimer);
-      state.postInputCaptureTimer = null;
-    }
-    state.activeCropRect = null;
-    state.activeLeaseTtlMs = null;
-    this._slots.delete(slotId);
   }
 }
 
@@ -2343,8 +2593,8 @@ export async function forwardTaskInput(runtime, options = {}) {
 
 export const forwardInput = forwardTaskInput;
 
-export function getTaskBrowserState(runtime) {
-  return defaultTaskBrowserController.getTaskBrowserState(runtime);
+export function getTaskBrowserState(runtime, cid = "") {
+  return defaultTaskBrowserController.getTaskBrowserState(runtime, cid);
 }
 
 export async function forceReleaseTaskForSlot(runtime, reason = "slot_suspended") {

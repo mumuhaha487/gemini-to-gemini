@@ -469,7 +469,10 @@ export class LocalTextCacheStore {
           turns: [userTurn],
           model: normModel,
           mode: normMode,
-          taskMeta: normMode === "task" ? { hasComputerUse: true, planStatusText: "Getting started", pendingConfirmation: false } : {},
+          taskMeta:
+            normMode === "task"
+              ? { hasComputerUse: false, planStatusText: "Getting started", pendingConfirmation: false, mode: "task" }
+              : {},
         });
       } else if (normModel || normMode === "task") {
         // Persist updated model/mode onto existing conversation record without losing turns
@@ -481,7 +484,7 @@ export class LocalTextCacheStore {
           mode: normMode === "task" ? "task" : existingText.taskMeta?.mode || normMode,
           taskMeta: {
             ...(existingText.taskMeta || {}),
-            ...(normMode === "task" ? { hasComputerUse: true } : {}),
+            ...(normMode === "task" ? { mode: "task" } : {}),
           },
         });
       }
@@ -628,7 +631,18 @@ export class LocalTextCacheStore {
   appendChatTurnText(
     slotId,
     cid,
-    { userId = "", prompt = "", modelTurn = null, title = "", model = "", mode = "", stopped = false, isContinuation = false, mediaUrlMap = null } = {}
+    {
+      userId = "",
+      prompt = "",
+      modelTurn = null,
+      title = "",
+      model = "",
+      mode = "",
+      hasComputerUse = false,
+      stopped = false,
+      isContinuation = false,
+      mediaUrlMap = null,
+    } = {}
   ) {
     if (!this.enabled) return false;
     const sid = String(slotId ?? "").trim();
@@ -678,7 +692,14 @@ export class LocalTextCacheStore {
         normalizedModel?.actionConfirmation?.status === "pending" ||
         (Array.isArray(normalizedModel?.interactiveCards) && normalizedModel.interactiveCards.some((c) => c?.status === "pending")) ||
         Boolean(normalizedModel?.waitingForUser?.active);
-      const isTask = Boolean(mode === "task" || existing?.taskMeta?.hasComputerUse || hasTaskSteps || hasPendingCard);
+      const resolvedHasComputerUse = Boolean(hasComputerUse || existing?.taskMeta?.hasComputerUse);
+      const isTask = Boolean(
+        mode === "task" ||
+          resolvedHasComputerUse ||
+          existing?.taskMeta?.mode === "task" ||
+          hasTaskSteps ||
+          hasPendingCard
+      );
       const resolvedModel = normalizeModelId(model || existing?.taskMeta?.model || "");
       const resolvedMode = normalizeModeId(mode || existing?.taskMeta?.mode || "", isTask) || (isTask ? "task" : "chat");
       const nextPlanLabel = stopped
@@ -688,7 +709,7 @@ export class LocalTextCacheStore {
           : normalizedModel?.goalStatus?.label || (isTask ? "Complete" : "");
       const nextTaskMeta = isTask
         ? {
-            hasComputerUse: true,
+            hasComputerUse: resolvedHasComputerUse,
             planStatusText: nextPlanLabel,
             pendingConfirmation: hasPendingCard && !stopped,
             ...(resolvedModel ? { model: resolvedModel } : {}),

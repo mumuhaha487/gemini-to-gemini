@@ -1770,6 +1770,7 @@ export function createWorkspaceRouter({
             modelTurn: result.turn,
             model: body.model || "",
             mode: body.mode || "chat",
+            hasComputerUse: Boolean(result?.hasComputer),
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid),
             mediaUrlMap,
@@ -3295,6 +3296,20 @@ export function createWorkspaceRouter({
       slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: cleanCid });
     }
     ctx.runtime?.registerAbort?.(requestId, jobController);
+    ctx.runtime?.setCidWatchActive?.(cleanCid, true);
+
+    const resolveWatchPage = (runtime, targetCid) => {
+      if (!runtime) return null;
+      if (typeof runtime.findOpenPageForCid === "function") {
+        const found = runtime.findOpenPageForCid(targetCid);
+        if (found) return found;
+      }
+      if (typeof runtime.getPageForCid === "function") {
+        const mapped = runtime.getPageForCid(targetCid);
+        if (mapped) return mapped;
+      }
+      return runtime.page || null;
+    };
 
     const emitWatchEvent = (eventName, payload = {}) => {
       if (job.done) return false;
@@ -3330,9 +3345,7 @@ export function createWorkspaceRouter({
 
       try {
         while (!job.stopping && !jobController.signal.aborted && Date.now() < deadline) {
-          const page =
-            (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(cleanCid) : null) ||
-            ctx.runtime.page;
+          const page = resolveWatchPage(ctx.runtime, cleanCid);
           if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
             break;
           }
@@ -3410,6 +3423,7 @@ export function createWorkspaceRouter({
           slotPool.clearRequestOwner(requestId);
         }
         ctx.runtime?.clearAbort?.(requestId);
+        ctx.runtime?.setCidWatchActive?.(cleanCid, false);
       }
     })();
 
@@ -3420,6 +3434,7 @@ export function createWorkspaceRouter({
     try {
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       const page =
+        (typeof ctx.runtime.findOpenPageForCid === "function" ? ctx.runtime.findOpenPageForCid(ctx.cid) : null) ||
         (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(ctx.cid) : null) ||
         ctx.runtime.page;
       const surface = page ? await inspectRemoteBrowserSurface(page) : null;
@@ -3495,6 +3510,7 @@ export function createWorkspaceRouter({
       const targetCid = normalizeCid(result?.cid || ctx.cid);
       if (targetCid && reason !== "conversation_changed" && reason !== "slot_suspended") {
         const page =
+          (typeof ctx.runtime.findOpenPageForCid === "function" ? ctx.runtime.findOpenPageForCid(targetCid) : null) ||
           (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(targetCid) : null) ||
           ctx.runtime.page;
         const surface = page ? await inspectRemoteBrowserSurface(page) : null;

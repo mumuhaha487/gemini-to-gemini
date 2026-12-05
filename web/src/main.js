@@ -1948,7 +1948,7 @@ function createAppController() {
             abortConvLoad();
             activeConvTaskMeta =
               (statusRes.mode || detachedMeta?.mode) === "task"
-                ? { hasComputerUse: true, planStatusText: "Getting started", pendingConfirmation: false }
+                ? { hasComputerUse: false, planStatusText: "Getting started", pendingConfirmation: false }
                 : null;
             chatErrorState = null;
             lastFailedSubmitPayload = null;
@@ -2046,22 +2046,24 @@ function createAppController() {
         (t) => t?.role === "model" && Array.isArray(t?.thinking?.steps) && t.thinking.steps.length > 0,
       );
       const hasPendingCard = computeAwaitingConfirmation(turns);
-      const hasComputerUse = Boolean(rawTaskMeta.hasComputerUse || hasTaskSteps || lastGoalLabel || hasPendingCard);
+      const hasComputerUse = Boolean(rawTaskMeta.hasComputerUse);
       const planStatusText = String(rawTaskMeta.planStatusText || lastGoalLabel || "").trim();
-      activeConvTaskMeta =
-        hasComputerUse || planStatusText || rawTaskMeta.pendingConfirmation || hasPendingCard
-          ? {
-              ...rawTaskMeta,
-              hasComputerUse,
-              planStatusText,
-              pendingConfirmation: Boolean(rawTaskMeta.pendingConfirmation || hasPendingCard),
-            }
-          : null;
+      const hasTaskSignals = Boolean(
+        hasComputerUse || planStatusText || rawTaskMeta.pendingConfirmation || hasPendingCard || hasTaskSteps,
+      );
+      activeConvTaskMeta = hasTaskSignals
+        ? {
+            ...rawTaskMeta,
+            hasComputerUse,
+            planStatusText,
+            pendingConfirmation: Boolean(rawTaskMeta.pendingConfirmation || hasPendingCard),
+          }
+        : null;
 
       // Restore conversation's real model & mode (fixes Bug #1: Task/Neon resetting to Hydrogen on refresh!)
       const savedPrefs = appStore.getConversationPrefs?.(cleanCid) || null;
       const detectedMode =
-        data?.mode === "task" || data?.taskMeta?.mode === "task" || hasComputerUse
+        data?.mode === "task" || data?.taskMeta?.mode === "task" || hasTaskSignals
           ? "task"
           : savedPrefs?.mode === "task"
             ? "task"
@@ -2317,9 +2319,11 @@ function createAppController() {
         (isGenerating ? activeConvTaskMeta?.planStatusText || "Thinking..." : activeConvTaskMeta?.planStatusText || ""),
     ).trim();
     const hasComputerUse = Boolean(
-      rawTaskMeta?.hasComputerUse || activeConvTaskMeta?.hasComputerUse || hasSteps || hasPendingCard,
+      rawTaskMeta && Object.prototype.hasOwnProperty.call(rawTaskMeta, "hasComputerUse")
+        ? rawTaskMeta.hasComputerUse
+        : activeConvTaskMeta?.hasComputerUse,
     );
-    if (hasComputerUse || planStatusText || hasPendingCard) {
+    if (hasComputerUse || planStatusText || hasPendingCard || hasSteps) {
       activeConvTaskMeta = {
         ...(activeConvTaskMeta || {}),
         ...(rawTaskMeta || {}),
@@ -2575,7 +2579,7 @@ function createAppController() {
           if (hasWaiting) {
             activeConvTaskMeta = {
               ...(activeConvTaskMeta || {}),
-              hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse || isTaskStream),
+              hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse),
               planStatusText:
                 String(data?.waitingForUser?.message || data?.goalStatus?.label || activeConvTaskMeta?.planStatusText || "Waiting for your input").trim(),
               pendingConfirmation: true,
@@ -2611,7 +2615,7 @@ function createAppController() {
                     : "Complete");
             activeConvTaskMeta = {
               ...(activeConvTaskMeta || {}),
-              hasComputerUse: Boolean(data?.hasComputer || hasSteps || activeConvTaskMeta?.hasComputerUse || isTaskStream),
+              hasComputerUse: Boolean(data?.hasComputer || activeConvTaskMeta?.hasComputerUse),
               planStatusText: resolvedDoneBadge,
               pendingConfirmation: hasPending && !data?.stopped,
             };
@@ -2898,7 +2902,7 @@ function createAppController() {
             if (hasWaiting) {
               activeConvTaskMeta = {
                 ...(activeConvTaskMeta || {}),
-                hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse || isTaskSubmit),
+                hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse),
                 planStatusText:
                   String(data?.waitingForUser?.message || data?.goalStatus?.label || activeConvTaskMeta?.planStatusText || "Waiting for your input").trim(),
                 pendingConfirmation: true,
@@ -2935,9 +2939,7 @@ function createAppController() {
                       : "Complete");
               activeConvTaskMeta = {
                 ...(activeConvTaskMeta || {}),
-                hasComputerUse: Boolean(
-                  data?.hasComputer || hasSteps || activeConvTaskMeta?.hasComputerUse || isTaskSubmit,
-                ),
+                hasComputerUse: Boolean(data?.hasComputer || activeConvTaskMeta?.hasComputerUse),
                 planStatusText: resolvedDoneBadge,
                 pendingConfirmation: hasPending && !data?.stopped,
               };

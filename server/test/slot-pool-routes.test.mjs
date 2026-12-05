@@ -2874,3 +2874,310 @@ test("Native Gemini Remote Browser: 自动打开并仅裁剪 <vnc-viewer> canvas
     await browser.close().catch(() => {});
   }
 });
+
+test("Real Chromium multi-tab concurrency: per-(slotId, cid) isolated Computer streams, concurrent takeovers, zero tab leaks, and strict hasComputerUse alignment", async () => {
+  seedIsolatedFixture();
+  const { chromium } = await import("playwright");
+  const { getConversation } = await import("../src/slot-conversations.mjs");
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+
+  const makeMockGeminiPage = ({ cid, buttonKind, canvasW, canvasH, hasComputerButton = true }) => `<!doctype html>
+<html>
+<head><title>Task ${cid} - Google Gemini</title><style>
+  html, body { margin: 0; padding: 0; width: 1280px; height: 800px; font-family: sans-serif; }
+  .top-bar { position: fixed; top: 8px; right: 16px; display: flex; gap: 8px; }
+  computer-use-panel { display: none; position: fixed; left: 560px; top: 80px; width: ${canvasW}px; height: ${canvasH}px; }
+  computer-use-panel.open { display: block; }
+  vnc-viewer canvas { display: block; width: ${canvasW}px; height: ${canvasH}px; background: #1e293b; }
+</style></head>
+<body>
+  <div class="top-bar">
+    ${
+      hasComputerButton
+        ? buttonKind === "direct"
+          ? `<button data-test-id="remy-computer-use-button" aria-label="Open remote browser and remote computer menu">Computer</button>`
+          : `<button data-test-id="remy-combined-metadata-button" aria-label="Open remote browser">Computer</button>`
+        : ""
+    }
+    <remy-plan-pill><button>Complete</button></remy-plan-pill>
+  </div>
+  <main>
+    <user-query><div class="query-text">Task prompt ${cid}</div></user-query>
+    <model-response><div class="markdown">Task reply ${cid}</div></model-response>
+  </main>
+  <input-area-v2><button data-test-id="bard-mode-menu-button">Neon</button></input-area-v2>
+  <div class="remy-computer-use-menu" style="display:none;position:fixed;right:24px;top:52px;">
+    <button role="menuitem" id="open-rb">View remote browser</button>
+  </div>
+  <computer-use-panel id="cup">
+    <vnc-viewer>
+      <div data-test-id="vnc-viewer-screen"><canvas id="vnc-canvas" width="${canvasW}" height="${canvasH}"></canvas></div>
+    </vnc-viewer>
+    <button data-test-id="take-control-button">Take over task</button>
+    <button data-test-id="relinquish-control-button" style="display:none;">Give back</button>
+  </computer-use-panel>
+  <script>
+    window.__cid = ${JSON.stringify(cid)};
+    window.__clicks = [];
+    window.__takeover = false;
+    const cup = document.getElementById("cup");
+    const canvas = document.getElementById("vnc-canvas");
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = ${JSON.stringify(canvasW === 600 ? "#0f766e" : "#4338ca")};
+    ctx.fillRect(0, 0, ${canvasW}, ${canvasH});
+    canvas.addEventListener("click", (ev) => window.__clicks.push({ cid: window.__cid, x: ev.clientX, y: ev.clientY }));
+    const directBtn = document.querySelector('button[data-test-id="remy-computer-use-button"]');
+    if (directBtn) {
+      directBtn.addEventListener("click", () => {
+        setTimeout(() => cup.classList.add("open"), 280);
+      });
+    }
+    const comboBtn = document.querySelector('button[data-test-id="remy-combined-metadata-button"]');
+    if (comboBtn) {
+      comboBtn.addEventListener("click", () => {
+        document.querySelector(".remy-computer-use-menu").style.display = "block";
+      });
+    }
+    document.getElementById("open-rb").addEventListener("click", () => {
+      document.querySelector(".remy-computer-use-menu").style.display = "none";
+      cup.classList.add("open");
+    });
+    document.querySelector('button[data-test-id="take-control-button"]').addEventListener("click", () => {
+      window.__takeover = true;
+      cup.classList.add("in-control");
+      document.querySelector('button[data-test-id="relinquish-control-button"]').style.display = "inline-block";
+    });
+    document.querySelector('button[data-test-id="relinquish-control-button"]').addEventListener("click", () => {
+      window.__takeover = false;
+      cup.classList.remove("in-control");
+      document.querySelector('button[data-test-id="relinquish-control-button"]').style.display = "none";
+    });
+  </script>
+</body>
+</html>`;
+
+  await context.route("https://gemini.google.com/app/**", async (route) => {
+    const url = route.request().url();
+    if (url.includes("/app/cid_vnc_a")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: makeMockGeminiPage({ cid: "cid_vnc_a", buttonKind: "direct", canvasW: 600, canvasH: 480 }),
+      });
+      return;
+    }
+    if (url.includes("/app/cid_vnc_b")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: makeMockGeminiPage({ cid: "cid_vnc_b", buttonKind: "menu", canvasW: 500, canvasH: 400 }),
+      });
+      return;
+    }
+    if (url.includes("/app/cid_plain_task")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: makeMockGeminiPage({
+          cid: "cid_plain_task",
+          buttonKind: "none",
+          canvasW: 400,
+          canvasH: 300,
+          hasComputerButton: false,
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: "<html><body><main>Idle primary Gemini page</main></body></html>",
+    });
+  });
+
+  const primaryPage = await context.newPage();
+  await primaryPage.goto("https://gemini.google.com/app/cid_other_busy", { waitUntil: "domcontentloaded" });
+
+  const taskCtrl = createTaskBrowserController({ heartbeatIntervalMs: 5000 });
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    maxConcurrentTabs: 4,
+    launchContextFn: async () => context,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+    taskBrowser: taskCtrl,
+  });
+  const rt = pool.getSlotRuntime("slot-alpha");
+  rt.context = context;
+  rt.page = primaryPage;
+
+  pool.registerConversationOwner("cid_vnc_a", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
+  pool.registerConversationOwner("cid_vnc_b", { slotId: "slot-alpha", userId: "user-a2", isTemp: false });
+  pool.registerConversationOwner("cid_plain_task", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
+
+  const app = express();
+  app.use(
+    createWorkspaceRouter({
+      db,
+      slotPool: pool,
+      requireAuth: makeTestAuthMiddleware(),
+      taskBrowserMod: taskCtrl,
+      sseHeartbeatIntervalMs: 5000,
+    })
+  );
+  const srv = await startTestServer(app);
+
+  const readFirstCroppedFrame = async (url, token, abortCtrl) => {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: abortCtrl.signal,
+    });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const deadline = Date.now() + 9000;
+    while (Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const blocks = buf.split("\n\n");
+      buf = blocks.pop() || "";
+      for (const block of blocks) {
+        if (block.includes("event: frame")) {
+          const dl = block.split("\n").find((l) => l.startsWith("data: "));
+          if (dl) {
+            const parsed = JSON.parse(dl.slice(6));
+            if (parsed.cropMode === "remote_browser") {
+              return { frame: parsed, reader };
+            }
+          }
+        }
+      }
+    }
+    throw new Error(`Timed out waiting for cropped remote_browser frame from ${url}`);
+  };
+
+  const acA = new AbortController();
+  const acB = new AbortController();
+  let readerA = null;
+  let readerB = null;
+  try {
+    // 1. Verify strict hasComputerUse alignment via real Chromium getConversation!
+    const plainTaskConv = await getConversation(rt, { userId: "user-a", cid: "cid_plain_task", force: true });
+    assert.equal(plainTaskConv.mode, "task", "无云端浏览器的任务仍需保持 Task 模式");
+    assert.equal(plainTaskConv.model, "neon", "任务模型 Neon 必须保持");
+    assert.equal(plainTaskConv.taskMeta?.planStatusText, "Complete");
+    assert.equal(
+      plainTaskConv.taskMeta?.hasComputerUse,
+      false,
+      "官方无 Computer 按钮的任务绝不可伪造 hasComputerUse: true"
+    );
+
+    const browserTaskConv = await getConversation(rt, { userId: "user-a", cid: "cid_vnc_a", force: true });
+    assert.equal(browserTaskConv.mode, "task");
+    assert.equal(
+      browserTaskConv.taskMeta?.hasComputerUse,
+      true,
+      "官方存在 remy-computer-use-button 时必须识别 hasComputerUse: true"
+    );
+
+    // Move primaryPage back to another busy conversation and mark primary slot busy!
+    await primaryPage.goto("https://gemini.google.com/app/cid_other_busy", { waitUntil: "domcontentloaded" });
+    rt._runningEntry = { id: 999, cid: "cid_other_busy" };
+    assert.equal(rt.busy, true);
+
+    // 2. Open BOTH cid_vnc_a (User A, direct remy-computer-use-button) AND cid_vnc_b (User A2, combined button) IN PARALLEL while primary slot is busy!
+    const [resA, resB] = await Promise.all([
+      readFirstCroppedFrame(`${srv.baseUrl}/api/gemini/task/stream?cid=cid_vnc_a`, "tok-alice", acA),
+      readFirstCroppedFrame(`${srv.baseUrl}/api/gemini/task/stream?cid=cid_vnc_b`, "tok-alice2", acB),
+    ]);
+    readerA = resA.reader;
+    readerB = resB.reader;
+
+    assert.equal(resA.frame.width, 600, "cid_vnc_a 必须独立裁剪为 600x480");
+    assert.equal(resA.frame.height, 480);
+    assert.equal(resB.frame.width, 500, "cid_vnc_b 必须独立裁剪为 500x400");
+    assert.equal(resB.frame.height, 400);
+    assert.equal(context.pages().length, 3, "必须为 cid_vnc_a 和 cid_vnc_b 分别打开独立专用标签页（共 3 页）");
+    assert.ok(primaryPage.url().includes("cid_other_busy"), "主标签页不得被后台 Computer 浏览打断或跳转");
+
+    // 3. Concurrent independent takeovers on the SAME slot for DIFFERENT cids BOTH succeed (200)!
+    const [tkA, tkB] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+        body: JSON.stringify({ cid: "cid_vnc_a" }),
+      }),
+      fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-alice2", "Content-Type": "application/json" },
+        body: JSON.stringify({ cid: "cid_vnc_b" }),
+      }),
+    ]);
+    assert.equal(tkA.status, 200, "用户 A 接管 cid_vnc_a 必须成功");
+    assert.equal(tkB.status, 200, "同一槽位用户 A2 并发接管 cid_vnc_b 必须同时成功（无跨会话锁冲突）");
+
+    // 4. Same-cid mutex (409) & non-owner release rejection (403) remain strictly enforced!
+    await assert.rejects(
+      () => taskCtrl.takeoverTask(rt, { userId: "user-a2", cid: "cid_vnc_a" }),
+      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
+    );
+    await assert.rejects(
+      () => taskCtrl.releaseTask(rt, { userId: "user-a2", cid: "cid_vnc_a" }),
+      (err) => err.status === 403 && err.code === "FORBIDDEN"
+    );
+
+    // 5. Concurrent input forwarding routes clicks to the EXACT isolated tab with zero cross-talk!
+    const [inA, inB] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/gemini/task/input`, {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+        body: JSON.stringify({ cid: "cid_vnc_a", type: "click", nx: 0.5, ny: 0.5 }),
+      }),
+      fetch(`${srv.baseUrl}/api/gemini/task/input`, {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-alice2", "Content-Type": "application/json" },
+        body: JSON.stringify({ cid: "cid_vnc_b", type: "click", nx: 0.5, ny: 0.5 }),
+      }),
+    ]);
+    assert.equal(inA.status, 200);
+    assert.equal(inB.status, 200);
+
+    const tabA = rt.findOpenPageForCid("cid_vnc_a");
+    const tabB = rt.findOpenPageForCid("cid_vnc_b");
+    assert.ok(tabA && tabB && tabA !== tabB && tabA !== primaryPage && tabB !== primaryPage);
+    const clicksA = await tabA.evaluate(() => window.__clicks);
+    const clicksB = await tabB.evaluate(() => window.__clicks);
+    assert.equal(clicksA.length, 1, "Tab A 必须收到且仅收到用户 A 的点击");
+    assert.equal(clicksA[0].cid, "cid_vnc_a");
+    assert.equal(clicksB.length, 1, "Tab B 必须收到且仅收到用户 A2 的点击");
+    assert.equal(clicksB[0].cid, "cid_vnc_b");
+
+    // 6. Disconnect both streams -> BOTH dedicated tabs close cleanly with ZERO tab leak!
+    rt._runningEntry = null;
+    acA.abort();
+    acB.abort();
+    await readerA.cancel().catch(() => {});
+    await readerB.cancel().catch(() => {});
+
+    const closeDeadline = Date.now() + 3000;
+    while (context.pages().length > 1 && Date.now() < closeDeadline) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.equal(context.pages().length, 1, "关闭所有 Computer 观察流后必须自动回收专用标签页，零泄漏");
+    assert.equal(rt.getAllTaskLeases().length, 0, "断开后所有接管锁必须自动释放");
+  } finally {
+    rt._runningEntry = null;
+    acA.abort();
+    acB.abort();
+    await readerA?.cancel?.().catch(() => {});
+    await readerB?.cancel?.().catch(() => {});
+    await taskCtrl.disposeTaskBrowser("slot-alpha").catch(() => {});
+    await srv.close().catch(() => {});
+    await pool.shutdownAll().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+});

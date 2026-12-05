@@ -1106,3 +1106,20 @@ test("Native Remote Browser & Live Sync: taskPanel 透传 conversation_sync 且 
   overlays.destroy();
   store.destroy();
 });
+
+test("Computer button strictly follows official real hasComputerUse while preserving Task mode & Complete pill", async () => {
+  const { readFileSync } = await import("node:fs");
+  const mainSrc = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
+  assert.ok(
+    mainSrc.includes("const hasComputerUse = Boolean(rawTaskMeta.hasComputerUse);"),
+    "openConversation 不得凭空将 hasTaskSteps/lastGoalLabel 伪造为 hasComputerUse: true",
+  );
+  assert.ok(
+    mainSrc.includes('data?.mode === "task" || data?.taskMeta?.mode === "task" || hasTaskSignals'),
+    "无云端浏览器的任务会话刷新后仍须恢复 Task 模式",
+  );
+  assert.ok(
+    !mainSrc.includes("hasComputerUse: Boolean(data?.hasComputer || hasSteps || activeConvTaskMeta?.hasComputerUse || isTaskStream)"),
+    "流结束时不得对无云端浏览器的任务强行写入 hasComputerUse: true",
+  );
+});
