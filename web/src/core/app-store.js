@@ -29,6 +29,7 @@ export const WORKSPACE_VIEWS = Object.freeze([
   "extensions",
   "personalization",
   "saved-info",
+  "bridge",
   "admin",
   "remote-login",
 ]);

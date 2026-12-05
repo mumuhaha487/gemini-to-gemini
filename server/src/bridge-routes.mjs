@@ -1,0 +1,403 @@
+import crypto from "node:crypto";
+import express from "express";
+import {
+  DEFAULT_TMP_TOKEN_TTL_MS,
+  MAX_TMP_TOKEN_TTL_MS,
+  HOST_OFFLINE_THRESHOLD_MS,
+} from "./bridge-store.mjs";
+import { renderLocalBridgeInitPrompt } from "./bridge-protocol.mjs";
+
+export const BRIDGE_HOST_ID_HEADER = "x-bridge-host-id";
+export const BRIDGE_HOST_SECRET_HEADER = "x-bridge-host-secret";
+
+function sendBridgeError(res, err, fallbackStatus = 400, fallbackCode = "FORBIDDEN") {
+  const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : fallbackStatus;
+  const code = typeof err?.code === "string" && err.code ? err.code : fallbackCode;
+  res.status(status).json({
+    ok: false,
+    code,
+    error: String(err?.message || "本地桥接请求失败"),
+  });
+}
+
+export function createBridgeRouter({
+  bridgeStore,
+  bridgeGateway,
+  requireAuth,
+  nodeType = "master",
+} = {}) {
+  const router = express.Router();
+  const isMaster = String(nodeType || "master").trim().toLowerCase() === "master";
+
+  const sub = express.Router();
+  sub.use((req, res, next) => {
+    res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (!isMaster) {
+      return res.status(400).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "集群模式下 /api/bridge/* 桥接网关统一收口至 Master 节点处理，Slave 节点不承载桥接状态",
+      });
+    }
+    return next();
+  });
+
+  sub.use(express.json({ limit: "2mb" }));
+
+  // Middleware: authenticates Windows EXE host requests via X-Bridge-Host-Id + X-Bridge-Host-Secret
+  function requireHostSecret(req, res, next) {
+    const hostId = String(req.headers[BRIDGE_HOST_ID_HEADER] || req.query?.host_id || req.body?.host_id || "").trim();
+    const secret = String(req.headers[BRIDGE_HOST_SECRET_HEADER] || req.body?.host_secret || "").trim();
+    const verified = bridgeStore.verifyHostSecret(hostId, secret);
+    if (!verified) {
+      return res.status(401).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "主机根密钥校验失败，请重新绑定或轮换密钥",
+      });
+    }
+    req.bridgeHost = verified.host;
+    req.bridgeHostId = verified.host.hostId;
+    next();
+  }
+
+  // ==================== WINDOWS EXE HOST CHANNEL ENDPOINTS ====================
+
+  // 1. Primary Transport: HTTP Long-Polling (25s hold, 100% pure HTTPS through any CDN/Nginx/Proxy)
+  sub.get("/poll", requireHostSecret, async (req, res) => {
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.once("close", onClose);
+    try {
+      const holdMs = req.query?.hold_ms !== undefined ? Number(req.query.hold_ms) : undefined;
+      const maxItems = req.query?.max !== undefined ? Number(req.query.max) : 4;
+      const { calls, host } = await bridgeGateway.pollCommandsForHost(req.bridgeHostId, {
+        holdMs,
+        maxItems,
+        signal: controller.signal,
+        meta: {
+          deviceName: req.query?.device_name ? String(req.query.device_name) : undefined,
+          osVersion: req.query?.os_version ? String(req.query.os_version) : undefined,
+          workspaceDir: req.query?.workspace_dir ? String(req.query.workspace_dir) : undefined,
+          transportMode: "http_poll",
+        },
+      });
+      if (!res.writableEnded && !res.destroyed) {
+        res.json({
+          ok: true,
+          calls,
+          host,
+          serverTime: Date.now(),
+        });
+      }
+    } catch (err) {
+      if (!res.writableEnded && !res.destroyed) {
+        sendBridgeError(res, err, 500, "UPSTREAM_BUSY");
+      }
+    } finally {
+      res.off("close", onClose);
+    }
+  });
+
+  // 2. Host Execution Result Submission (HMAC-SHA256 + ±30s timestamp + anti-replay nonce)
+  sub.post("/result", requireHostSecret, (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const out = bridgeGateway.submitHostResult(req.bridgeHostId, {
+        ...body,
+        timestamp: body.timestamp ?? req.headers["x-bridge-timestamp"],
+        nonce: body.nonce ?? req.headers["x-bridge-nonce"],
+        signature: body.signature ?? req.headers["x-bridge-signature"],
+      });
+      res.json(out);
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  // 3. Host Heartbeat (keeps status online within 35s threshold & syncs live config)
+  sub.post("/heartbeat", requireHostSecret, (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const host = bridgeStore.touchHostHeartbeat(req.bridgeHostId, {
+        deviceName: body.deviceName ?? body.device_name,
+        osVersion: body.osVersion ?? body.os_version,
+        workspaceDir: body.workspaceDir ?? body.workspace_dir,
+        transportMode: body.transportMode ?? body.transport_mode,
+      });
+      res.json({ ok: true, host, serverTime: Date.now() });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  // 4. Host Tray One-Click Pause / Resume Toggle (authenticated directly by Host Secret)
+  sub.post("/host/pause", requireHostSecret, (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const host = bridgeStore.updateHostConfig(
+        req.bridgeHostId,
+        req.bridgeHost.ownerUserId,
+        { paused: Boolean(body.paused) },
+        { fromHostSecret: true }
+      );
+      res.json({ ok: true, host });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  // ==================== USER / WEB & DESKTOP MANAGEMENT ENDPOINTS ====================
+
+  sub.get("/hosts", requireAuth, (req, res) => {
+    try {
+      bridgeStore.sweepOfflineHosts();
+      const showAll = req.user.role === "admin" && (req.query?.all === "1" || req.query?.all === "true");
+      const hosts = bridgeStore.listHostsForUser(req.user.id, {
+        isAdmin: req.user.role === "admin",
+        all: showAll,
+      });
+      res.json({
+        ok: true,
+        hosts,
+        offlineThresholdMs: HOST_OFFLINE_THRESHOLD_MS,
+        maxTmpTokenTtlMs: MAX_TMP_TOKEN_TTL_MS,
+        gatewayStats: bridgeGateway.getStats(),
+      });
+    } catch (err) {
+      sendBridgeError(res, err, 500, "UPSTREAM_BUSY");
+    }
+  });
+
+  sub.post("/hosts/bind", requireAuth, (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const bound = bridgeStore.registerOrBindHost({
+        ownerUserId: req.user.id,
+        hostId: body.hostId ?? body.host_id ?? "",
+        deviceName: body.deviceName ?? body.device_name ?? "",
+        osVersion: body.osVersion ?? body.os_version ?? "",
+        workspaceDir: body.workspaceDir ?? body.workspace_dir ?? "",
+        permissionMode: body.permissionMode ?? body.permission_mode ?? "workspace_standard",
+        accessScope: body.accessScope ?? body.access_scope ?? "owner_only",
+        transportMode: body.transportMode ?? body.transport_mode ?? "http_poll",
+      });
+      res.status(201).json({
+        ok: true,
+        host: bound.host,
+        hostSecret: bound.hostSecret,
+        hostSecretSalt: bound.hostSecretSalt,
+      });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.patch("/hosts/:hostId", requireAuth, (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const host = bridgeStore.updateHostConfig(
+        req.params.hostId,
+        req.user.id,
+        {
+          deviceName: body.deviceName ?? body.device_name,
+          osVersion: body.osVersion ?? body.os_version,
+          workspaceDir: body.workspaceDir ?? body.workspace_dir,
+          permissionMode: body.permissionMode ?? body.permission_mode,
+          accessScope: body.accessScope ?? body.access_scope,
+          paused: body.paused,
+          transportMode: body.transportMode ?? body.transport_mode,
+        },
+        { isAdmin: req.user.role === "admin" }
+      );
+      res.json({ ok: true, host });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.post("/hosts/:hostId/rotate-secret", requireAuth, (req, res) => {
+    try {
+      const rotated = bridgeStore.rotateHostSecret(req.params.hostId, req.user.id, {
+        isAdmin: req.user.role === "admin",
+      });
+      res.json({
+        ok: true,
+        host: rotated.host,
+        hostSecret: rotated.hostSecret,
+        hostSecretSalt: rotated.hostSecretSalt,
+      });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.delete("/hosts/:hostId", requireAuth, (req, res) => {
+    try {
+      const out = bridgeStore.deleteHost(req.params.hostId, req.user.id, {
+        isAdmin: req.user.role === "admin",
+      });
+      res.json(out);
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.get("/hosts/:hostId/tokens", requireAuth, (req, res) => {
+    try {
+      const tokens = bridgeStore.listTokensForHost(req.params.hostId, req.user.id, {
+        isAdmin: req.user.role === "admin",
+      });
+      res.json({ ok: true, tokens });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.post("/hosts/:hostId/tokens", requireAuth, (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const tokenType = String(body.tokenType ?? body.token_type ?? "tmp").trim().toLowerCase();
+      const ttlSeconds = body.ttlSeconds ?? body.ttl_seconds;
+      const ttlMs =
+        body.ttlMs !== undefined
+          ? Number(body.ttlMs)
+          : ttlSeconds !== undefined
+            ? Number(ttlSeconds) * 1000
+            : DEFAULT_TMP_TOKEN_TTL_MS;
+      const created = bridgeStore.createAccessToken({
+        hostId: req.params.hostId,
+        ownerUserId: req.user.id,
+        tokenType,
+        label: body.label ?? "",
+        ttlMs,
+        expiresAt: body.expiresAt ?? body.expires_at ?? null,
+        permissionModeOverride: body.permissionModeOverride ?? body.permission_mode_override ?? null,
+        accessScopeOverride: body.accessScopeOverride ?? body.access_scope_override ?? null,
+        isAdmin: req.user.role === "admin",
+      });
+      const sessionId = String(body.bridgeSessionId ?? body.sessionId ?? "").trim() || `br_${crypto.randomBytes(6).toString("hex")}`;
+      const effectivePerm = created.token.permissionModeOverride || created.host.permissionMode;
+      const initPrompt = renderLocalBridgeInitPrompt({
+        deviceName: created.host.deviceName,
+        hostId: created.host.hostId,
+        bridgeSessionId: sessionId,
+        bridgeToken: created.plaintextToken,
+        tokenType: created.token.tokenType,
+        tokenExpiresAt: created.token.expiresAt,
+        transportMode: created.host.transportMode,
+        osVersion: created.host.osVersion || "Windows 11",
+        permissionMode: effectivePerm,
+        workspaceDir: created.host.workspaceDir,
+      });
+
+      res.status(201).json({
+        ok: true,
+        token: created.token,
+        plaintextToken: created.plaintextToken, // ONE-TIME display only!
+        bridgeSessionId: sessionId,
+        initPrompt,
+        oneTimeNotice:
+          tokenType === "perm"
+            ? "关闭后无法再次查看明文或重新生成含此令牌的提示词，如需更换请删除重建"
+            : "临时访问令牌已生成，到期后自动失效",
+      });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.post("/hosts/:hostId/quick-prompt", requireAuth, (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const ttlMs = body.ttlMs !== undefined ? Number(body.ttlMs) : DEFAULT_TMP_TOKEN_TTL_MS;
+      const created = bridgeStore.createAccessToken({
+        hostId: req.params.hostId,
+        ownerUserId: req.user.id,
+        tokenType: "tmp",
+        label: String(body.label || "一键连接临时令牌").slice(0, 80),
+        ttlMs,
+        isAdmin: req.user.role === "admin",
+      });
+      const sessionId = String(body.bridgeSessionId ?? body.sessionId ?? "").trim() || `br_${crypto.randomBytes(6).toString("hex")}`;
+      const initPrompt = renderLocalBridgeInitPrompt({
+        deviceName: created.host.deviceName,
+        hostId: created.host.hostId,
+        bridgeSessionId: sessionId,
+        bridgeToken: created.plaintextToken,
+        tokenType: "tmp",
+        tokenExpiresAt: created.token.expiresAt,
+        transportMode: created.host.transportMode,
+        osVersion: created.host.osVersion || "Windows 11",
+        permissionMode: created.host.permissionMode,
+        workspaceDir: created.host.workspaceDir,
+      });
+      res.status(201).json({
+        ok: true,
+        token: created.token,
+        plaintextToken: created.plaintextToken,
+        bridgeSessionId: sessionId,
+        initPrompt,
+      });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.delete("/tokens/:tokenId", requireAuth, (req, res) => {
+    try {
+      const hardDelete = req.query?.hard === "1" || req.query?.hard === "true";
+      const out = bridgeStore.revokeToken(req.params.tokenId, req.user.id, {
+        isAdmin: req.user.role === "admin",
+        hardDelete,
+      });
+      res.json(out);
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.get("/hosts/:hostId/audit", requireAuth, (req, res) => {
+    try {
+      const logs = bridgeStore.listAuditLogs(req.params.hostId, req.user.id, {
+        limit: Number(req.query?.limit || 50),
+        isAdmin: req.user.role === "admin",
+      });
+      res.json({ ok: true, logs });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  sub.post("/hosts/:hostId/dispatch", requireAuth, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const host = bridgeStore.getHostById(req.params.hostId);
+      if (!host) {
+        return res.status(404).json({ ok: false, code: "NOT_FOUND", error: "桥接主机不存在" });
+      }
+      if (req.user.role !== "admin" && host.ownerUserId !== req.user.id && host.accessScope !== "any_caller") {
+        return res.status(403).json({ ok: false, code: "FORBIDDEN", error: "当前账号无权操作该主机" });
+      }
+      const result = await bridgeGateway.dispatchCall({
+        hostId: host.hostId,
+        callerUserId: req.user.id,
+        localConvId: String(body.localConvId || ""),
+        callId: String(body.callId || ""),
+        action: String(body.action || "ping"),
+        args: body.args && typeof body.args === "object" ? body.args : {},
+        timeoutMs: body.timeoutMs ? Number(body.timeoutMs) : undefined,
+      });
+      res.json({ ok: true, result });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  router.use("/api/bridge", sub);
+  return router;
+}

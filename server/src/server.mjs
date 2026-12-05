@@ -17,6 +17,10 @@ import { slotPool } from "./slot-pool.mjs";
 import { SlotLoginManager } from "./slot-login-wizard.mjs";
 import { createWorkspaceRouter } from "./workspace-routes.mjs";
 import { createAdminRouter } from "./admin-routes.mjs";
+import { createBridgeStore } from "./bridge-store.mjs";
+import { createBridgeGateway } from "./bridge-gateway.mjs";
+import { createBridgeRouter } from "./bridge-routes.mjs";
+import { createConversationMigrationManager } from "./conversation-migration.mjs";
 import {
   CLUSTER_KEY_HEADER,
   CLUSTER_SLOT_ID_HEADER,
@@ -363,12 +367,33 @@ export function createServerRuntime({
         normalizeProxyUrl(slotRow?.proxy_override || getCfg("default_proxy", DEFAULT_LOCAL_PROXY_URL)),
     });
 
+  // --- Single-Master Local Bridge Gateway & Multi-Slot Seamless Migration Engine ---
+  const bridgeStore = createBridgeStore(dbInstance);
+  const bridgeGateway = createBridgeGateway({
+    bridgeStore,
+    nodeType: resolvedNodeType,
+  });
+  const migrationManager = createConversationMigrationManager({
+    dbHandle: dbInstance,
+    bridgeStore,
+    bridgeGateway,
+  });
+  const bridgeRouter = createBridgeRouter({
+    bridgeStore,
+    bridgeGateway,
+    requireAuth,
+    nodeType: resolvedNodeType,
+  });
+
   const workspaceRouter = createWorkspaceRouter({
     db: dbInstance,
     slotPool: slotPoolInstance,
     requireAuth: workspaceRequireAuth,
     mediaStreamRelay,
     uploadStreamRelay,
+    bridgeStore,
+    bridgeGateway,
+    migrationManager,
     sseHeartbeatIntervalMs: 4_000,
     ...(workspaceRouterOverrides || {}),
   });
@@ -378,6 +403,8 @@ export function createServerRuntime({
     slotPool: slotPoolInstance,
     loginManager: slotLoginManager,
     clusterManager,
+    bridgeStore,
+    bridgeGateway,
     nodeType: resolvedNodeType,
     requireAuth,
     requireAdmin,
@@ -410,6 +437,7 @@ export function createServerRuntime({
       !req.path.startsWith("/api/gemini/upload/") &&
       !req.path.startsWith("/api/cluster/v1/") &&
       !req.path.startsWith("/api/admin/cluster/nodes/") &&
+      !req.path.startsWith("/api/bridge/poll") &&
       !req.path.includes("/stream") &&
       !req.path.includes("/generated-file")
     ) {
@@ -540,6 +568,7 @@ export function createServerRuntime({
   //      and retires legacy /api/relay/* endpoints with 404 NOT_FOUND.
   //    - adminRouter mounts sendBeacon-compatible POST /api/admin/slots/:id/login/stop BEFORE its 2mb JSON parser
   //      and retires legacy admin relay & plaintext config endpoints with 404 NOT_FOUND.
+  app.use(bridgeRouter);
   app.use(workspaceRouter);
   app.use(adminRouter);
 
@@ -802,12 +831,16 @@ export function createServerRuntime({
   function stopBackgroundTimers() {
     clearInterval(cleanupTimer);
     clusterManager.stopBackgroundSync();
+    bridgeGateway.dispose();
   }
 
   return {
     app,
     nodeType: resolvedNodeType,
     clusterManager,
+    bridgeStore,
+    bridgeGateway,
+    migrationManager,
     slotPool: slotPoolInstance,
     slotLoginManager,
     mediaStreamRelay,
@@ -849,6 +882,18 @@ export async function boot({
   // Keep-alive longer than reverse proxy / tunnel idle pools to prevent premature socket close 502s
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
+
+  // Optional WSS reverse channel for Windows Local Bridge EXE (auto-falls back to HTTP Long-Polling if blocked)
+  server.on("upgrade", (req, socket) => {
+    try {
+      const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+      if (pathname === "/api/bridge/ws") {
+        runtime.bridgeGateway.handleWebSocketUpgrade(req, socket);
+        return;
+      }
+    } catch {}
+    socket.destroy();
+  });
 
   const addr = server.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : port;

@@ -172,6 +172,162 @@ db.exec(`
   }
 }
 
+export function ensureBridgeAndMigrationSchema(targetDb) {
+  if (!targetDb || typeof targetDb.exec !== "function") return;
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS bridge_hosts (
+      host_id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL,
+      device_name TEXT NOT NULL DEFAULT '',
+      os_version TEXT NOT NULL DEFAULT '',
+      workspace_dir TEXT NOT NULL DEFAULT '',
+      permission_mode TEXT NOT NULL DEFAULT 'workspace_standard'
+        CHECK (permission_mode IN ('read_only', 'workspace_standard', 'full_unrestricted')),
+      access_scope TEXT NOT NULL DEFAULT 'owner_only'
+        CHECK (access_scope IN ('owner_only', 'any_caller')),
+      paused INTEGER NOT NULL DEFAULT 0,
+      host_secret_salt TEXT NOT NULL,
+      host_secret_hash TEXT NOT NULL,
+      secret_version INTEGER NOT NULL DEFAULT 1,
+      transport_mode TEXT NOT NULL DEFAULT 'http_poll'
+        CHECK (transport_mode IN ('http_poll', 'sse', 'wss')),
+      status TEXT NOT NULL DEFAULT 'offline'
+        CHECK (status IN ('online', 'offline')),
+      last_seen_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_bridge_hosts_owner
+      ON bridge_hosts(owner_user_id, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS bridge_tokens (
+      token_id TEXT PRIMARY KEY,
+      host_id TEXT NOT NULL REFERENCES bridge_hosts(host_id) ON DELETE CASCADE,
+      owner_user_id TEXT NOT NULL,
+      token_type TEXT NOT NULL CHECK (token_type IN ('tmp', 'perm')),
+      label TEXT NOT NULL DEFAULT '',
+      token_prefix TEXT NOT NULL,
+      token_mask TEXT NOT NULL,
+      token_salt TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      permission_mode_override TEXT DEFAULT NULL
+        CHECK (permission_mode_override IS NULL OR permission_mode_override IN ('read_only', 'workspace_standard', 'full_unrestricted')),
+      access_scope_override TEXT DEFAULT NULL
+        CHECK (access_scope_override IS NULL OR access_scope_override IN ('owner_only', 'any_caller')),
+      expires_at INTEGER DEFAULT NULL,
+      revoked_at INTEGER DEFAULT NULL,
+      last_used_at INTEGER DEFAULT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_bridge_tokens_host
+      ON bridge_tokens(host_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_bridge_tokens_hash
+      ON bridge_tokens(token_hash);
+
+    CREATE TABLE IF NOT EXISTS bridge_call_nonces (
+      host_id TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      PRIMARY KEY (host_id, nonce)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_bridge_nonces_exp
+      ON bridge_call_nonces(expires_at);
+
+    CREATE TABLE IF NOT EXISTS bridge_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      call_id TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      token_id TEXT NOT NULL DEFAULT '',
+      caller_user_id TEXT NOT NULL DEFAULT '',
+      local_conv_id TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      status TEXT NOT NULL,
+      exit_code INTEGER DEFAULT NULL,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_bridge_audit_host_time
+      ON bridge_audit_logs(host_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS logical_conversations (
+      local_conv_id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '新对话',
+      active_slot_id TEXT NOT NULL DEFAULT '',
+      active_slot_name TEXT NOT NULL DEFAULT '',
+      upstream_conv_id TEXT NOT NULL DEFAULT '',
+      migration_gen INTEGER NOT NULL DEFAULT 0,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      mode TEXT NOT NULL DEFAULT 'chat',
+      model TEXT NOT NULL DEFAULT '',
+      active_bridge_host_id TEXT NOT NULL DEFAULT '',
+      active_bridge_token_id TEXT NOT NULL DEFAULT '',
+      active_bridge_session_id TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_logical_conv_owner
+      ON logical_conversations(owner_user_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_logical_conv_upstream
+      ON logical_conversations(active_slot_id, upstream_conv_id);
+
+    CREATE TABLE IF NOT EXISTS conversation_turns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      local_conv_id TEXT NOT NULL,
+      turn_index INTEGER NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'bridge_result')),
+      markdown TEXT NOT NULL DEFAULT '',
+      thinking_json TEXT NOT NULL DEFAULT '{}',
+      attachments_meta_json TEXT NOT NULL DEFAULT '[]',
+      extra_json TEXT NOT NULL DEFAULT '{}',
+      is_migration_injection INTEGER NOT NULL DEFAULT 0,
+      source_slot_id TEXT NOT NULL DEFAULT '',
+      source_upstream_cid TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE (local_conv_id, turn_index, is_migration_injection)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_conv_turns_clean
+      ON conversation_turns(local_conv_id, is_migration_injection, turn_index ASC);
+
+    CREATE TABLE IF NOT EXISTS slot_migration_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      local_conv_id TEXT NOT NULL,
+      migration_gen INTEGER NOT NULL,
+      from_slot_id TEXT NOT NULL,
+      from_slot_name TEXT NOT NULL DEFAULT '',
+      from_upstream_cid TEXT NOT NULL,
+      to_slot_id TEXT NOT NULL,
+      to_slot_name TEXT NOT NULL DEFAULT '',
+      to_upstream_cid TEXT NOT NULL,
+      packed_bytes INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'committed'
+        CHECK (status IN ('committed', 'rolled_back')),
+      reason TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_slot_mig_conv
+      ON slot_migration_history(local_conv_id, migration_gen ASC);
+  `);
+
+  try {
+    const ucCols = new Set(targetDb.prepare("PRAGMA table_info(user_conversations)").all().map((c) => c.name));
+    if (ucCols.size > 0 && !ucCols.has("local_conv_id")) {
+      targetDb.exec("ALTER TABLE user_conversations ADD COLUMN local_conv_id TEXT NOT NULL DEFAULT '';");
+    }
+  } catch {}
+}
+
+ensureBridgeAndMigrationSchema(db);
+
 export function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
   const hash = crypto.scryptSync(String(password), salt, 32).toString("hex");

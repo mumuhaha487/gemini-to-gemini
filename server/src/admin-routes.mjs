@@ -308,6 +308,8 @@ export function createAdminRouter({
   slotPool = null,
   loginManager = null,
   clusterManager = null,
+  bridgeStore = null,
+  bridgeGateway = null,
   nodeType = "master",
   requireAuth = null,
   requireAdmin = null,
@@ -628,6 +630,19 @@ export function createAdminRouter({
         }
       }
 
+      let bridgeSummary = { hostsCount: 0, onlineHostsCount: 0 };
+      if (resolvedNodeType === "master" && bridgeStore) {
+        try {
+          bridgeStore.sweepOfflineHosts();
+          const allHosts = bridgeStore.listHostsForUser(req.user.id, { isAdmin: true, all: true });
+          bridgeSummary = {
+            hostsCount: allHosts.length,
+            onlineHostsCount: allHosts.filter((h) => h.online).length,
+            gatewayStats: bridgeGateway?.getStats?.() || null,
+          };
+        } catch {}
+      }
+
       res.json({
         ok: true,
         service: SERVICE_NAME,
@@ -636,6 +651,7 @@ export function createAdminRouter({
         isMaster: resolvedNodeType === "master",
         storagePolicy: STORAGE_POLICY,
         relayMode: RELAY_MODE_LOCAL_10808,
+        bridge: bridgeSummary,
         proxy: {
           url: maskProxyUrl(defaultProxy),
           config: parseProxyFields(defaultProxy),

@@ -1,0 +1,220 @@
+:root {
+  --surface: #faf9f9;
+  --surface-bright: #ffffff;
+  --surface-low: #f5f5f5;
+  --surface-container: #efefef;
+  --on-surface: #1f1f1f;
+  --on-surface-strong: #000000;
+  --on-surface-muted: #5f6368;
+  --outline: rgba(0, 0, 0, 0.1);
+  --green: #188038;
+  --amber: #e37400;
+  --red: #d93025;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--surface);
+  color: var(--on-surface);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  overflow: hidden;
+}
+
+.topbar {
+  height: 44px;
+  padding: 0 14px;
+  background: var(--surface-bright);
+  border-bottom: 1px solid var(--outline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.topbar-left, .topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--on-surface-strong);
+}
+
+.server-label {
+  font-size: 12px;
+  color: var(--on-surface-muted);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-pill {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 10px;
+  border-radius: 9999px;
+  background: var(--surface-container);
+  color: var(--on-surface-muted);
+}
+
+.status-pill.is-online { color: var(--green); }
+.status-pill.is-paused { color: var(--amber); }
+
+.pill-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline);
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.pill-btn:hover { background: var(--surface-container); }
+
+.pill-btn--primary {
+  background: var(--on-surface);
+  border-color: var(--on-surface);
+  color: var(--surface-bright);
+}
+
+.pill-btn--primary:hover {
+  background: var(--on-surface);
+  opacity: 0.88;
+}
+
+.drawer-overlay {
+  position: fixed;
+  top: 44px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  overflow-y: auto;
+  background: var(--surface);
+  padding: 24px;
+}
+
+.drawer-overlay.is-hidden {
+  display: none;
+}
+
+.settings-shell {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.settings-hdr {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.settings-hdr h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--on-surface-strong);
+}
+
+.sub, .hint {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+}
+
+.card {
+  background: var(--surface-bright);
+  border: 1px solid var(--outline);
+  border-radius: 18px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.card h2 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--on-surface-strong);
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--on-surface-muted);
+}
+
+.field-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.text-input, .text-area {
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--outline);
+  background: var(--surface);
+  color: var(--on-surface);
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+}
+
+.text-input:focus, .text-area:focus {
+  border-color: var(--on-surface);
+}
+
+.action-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.feedback-msg {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+}
+
+.feedback-msg.is-ok { color: var(--green); }
+.feedback-msg.is-err { color: var(--red); }
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--on-surface-muted);
+}
+
+.log-item {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface-low);
+}

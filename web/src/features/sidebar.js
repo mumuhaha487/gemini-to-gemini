@@ -1532,6 +1532,7 @@ export function createSidebar(options = {}) {
       const currentTheme = currentState.themeMode;
 
       const quickNavSpecs = [
+        { key: "bridge", label: "本地桥接与令牌", icon: Icons.monitor },
         ...(isAdminRole(currentState.user)
           ? [{ key: "admin", label: UI_COPY.nav.adminConsole, icon: Icons.shield }]
           : []),

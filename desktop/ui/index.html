@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gemini Desktop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand">Gemini Desktop</span>
+      <span id="status-pill" class="status-pill is-offline">未连接本机桥接</span>
+      <span id="server-label" class="server-label"></span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-pause" class="pill-btn" type="button">暂停接入</button>
+      <button id="btn-web-bridge" class="pill-btn" type="button">令牌管理</button>
+      <button id="btn-settings" class="pill-btn pill-btn--primary" type="button">本机桥接设置</button>
+    </div>
+  </header>
+
+  <main id="drawer-overlay" class="drawer-overlay">
+    <div class="settings-shell">
+      <div class="settings-hdr">
+        <div>
+          <h1>Gemini Desktop · Windows 本机桥接配置</h1>
+          <p class="sub">直连您的公网部署地址（复用常规登录）· 主机根密钥通过 Windows DPAPI 加密落盘 · 最小化到托盘后持续后台守护</p>
+        </div>
+        <button id="btn-close-drawer" class="pill-btn" type="button">进入工作台</button>
+      </div>
+
+      <section class="card">
+        <h2>1. 公网服务器地址（可随时切换）</h2>
+        <div class="field-row">
+          <input id="inp-server-url" class="text-input" type="url" placeholder="例如 https://gemini.example.com" />
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>2. 本机桥接绑定（Windows DPAPI 加密存储）</h2>
+        <p class="hint">在网页端「设置 → 本地桥接与令牌 → 绑定本机」生成后，可直接粘贴完整绑定配置 JSON 或分别填入：</p>
+        <div class="field-row">
+          <textarea id="inp-import-json" class="text-area" rows="3" placeholder='可选：直接粘贴网页端「复制完整绑定配置 JSON」，自动填充下方字段'></textarea>
+          <button id="btn-parse-json" class="pill-btn" type="button">解析填充</button>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Host ID</span>
+            <input id="inp-host-id" class="text-input" type="text" placeholder="host_..." />
+          </label>
+          <label class="field">
+            <span>设备名称</span>
+            <input id="inp-device-name" class="text-input" type="text" placeholder="Windows-PC" />
+          </label>
+          <label class="field">
+            <span>Host Secret（留空保持已加密密钥）</span>
+            <input id="inp-host-secret" class="text-input" type="password" placeholder="保存后即刻调用 DPAPI 加密" />
+          </label>
+          <label class="field">
+            <span>Secret Salt（用于双向 HMAC 验签）</span>
+            <input id="inp-host-salt" class="text-input" type="text" placeholder="32 位十六进制盐值" />
+          </label>
+        </div>
+        <label class="field">
+          <span>默认授权工作目录</span>
+          <input id="inp-workspace-dir" class="text-input" type="text" placeholder="例如 D:\project\gemini" />
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>本机执行权限档位</span>
+            <select id="sel-permission-mode" class="text-input">
+              <option value="read_only">仅只读（read_only）</option>
+              <option value="workspace_standard">工作区标准（workspace_standard）</option>
+              <option value="full_unrestricted">全权限免审批（full_unrestricted）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>传输通道</span>
+            <select id="sel-transport-mode" class="text-input">
+              <option value="http_poll">HTTP 长轮询（默认 · 100% 穿透代理/CDN）</option>
+              <option value="wss">WSS 反向隧道（不通时自动回退 HTTP 长轮询）</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="action-bar">
+          <button id="btn-save" class="pill-btn pill-btn--primary" type="button">保存并加密应用</button>
+          <button id="btn-test-hb" class="pill-btn" type="button">测试连通性</button>
+          <span id="feedback-msg" class="feedback-msg"></span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>3. 最近本机桥接执行日志（幂等缓存：<span id="cache-count">0</span>/100）</h2>
+        <div id="log-list" class="log-list">暂无执行记录</div>
+      </section>
+    </div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

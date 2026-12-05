@@ -1,0 +1,417 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { ensureBridgeAndMigrationSchema } from "../src/db.mjs";
+import { createBridgeStore } from "../src/bridge-store.mjs";
+import { createBridgeGateway } from "../src/bridge-gateway.mjs";
+import { createConversationMigrationManager, MAX_MIGRATION_CONTEXT_BYTES } from "../src/conversation-migration.mjs";
+
+function createTestDbWithSlots() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS gemini_slots (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1
+    );
+  `);
+  db.prepare("INSERT INTO gemini_slots(id, name, enabled) VALUES (?, ?, 1)").run("slot_a", "槽位 A");
+  db.prepare("INSERT INTO gemini_slots(id, name, enabled) VALUES (?, ?, 1)").run("slot_b", "槽位 B");
+  db.prepare("INSERT INTO gemini_slots(id, name, enabled) VALUES (?, ?, 1)").run("slot_c", "槽位 C");
+  ensureBridgeAndMigrationSchema(db);
+  return db;
+}
+
+test("multi-hop lazy migration A(#1) -> B(#11, 3 turns) -> C(#23) -> back to A(#35 fresh!), clean timeline, <=20KB flat pack, active-only bridge anchor", async () => {
+  const db = createTestDbWithSlots();
+  const bridgeStore = createBridgeStore(db);
+  const bridgeGateway = createBridgeGateway({ bridgeStore, nodeType: "master" });
+  const mgr = createConversationMigrationManager({ dbHandle: db, bridgeStore, bridgeGateway });
+
+  try {
+    // Bind host & active token for bridge anchor check
+    const bound = bridgeStore.registerOrBindHost({
+      ownerUserId: "u1",
+      deviceName: "WIN-MIG-PC",
+      workspaceDir: "D:\\work\\repo",
+      permissionMode: "full_unrestricted",
+    });
+    bridgeStore.touchHostHeartbeat(bound.host.hostId);
+    const activeTok = bridgeStore.createAccessToken({
+      hostId: bound.host.hostId,
+      ownerUserId: "u1",
+      tokenType: "perm",
+    });
+
+    // --- Hop 0: Slot A creates conversation #1 ---
+    const sendLog = [];
+    const hop0 = await mgr.executeLazyMigrationOrSend({
+      localConvId: "1",
+      ownerUserId: "u1",
+      targetSlotId: "slot_a",
+      latestUserMessage: "请帮我检查 D:\\work\\repo 的构建脚本",
+      sendOnSlotFn: async (req) => {
+        sendLog.push(req);
+        return { upstreamConvId: "1", assistantMarkdown: "好的，我先检查项目结构。" };
+      },
+    });
+    assert.equal(hop0.migrated, false);
+    assert.equal(hop0.localConvId, "1");
+    assert.equal(hop0.upstreamConvId, "1");
+
+    // Record active bridge handshake & an attachment turn on Slot A
+    mgr.recordActiveBridgeHandshake("1", {
+      hostId: bound.host.hostId,
+      tokenId: activeTok.token.tokenId,
+      sessionId: "sess_win_1",
+    });
+    mgr.appendCleanTurn("1", {
+      role: "user",
+      markdown: "我上传了设计截图，请参考。",
+      attachmentsMeta: [{ name: "design.png", mimeType: "image/png" }],
+      sourceSlotId: "slot_a",
+      sourceUpstreamCid: "1",
+    });
+    mgr.appendCleanTurn("1", {
+      role: "assistant",
+      markdown: "已记录设计截图要点。",
+      sourceSlotId: "slot_a",
+      sourceUpstreamCid: "1",
+    });
+
+    // --- Hop 1: User reassigned to Slot B -> Lazy migration (#1 -> #11) + 2 more turns on Slot B ---
+    const hop1 = await mgr.executeLazyMigrationOrSend({
+      localConvId: "1",
+      ownerUserId: "u1",
+      targetSlotId: "slot_b",
+      latestUserMessage: "继续第 1 步，生成测试报告",
+      sendOnSlotFn: async (req) => {
+        sendLog.push(req);
+        assert.equal(req.slotId, "slot_b");
+        assert.equal(req.upstreamConvId, "", "migration MUST create fresh upstream conv");
+        assert.equal(req.isMigrationInjection, true);
+        assert.ok(req.prompt.includes("[SLOT_MIGRATION_CONTEXT]"));
+        assert.ok(req.prompt.includes("WIN-MIG-PC"), "active bridge anchor MUST be preserved");
+        assert.ok(Buffer.byteLength(req.prompt, "utf8") <= MAX_MIGRATION_CONTEXT_BYTES);
+        return { upstreamConvId: "11", assistantMarkdown: "已在槽位 B 生成第一份报告。" };
+      },
+    });
+    assert.equal(hop1.migrated, true);
+    assert.equal(hop1.localConvId, "1");
+    assert.equal(hop1.upstreamConvId, "11");
+    assert.equal(hop1.migrationGen, 1);
+    assert.equal(hop1.bridgeAnchorIncluded, true);
+    assert.equal(hop1.routeMeta.badgeLabel, "槽位 B · 官网 ID: 11（已接续 1 次）");
+
+    // 2 more normal turns on Slot B (total 3 turns on Slot B)
+    for (let i = 2; i <= 3; i += 1) {
+      const turnRes = await mgr.executeLazyMigrationOrSend({
+        localConvId: "1",
+        ownerUserId: "u1",
+        targetSlotId: "slot_b",
+        latestUserMessage: `槽位 B 第 ${i} 轮追问`,
+        sendOnSlotFn: async (req) => {
+          sendLog.push(req);
+          assert.equal(req.upstreamConvId, "11");
+          assert.equal(req.isMigrationInjection, false);
+          return { upstreamConvId: "11", assistantMarkdown: `槽位 B 第 ${i} 轮答复` };
+        },
+      });
+      assert.equal(turnRes.migrated, false);
+    }
+
+    // --- Hop 2: Switch to Slot C -> Lazy migration (#11 -> #23) ---
+    // Also revoke the bridge token BEFORE migrating to C -> revoked token MUST NOT be resurrected!
+    bridgeStore.revokeToken(activeTok.token.tokenId, "u1");
+
+    const hop2 = await mgr.executeLazyMigrationOrSend({
+      localConvId: "1",
+      ownerUserId: "u1",
+      targetSlotId: "slot_c",
+      latestUserMessage: "继续在槽位 C 推进",
+      sendOnSlotFn: async (req) => {
+        sendLog.push(req);
+        assert.equal(req.slotId, "slot_c");
+        assert.equal(req.upstreamConvId, "");
+        assert.equal(req.prompt.includes("WIN-MIG-PC"), false, "revoked bridge token MUST NOT be resurrected into new slot");
+        assert.ok(Buffer.byteLength(req.prompt, "utf8") <= MAX_MIGRATION_CONTEXT_BYTES);
+        return { upstreamConvId: "23", assistantMarkdown: "槽位 C 已接续。" };
+      },
+    });
+    assert.equal(hop2.migrated, true);
+    assert.equal(hop2.upstreamConvId, "23");
+    assert.equal(hop2.migrationGen, 2);
+    assert.equal(hop2.bridgeAnchorIncluded, false);
+
+    // --- Hop 3: Switch BACK to Slot A -> MUST create BRAND-NEW upstream #35 (NEVER reuse stale #1!) ---
+    const hop3 = await mgr.executeLazyMigrationOrSend({
+      localConvId: "1",
+      ownerUserId: "u1",
+      targetSlotId: "slot_a",
+      latestUserMessage: "切回槽位 A 继续",
+      sendOnSlotFn: async (req) => {
+        sendLog.push(req);
+        assert.equal(req.slotId, "slot_a");
+        assert.equal(req.upstreamConvId, "", "switching back to A MUST create brand-new upstream conversation, never reuse #1");
+        assert.equal(req.isMigrationInjection, true);
+        assert.ok(req.prompt.includes("历史云端附件：design.png") || req.prompt.includes("槽位 C 已接续"));
+        // Verify ZERO nested [SLOT_MIGRATION_CONTEXT] inside the flat packed prompt!
+        const matches = req.prompt.match(/\[SLOT_MIGRATION_CONTEXT\]/g) || [];
+        assert.equal(matches.length, 1, "flat packer must NEVER nest previous migration injections");
+        assert.ok(Buffer.byteLength(req.prompt, "utf8") <= MAX_MIGRATION_CONTEXT_BYTES);
+        return { upstreamConvId: "35", assistantMarkdown: "已在槽位 A 新建 #35 并完整接续！" };
+      },
+    });
+    assert.equal(hop3.migrated, true);
+    assert.equal(hop3.localConvId, "1");
+    assert.equal(hop3.upstreamConvId, "35");
+    assert.equal(hop3.migrationGen, 3);
+    assert.equal(hop3.routeMeta.badgeLabel, "槽位 A · 官网 ID: 35（已接续 3 次）");
+    assert.equal(hop3.routeMeta.chainText, "槽位 A:#1 → 槽位 B:#11 → 槽位 C:#23 → 槽位 A:#35");
+    assert.equal(hop3.routeMeta.migrationChain.length, 4);
+
+    // Clean timeline Single Source of Truth has ZERO migration injections!
+    const clean = mgr.getCleanTimeline("1");
+    assert.ok(clean.length >= 10);
+    for (const t of clean) {
+      assert.equal(t.isMigrationInjection, false);
+      assert.equal(t.markdown.includes("[SLOT_MIGRATION_CONTEXT]"), false);
+    }
+
+    // Attempt to directly append a migration injection is blocked by hard rule
+    assert.equal(mgr.appendCleanTurn("1", { role: "user", markdown: "[SLOT_MIGRATION_CONTEXT]\nhack" }), null);
+  } finally {
+    bridgeGateway.dispose();
+  }
+});
+
+test("flat packer enforces strict <=20KB ceiling even with 50KB history + cloud attachment placeholders", () => {
+  const db = createTestDbWithSlots();
+  const mgr = createConversationMigrationManager({ dbHandle: db });
+
+  mgr.ensureLogicalConversation({
+    localConvId: "big_1",
+    ownerUserId: "u1",
+    activeSlotId: "slot_a",
+    upstreamConvId: "big_1",
+  });
+
+  // Insert 16 huge turns (~50KB total) including code fences and cloud attachments
+  for (let i = 0; i < 8; i += 1) {
+    mgr.appendCleanTurn("big_1", {
+      role: "user",
+      markdown: `问题 ${i}: ` + "测试内容".repeat(400) + "\n```js\n" + "console.log('x');\n".repeat(120) + "```",
+      attachmentsMeta: i === 0 ? [{ name: "spec.pdf", mimeType: "application/pdf" }] : [],
+    });
+    mgr.appendCleanTurn("big_1", {
+      role: "assistant",
+      markdown: `回复 ${i}: ` + "详细分析结论".repeat(450),
+    });
+  }
+
+  const packed = mgr.packFlatMigrationContext("big_1", "请根据以上所有内容给出最终结论");
+  assert.ok(packed.bytes <= MAX_MIGRATION_CONTEXT_BYTES, `expected <= 20480 bytes, got ${packed.bytes}`);
+  assert.ok(packed.text.includes("历史云端附件：spec.pdf"));
+  assert.ok(packed.text.includes("请根据以上所有内容给出最终结论"));
+});
+
+test("concurrent double-click mutex creates ONLY ONE upstream conversation on new slot", async () => {
+  const db = createTestDbWithSlots();
+  const mgr = createConversationMigrationManager({ dbHandle: db });
+
+  mgr.ensureLogicalConversation({
+    localConvId: "race_1",
+    ownerUserId: "u1",
+    activeSlotId: "slot_a",
+    upstreamConvId: "race_1",
+  });
+  mgr.appendCleanTurn("race_1", { role: "user", markdown: "hello" });
+  mgr.appendCleanTurn("race_1", { role: "assistant", markdown: "hi" });
+
+  let newConvCreations = 0;
+  const sendOnSlotFn = async (req) => {
+    await new Promise((r) => setTimeout(r, 40));
+    if (!req.upstreamConvId) {
+      newConvCreations += 1;
+      return { upstreamConvId: `b_fresh_${newConvCreations}`, assistantMarkdown: "migrated!" };
+    }
+    return { upstreamConvId: req.upstreamConvId, assistantMarkdown: "continued!" };
+  };
+
+  const [r1, r2] = await Promise.all([
+    mgr.executeLazyMigrationOrSend({
+      localConvId: "race_1",
+      ownerUserId: "u1",
+      targetSlotId: "slot_b",
+      latestUserMessage: "msg 1",
+      sendOnSlotFn,
+    }),
+    mgr.executeLazyMigrationOrSend({
+      localConvId: "race_1",
+      ownerUserId: "u1",
+      targetSlotId: "slot_b",
+      latestUserMessage: "msg 2",
+      sendOnSlotFn,
+    }),
+  ]);
+
+  assert.equal(newConvCreations, 1, "per-conversation mutex MUST prevent duplicate upstream chats on double-click");
+  assert.equal(r1.migrated, true);
+  assert.equal(r2.migrated, false);
+  assert.equal(r1.upstreamConvId, "b_fresh_1");
+  assert.equal(r2.upstreamConvId, "b_fresh_1");
+});
+
+test("two-phase atomic rollback on failure + failover + edit/regenerate/delete/temp-chat timeline sync", async () => {
+  const db = createTestDbWithSlots();
+  const mgr = createConversationMigrationManager({ dbHandle: db });
+
+  mgr.ensureLogicalConversation({
+    localConvId: "tx_1",
+    ownerUserId: "u1",
+    activeSlotId: "slot_a",
+    upstreamConvId: "tx_1",
+  });
+  mgr.appendCleanTurn("tx_1", { role: "user", markdown: "初始问题" });
+  mgr.appendCleanTurn("tx_1", { role: "assistant", markdown: "初始回答" });
+
+  // 1. New slot throws 429 with no fallback -> complete rollback, zero DB pollution
+  await assert.rejects(
+    () =>
+      mgr.executeLazyMigrationOrSend({
+        localConvId: "tx_1",
+        ownerUserId: "u1",
+        targetSlotId: "slot_b",
+        latestUserMessage: "会失败的消息",
+        sendOnSlotFn: async () => {
+          throw new Error("HTTP 429 rate limited");
+        },
+      }),
+    /429/
+  );
+  const afterRollback = mgr.getLogicalConversation("tx_1");
+  assert.equal(afterRollback.activeSlotId, "slot_a");
+  assert.equal(afterRollback.upstreamConvId, "tx_1");
+  assert.equal(afterRollback.migrationGen, 0);
+  assert.equal(mgr.getCleanTimeline("tx_1").length, 2, "rolled back turn MUST NOT pollute clean timeline");
+
+  // 2. Failover from failing slot_b to healthy fallback slot_c succeeds atomically!
+  const failoverRes = await mgr.executeLazyMigrationOrSend({
+    localConvId: "tx_1",
+    ownerUserId: "u1",
+    targetSlotId: "slot_b",
+    fallbackSlots: [{ slotId: "slot_c", slotName: "槽位 C" }],
+    latestUserMessage: "故障转移消息",
+    sendOnSlotFn: async (req) => {
+      if (req.slotId === "slot_b") throw new Error("slot_b timeout");
+      return { upstreamConvId: "failover_99", assistantMarkdown: "槽位 C 容灾接管成功" };
+    },
+  });
+  assert.equal(failoverRes.migrated, true);
+  assert.equal(failoverRes.toSlotId, "slot_c");
+  assert.equal(failoverRes.upstreamConvId, "failover_99");
+  assert.equal(mgr.getCleanTimeline("tx_1").length, 4);
+
+  // 3. Edit & Resend at turnIndex 2 truncates turns >= 2 cleanly
+  const afterEdit = mgr.syncEditAndResendTimeline("tx_1", 2, {
+    newUserMarkdown: "修改后的第2轮提问",
+    newAssistantMarkdown: "修改后的第2轮回答",
+    sourceSlotId: "slot_c",
+    sourceUpstreamCid: "c_failover_99",
+  });
+  assert.equal(afterEdit.length, 4);
+  assert.equal(afterEdit[2].markdown, "修改后的第2轮提问");
+  assert.equal(afterEdit[3].markdown, "修改后的第2轮回答");
+
+  // 4. Regenerate overwrites last assistant turn in-place
+  const afterRegen = mgr.syncRegenerateTimeline("tx_1", {
+    newAssistantMarkdown: "重新生成的最终回答",
+    sourceSlotId: "slot_c",
+    sourceUpstreamCid: "c_failover_99",
+  });
+  assert.equal(afterRegen.length, 4);
+  assert.equal(afterRegen[3].markdown, "重新生成的最终回答");
+
+  // 5. Temp chat NEVER persists to logical_conversations
+  const tempRes = await mgr.executeLazyMigrationOrSend({
+    localConvId: "tmp_999",
+    ownerUserId: "u1",
+    targetSlotId: "slot_c",
+    latestUserMessage: "临时消息",
+    isTemporary: true,
+    sendOnSlotFn: async () => ({ upstreamConvId: "tmp_999", assistantMarkdown: "临时回复" }),
+  });
+  assert.equal(tempRes.isTemporary, true);
+  assert.equal(mgr.getLogicalConversation("tmp_999"), null);
+
+  // 6. Delete cascades across logical_conversations, conversation_turns, and slot_migration_history
+  const del = mgr.deleteLogicalConversation("tx_1", "u1");
+  assert.equal(del.deleted, true);
+  assert.equal(mgr.getLogicalConversation("tx_1"), null);
+  assert.equal(mgr.getCleanTimeline("tx_1").length, 0);
+  const histCount = db.prepare("SELECT COUNT(*) AS c FROM slot_migration_history WHERE local_conv_id = ?").get("tx_1").c;
+  assert.equal(histCount, 0);
+});
+
+test("in-flight bridge drain lock waits for active bridge call before executing lazy migration", async () => {
+  const db = createTestDbWithSlots();
+  const bridgeStore = createBridgeStore(db);
+  const bridgeGateway = createBridgeGateway({ bridgeStore, nodeType: "master" });
+  const mgr = createConversationMigrationManager({ dbHandle: db, bridgeStore, bridgeGateway });
+
+  try {
+    const bound = bridgeStore.registerOrBindHost({ ownerUserId: "u1", deviceName: "WIN-DRAIN", permissionMode: "full_unrestricted" });
+    bridgeStore.touchHostHeartbeat(bound.host.hostId);
+    const tok = bridgeStore.createAccessToken({ hostId: bound.host.hostId, ownerUserId: "u1", tokenType: "perm" });
+
+    mgr.ensureLogicalConversation({ localConvId: "drain_1", ownerUserId: "u1", activeSlotId: "slot_a", upstreamConvId: "drain_1" });
+    mgr.appendCleanTurn("drain_1", { role: "user", markdown: "运行本地命令" });
+
+    // Start an in-flight bridge call tied to localConvId "drain_1"
+    const pollP = bridgeGateway.pollCommandsForHost(bound.host.hostId, { holdMs: 2000 });
+    const inFlightP = bridgeGateway.dispatchCall({
+      hostId: bound.host.hostId,
+      tokenId: tok.token.tokenId,
+      callerUserId: "u1",
+      localConvId: "drain_1",
+      callId: "drain_call_1",
+      action: "ping",
+      args: {},
+      permissionMode: "full_unrestricted",
+      timeoutMs: 3000,
+    });
+    await pollP;
+    assert.equal(bridgeGateway.hasInFlightCallsForConv("drain_1"), true);
+
+    let migrationSentAt = 0;
+    let bridgeFinishedAt = 0;
+    const migP = mgr.executeLazyMigrationOrSend({
+      localConvId: "drain_1",
+      ownerUserId: "u1",
+      targetSlotId: "slot_b",
+      latestUserMessage: "继续",
+      drainTimeoutMs: 2000,
+      sendOnSlotFn: async () => {
+        migrationSentAt = Date.now();
+        return { upstreamConvId: "b_drained_1", assistantMarkdown: "已承接" };
+      },
+    });
+
+    // Complete bridge call 90ms later -> drain lock releases and migration proceeds!
+    await new Promise((r) => setTimeout(r, 90));
+    bridgeFinishedAt = Date.now();
+    bridgeGateway.submitHostResult(bound.host.hostId, {
+      call_id: "drain_call_1",
+      status: "ok",
+      exit_code: 0,
+      output: "pong",
+      stderr: "",
+    });
+    await inFlightP;
+    const migRes = await migP;
+    assert.equal(migRes.migrated, true);
+    assert.ok(migrationSentAt >= bridgeFinishedAt - 5, "migration must wait until in-flight bridge call drains");
+  } finally {
+    bridgeGateway.dispose();
+  }
+});

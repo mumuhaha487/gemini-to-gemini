@@ -21,6 +21,7 @@ import { createComposer, resolveAvailableModels } from "./features/composer.js";
 import { createTaskPanel } from "./features/task-panel.js";
 import { createSidebar } from "./features/sidebar.js";
 import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
+import { createBridgeSettingsView, createRouteBadgeController, formatRouteBadgeLabel } from "./features/bridge-settings.js";
 
 const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions", "notebooks"]);
 const COMPUTER_POPOVER_OVERLAY_ID = "gem-computer-action-popover";
@@ -115,6 +116,7 @@ const ROUTE_VIEW_SET = new Set([
   ...SECONDARY_VIEWS,
   ...PERSONALIZATION_VIEWS,
   "personalization",
+  "bridge",
   "admin",
 ]);
 
@@ -128,6 +130,7 @@ const VIEW_TITLE_MAP = Object.freeze({
   "saved-info": UI_COPY.nav.savedInfo,
   extensions: UI_COPY.nav.extensions,
   notebooks: UI_COPY.nav.notebooks,
+  bridge: "本地桥接与令牌",
   admin: UI_COPY.nav.adminConsole,
 });
 
@@ -234,8 +237,10 @@ function createAppController() {
   let composerCtrl = null;
   let secondaryViewsCtrl = null;
   let personalizationViewsCtrl = null;
+  let bridgeSettingsCtrl = null;
   let adminConsoleCtrl = null;
   let remoteLoginCtrl = null;
+  const routeBadgeCtrl = createRouteBadgeController({ overlays: overlayManager });
 
   // Workspace DOM refs
   let dom = null;
@@ -249,6 +254,7 @@ function createAppController() {
   let lastTaskPanelObservedGenerating = false;
   let activeGemName = "";
   let activeConvTaskMeta = null;
+  let activeConvRouteMeta = null;
   let lastRenderedMobileAvatarUrl = null;
   let autoImageToolActive = false;
   let convLoadEpoch = 0;
@@ -590,6 +596,7 @@ function createAppController() {
 
   function destroyWorkspaceShell() {
     closeComputerPopover();
+    routeBadgeCtrl.close();
     clearAllWorkspaceTimers();
     detachedPendingJobs.clear();
     abortActiveChatStreamOnly();
@@ -617,6 +624,9 @@ function createAppController() {
       personalizationViewsCtrl?.destroy?.();
     } catch {}
     try {
+      bridgeSettingsCtrl?.destroy?.();
+    } catch {}
+    try {
       adminConsoleCtrl?.destroy?.();
     } catch {}
     try {
@@ -633,10 +643,12 @@ function createAppController() {
     composerCtrl = null;
     secondaryViewsCtrl = null;
     personalizationViewsCtrl = null;
+    bridgeSettingsCtrl = null;
     adminConsoleCtrl = null;
     dom = null;
     activeGemName = "";
     activeConvTaskMeta = null;
+    activeConvRouteMeta = null;
     lastRenderedMobileAvatarUrl = null;
     chatErrorState = null;
     lastFailedSubmitPayload = null;
@@ -855,6 +867,19 @@ function createAppController() {
       await personalizationViewsCtrl.mount(dom.personalizationHostEl);
     }
     return personalizationViewsCtrl;
+  }
+
+  async function ensureBridgeSettingsView() {
+    if (bridgeSettingsCtrl) return bridgeSettingsCtrl;
+    bridgeSettingsCtrl = createBridgeSettingsView({
+      store: appStore,
+      overlays: overlayManager,
+      api,
+      onBack: () => {
+        activateView("chat");
+      },
+    });
+    return bridgeSettingsCtrl;
   }
 
   async function ensureAdminConsole() {
@@ -1140,6 +1165,16 @@ function createAppController() {
     mobileStepPillEl.className = "hdr-status-pill mobile-step-pill";
     mobileStepPillEl.hidden = true;
 
+    const mobileRouteBadgeBtn = document.createElement("button");
+    mobileRouteBadgeBtn.type = "button";
+    mobileRouteBadgeBtn.className = "hdr-status-pill gem-route-badge-mobile";
+    mobileRouteBadgeBtn.setAttribute("data-route-badge-mobile", "true");
+    mobileRouteBadgeBtn.hidden = true;
+    mobileRouteBadgeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      routeBadgeCtrl.toggle(activeConvRouteMeta, mobileRouteBadgeBtn);
+    });
+
     const mobileConvMenuBtn = document.createElement("button");
     mobileConvMenuBtn.type = "button";
     mobileConvMenuBtn.className = "mobile-hdr-icon-btn";
@@ -1172,6 +1207,7 @@ function createAppController() {
     mobileRight.appendChild(mobileTempBtn);
     mobileRight.appendChild(mobileNewChatBtn);
     mobileRight.appendChild(mobileTaskBtn);
+    mobileRight.appendChild(mobileRouteBadgeBtn);
     mobileRight.appendChild(mobileStepPillEl);
     mobileRight.appendChild(mobileConvMenuBtn);
     mobileRight.appendChild(mobileAvatarBtn);
@@ -1182,6 +1218,17 @@ function createAppController() {
     // Desktop floating top-right utility bar
     const desktopTopRightEl = document.createElement("div");
     desktopTopRightEl.className = "desktop-top-right";
+
+    const desktopRouteBadgeBtn = document.createElement("button");
+    desktopRouteBadgeBtn.type = "button";
+    desktopRouteBadgeBtn.className = "top-pill-btn gem-route-badge";
+    desktopRouteBadgeBtn.setAttribute("data-route-badge", "true");
+    desktopRouteBadgeBtn.title = "点击查看当前槽位与完整跨槽位迁移链";
+    desktopRouteBadgeBtn.hidden = true;
+    desktopRouteBadgeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      routeBadgeCtrl.toggle(activeConvRouteMeta, desktopRouteBadgeBtn);
+    });
 
     const desktopTaskBtn = document.createElement("button");
     desktopTaskBtn.type = "button";
@@ -1242,6 +1289,7 @@ function createAppController() {
       }
     });
 
+    desktopTopRightEl.appendChild(desktopRouteBadgeBtn);
     desktopTopRightEl.appendChild(desktopTaskBtn);
     desktopTopRightEl.appendChild(desktopStepPillEl);
     desktopTopRightEl.appendChild(desktopConvMenuBtn);
@@ -1380,12 +1428,17 @@ function createAppController() {
     personalizationHostEl.className = "gem-view-host";
     personalizationHostEl.hidden = true;
 
+    const bridgeHostEl = document.createElement("section");
+    bridgeHostEl.className = "gem-view-host";
+    bridgeHostEl.hidden = true;
+
     const adminHostEl = document.createElement("section");
     adminHostEl.className = "gem-view-host";
     adminHostEl.hidden = true;
 
     mainStageEl.appendChild(secondaryHostEl);
     mainStageEl.appendChild(personalizationHostEl);
+    mainStageEl.appendChild(bridgeHostEl);
     mainStageEl.appendChild(adminHostEl);
 
     appShell.appendChild(sidebarHostEl);
@@ -1447,11 +1500,13 @@ function createAppController() {
       mobileTempBtn,
       mobileNewChatBtn,
       mobileTaskBtn,
+      mobileRouteBadgeBtn,
       mobileStepPillEl,
       mobileConvMenuBtn,
       mobileAvatarBtn,
       mobileAvatarInner,
       desktopTopRightEl,
+      desktopRouteBadgeBtn,
       desktopTaskBtn,
       desktopStepPillEl,
       desktopConvMenuBtn,
@@ -1475,6 +1530,7 @@ function createAppController() {
       taskHostEl,
       secondaryHostEl,
       personalizationHostEl,
+      bridgeHostEl,
       adminHostEl,
     };
   }
@@ -1688,12 +1744,14 @@ function createAppController() {
     const hasActiveThread = currentTurns.length > 0 || hasCid || Boolean(state.activeStream?.active);
     const isSecondary = SECONDARY_VIEWS.includes(view);
     const isPersonal = PERSONALIZATION_VIEWS.includes(view);
+    const isBridgeView = view === "bridge";
     const isAdminView = view === "admin";
     const mode = state.mode === "task" ? "task" : "chat";
 
     dom.workspaceSplitEl.hidden = !isChat;
     dom.secondaryHostEl.hidden = !isSecondary;
     dom.personalizationHostEl.hidden = !isPersonal;
+    if (dom.bridgeHostEl) dom.bridgeHostEl.hidden = !isBridgeView;
     dom.adminHostEl.hidden = !isAdminView;
 
     if (dom.chatPaneEl) {
@@ -1734,7 +1792,15 @@ function createAppController() {
       isChat && hasActiveThread && (Boolean(state.taskPanelState?.open) || hasComputerUse);
     const showTempShortcut = isChat && (!hasActiveThread || Boolean(state.isTemporary));
 
-    // Desktop top-right controls
+    // Desktop top-right controls (including Session ID Plan A Route Badge)
+    const routeBadgeLabel =
+      isChat && hasActiveThread && !state.isTemporary && activeConvRouteMeta
+        ? formatRouteBadgeLabel(activeConvRouteMeta)
+        : "";
+    if (dom.desktopRouteBadgeBtn) {
+      dom.desktopRouteBadgeBtn.textContent = routeBadgeLabel;
+      dom.desktopRouteBadgeBtn.hidden = !routeBadgeLabel;
+    }
     dom.desktopTaskBtn.hidden = !showTaskShortcut;
     if (dom.desktopStepPillEl) {
       dom.desktopStepPillEl.textContent = stepText;
@@ -1747,6 +1813,7 @@ function createAppController() {
     dom.desktopTempBtn.classList.toggle("is-active", Boolean(state.isTemporary));
     dom.desktopAdminBtn.hidden = true;
     dom.desktopTopRightEl.hidden =
+      Boolean(dom.desktopRouteBadgeBtn?.hidden) &&
       dom.desktopTaskBtn.hidden &&
       Boolean(dom.desktopStepPillEl?.hidden) &&
       Boolean(dom.desktopConvMenuBtn?.hidden) &&
@@ -1754,6 +1821,14 @@ function createAppController() {
 
     // Mobile header right controls (Images/Library 顶部右侧完全留白 1:1 复刻官网)
     const hideMobileRightOnCleanViews = isImages || isLibrary;
+    if (dom.mobileRouteBadgeBtn) {
+      const mobileShortLabel =
+        routeBadgeLabel && activeConvRouteMeta
+          ? `${activeConvRouteMeta.activeSlotName || "槽位"} #${activeConvRouteMeta.upstreamConvId || activeConvRouteMeta.localConvId || ""}`
+          : "";
+      dom.mobileRouteBadgeBtn.textContent = mobileShortLabel;
+      dom.mobileRouteBadgeBtn.hidden = hideMobileRightOnCleanViews || !mobileShortLabel;
+    }
     if (dom.mobileTempBtn) {
       dom.mobileTempBtn.hidden = hideMobileRightOnCleanViews || !showTempShortcut;
       dom.mobileTempBtn.classList.toggle("is-active", Boolean(state.isTemporary));
@@ -1869,6 +1944,8 @@ function createAppController() {
     abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
     abortConvLoad();
     activeConvTaskMeta = null;
+    activeConvRouteMeta = null;
+    routeBadgeCtrl.close();
     chatErrorState = null;
     lastFailedSubmitPayload = null;
     if (!keepGem) {
@@ -2015,6 +2092,8 @@ function createAppController() {
     abortActiveChatStreamOnly({ keepRunningInBackground: shouldKeepBg });
     abortConvLoad();
     activeConvTaskMeta = null;
+    activeConvRouteMeta = null;
+    routeBadgeCtrl.close();
     chatErrorState = null;
     lastFailedSubmitPayload = null;
 
@@ -2040,6 +2119,7 @@ function createAppController() {
     try {
       const data = await api.getConversation(cleanCid, { signal: ctrl.signal });
       if (myEpoch !== convLoadEpoch || ctrl.signal.aborted) return;
+      activeConvRouteMeta = data?.routeMeta && typeof data.routeMeta === "object" ? data.routeMeta : null;
       const turns = Array.isArray(data?.turns) ? data.turns : [];
       const rawTaskMeta =
         data?.taskMeta && typeof data.taskMeta === "object" ? { ...data.taskMeta } : {};
@@ -2213,6 +2293,11 @@ function createAppController() {
         } else if (view === "notebooks") {
           void ctrl.loadNotebooks?.();
         }
+      });
+    } else if (view === "bridge") {
+      void ensureBridgeSettingsView().then((ctrl) => {
+        if (!ctrl || appStore.getState().view !== "bridge") return;
+        void ctrl.mount?.(dom.bridgeHostEl);
       });
     } else if (view === "admin") {
       void ensureAdminConsole().then((ctrl) => {
@@ -2877,6 +2962,27 @@ function createAppController() {
             }
           }
 
+          if (ev === "route_meta") {
+            if (data?.routeMeta && typeof data.routeMeta === "object") {
+              activeConvRouteMeta = data.routeMeta;
+              syncViewVisibility(appStore.getState());
+            }
+            return;
+          }
+          if (ev === "bridge_call") {
+            appStore.updateStreamPhase(
+              "streaming",
+              `正在调用本机 ${data?.deviceName || "Windows"} 执行 ${data?.action || "bridge"}…`
+            );
+            return;
+          }
+          if (ev === "bridge_result") {
+            appStore.updateStreamPhase(
+              "streaming",
+              `本机 ${data?.action || "bridge"} 已返回（${data?.status || "ok"}），继续生成中…`
+            );
+            return;
+          }
           if (ev === "conversation_sync") {
             applyLiveConversationSync({ ...data, cid: currentStreamCid, requestId });
             return;
@@ -2929,6 +3035,9 @@ function createAppController() {
             syncViewVisibility(appStore.getState());
           }
           if (ev === "done") {
+            if (data?.routeMeta && typeof data.routeMeta === "object") {
+              activeConvRouteMeta = data.routeMeta;
+            }
             if (isTaskSubmit || activeConvTaskMeta) {
               const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
               const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);

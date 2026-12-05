@@ -45,6 +45,7 @@ import {
   validateShareMode,
   validateResearchAction,
   validateActionDecision,
+  executeBridgeInterceptCycle,
 } from "./slot-chat-actions.mjs";
 import {
   getLibrary,
@@ -430,6 +431,9 @@ export function createWorkspaceRouter({
   chatActionsMod = null,
   workspaceFeaturesMod = null,
   taskBrowserMod = null,
+  bridgeStore = null,
+  bridgeGateway = null,
+  migrationManager = null,
   sseHeartbeatIntervalMs = DEFAULT_SSE_HEARTBEAT_MS,
 } = {}) {
   if (!slotPool || typeof slotPool.getSlotRuntime !== "function") {
@@ -950,14 +954,26 @@ export function createWorkspaceRouter({
       }
     }
 
+    const logicalConv = cleanCid && migrationManager ? migrationManager.getLogicalConversation(cleanCid) : null;
+    if (logicalConv && logicalConv.ownerUserId && logicalConv.ownerUserId !== userId && !allowInternalSharedRead) {
+      throw createSlotError(403, "FORBIDDEN", "当前账号无权访问该对话");
+    }
+    const isLogicalOwner = Boolean(logicalConv && logicalConv.ownerUserId === userId);
+
     if (cleanCid && typeof slotPool.assertConversationAccess === "function") {
-      slotPool.assertConversationAccess({
-        userId,
-        slotId: effectiveSlotId,
-        cid: cleanCid,
-        allowUnownedTemp,
-        allowInternalSharedRead,
-      });
+      const targetCheckCid =
+        isLogicalOwner && logicalConv.activeSlotId === effectiveSlotId
+          ? normalizeCid(logicalConv.upstreamConvId || cleanCid)
+          : cleanCid;
+      if (!isLogicalOwner) {
+        slotPool.assertConversationAccess({
+          userId,
+          slotId: effectiveSlotId,
+          cid: targetCheckCid,
+          allowUnownedTemp,
+          allowInternalSharedRead,
+        });
+      }
     }
 
     const runtime = slotPool.getSlotRuntime(effectiveSlotId, {
@@ -972,6 +988,7 @@ export function createWorkspaceRouter({
       runtime,
       isSharedRead,
       sharedOwnerUserId,
+      logicalConv,
     };
   }
 
@@ -1313,6 +1330,86 @@ export function createWorkspaceRouter({
         }
       }
 
+      // Merge logical conversations across slots (Session ID Plan A + lazy migration visibility)
+      if (migrationManager && !cursor) {
+        const logicalList = migrationManager.listLogicalConversationsForUser(userId);
+        const byLocalId = new Map();
+        const byUpstreamOnActiveSlot = new Map();
+        for (const lc of logicalList) {
+          byLocalId.set(lc.localConvId, lc);
+          if (lc.activeSlotId === slotId && lc.upstreamConvId) {
+            byUpstreamOnActiveSlot.set(lc.upstreamConvId, lc);
+          }
+        }
+
+        const seenLogicalIds = new Set();
+        const enrichWithLogical = (list) => {
+          const out = [];
+          for (const it of list) {
+            const rawCid = normalizeCid(it?.cid || it?.id);
+            const lc = byLocalId.get(rawCid) || byUpstreamOnActiveSlot.get(rawCid) || null;
+            if (lc) {
+              if (seenLogicalIds.has(lc.localConvId)) continue;
+              seenLogicalIds.add(lc.localConvId);
+              out.push({
+                ...it,
+                cid: lc.localConvId,
+                id: lc.localConvId,
+                localConvId: lc.localConvId,
+                upstreamConvId: lc.upstreamConvId,
+                activeSlotId: lc.activeSlotId,
+                activeSlotName: lc.activeSlotName,
+                migrationGen: lc.migrationGen,
+                routeMeta: lc.routeMeta,
+                title: isGenericConversationTitle(it.title) && lc.title ? lc.title : it.title,
+              });
+            } else {
+              out.push(it);
+            }
+          }
+          return out;
+        };
+
+        const enrichedItems = enrichWithLogical(filteredItems);
+        const enrichedPinned = enrichWithLogical(filteredPinned);
+
+        // Append logical conversations residing on older slots (pending lazy migration on next user message)
+        const qLower = q.toLowerCase();
+        for (const lc of logicalList) {
+          if (seenLogicalIds.has(lc.localConvId)) continue;
+          if (qLower && !String(lc.title || "").toLowerCase().includes(qLower)) continue;
+          seenLogicalIds.add(lc.localConvId);
+          const item = {
+            cid: lc.localConvId,
+            id: lc.localConvId,
+            localConvId: lc.localConvId,
+            upstreamConvId: lc.upstreamConvId,
+            activeSlotId: lc.activeSlotId,
+            activeSlotName: lc.activeSlotName,
+            migrationGen: lc.migrationGen,
+            routeMeta: lc.routeMeta,
+            title: lc.title || "新对话",
+            pinned: Boolean(lc.pinned),
+            updatedAt: lc.updatedAt || Date.now(),
+            isTemp: false,
+            isGenerating: false,
+            pendingLazyMigration: lc.activeSlotId !== slotId,
+            mode: lc.mode || "chat",
+            model: lc.model || "",
+          };
+          if (lc.pinned) {
+            enrichedPinned.push(item);
+          } else {
+            enrichedItems.push(item);
+          }
+        }
+
+        filteredItems.length = 0;
+        filteredItems.push(...enrichedItems);
+        filteredPinned.length = 0;
+        filteredPinned.push(...enrichedPinned);
+      }
+
       res.json({
         ok: true,
         ...result,
@@ -1331,25 +1428,79 @@ export function createWorkspaceRouter({
     }
   });
 
-  geminiSubRouter.get("/conversations/:cid", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
+  geminiSubRouter.get("/conversations/:cid/route-meta", (req, res) => {
     try {
-      const { userId, slotId, cid, runtime, isSharedRead, sharedOwnerUserId } = resolveIsolatedSlotContext(req, {
+      const { cid, logicalConv } = resolveIsolatedSlotContext(req, {
         cid: req.params.cid,
         allowInternalSharedRead: true,
       });
+      const routeMeta = migrationManager ? migrationManager.getRouteMeta(cid) : null;
+      res.json({
+        ok: true,
+        localConvId: logicalConv?.localConvId || cid,
+        routeMeta,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.get("/conversations/:cid", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const { userId, slotId, cid, runtime, isSharedRead, sharedOwnerUserId, logicalConv } = resolveIsolatedSlotContext(req, {
+        cid: req.params.cid,
+        allowInternalSharedRead: true,
+      });
+      const routeMeta = migrationManager ? migrationManager.getRouteMeta(cid) : null;
+      if (logicalConv && logicalConv.activeSlotId && logicalConv.activeSlotId !== slotId && migrationManager) {
+        const cleanTurns = migrationManager.getCleanTimeline(cid).map((t) => ({
+          ...(t.extra && typeof t.extra === "object" ? t.extra : {}),
+          turnIndex: t.turnIndex,
+          role: t.role === "assistant" ? "model" : t.role,
+          markdown: t.markdown || "",
+          ...(t.thinking && Object.keys(t.thinking).length > 0 ? { thinking: t.thinking } : {}),
+          ...(Array.isArray(t.attachmentsMeta) && t.attachmentsMeta.length > 0
+            ? { attachmentsMeta: t.attachmentsMeta }
+            : {}),
+        }));
+        res.json({
+          ok: true,
+          cid: logicalConv.localConvId,
+          id: logicalConv.localConvId,
+          localConvId: logicalConv.localConvId,
+          title: logicalConv.title || "新对话",
+          pinned: Boolean(logicalConv.pinned),
+          mode: logicalConv.mode || "chat",
+          model: logicalConv.model || "",
+          turns: cleanTurns,
+          isTemporary: false,
+          isUpstreamGenerating: false,
+          pendingLazyMigration: true,
+          ...(routeMeta ? { routeMeta } : {}),
+          ...(isSharedRead ? { readOnlyShared: true } : {}),
+        });
+        return;
+      }
+
+      const upstreamCid = logicalConv?.upstreamConvId || cid;
       const cacheOwnerUserId = isSharedRead ? sharedOwnerUserId || userId : userId;
       if (!isSharedRead && typeof slotPool.markScheduledTaskReadByCid === "function") {
-        slotPool.markScheduledTaskReadByCid(cid, { slotId, userId });
+        slotPool.markScheduledTaskReadByCid(upstreamCid, { slotId, userId });
       }
       const force = req.query?.force === "1" || req.query?.force === "true";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
       const activeJob = Array.from(streamJobs.values()).find(
-        (j) => !j.done && !j.stopping && j.userId === userId && j.slotId === slotId && normalizeCid(j.cid) === cid
+        (j) =>
+          !j.done &&
+          !j.stopping &&
+          j.userId === userId &&
+          j.slotId === slotId &&
+          (normalizeCid(j.cid) === cid || normalizeCid(j.cid) === upstreamCid)
       ) || null;
 
       if (!force && localCache) {
-        const cachedConv = localCache.getConversationForUser(slotId, cid, {
+        const cachedConv = localCache.getConversationForUser(slotId, upstreamCid, {
           userId,
           runtime,
           allowSharedRead: Boolean(isSharedRead),
@@ -1401,7 +1552,7 @@ export function createWorkspaceRouter({
             ) {
               bgConvRefreshBySlot.add(slotId);
               void convApi
-                .getConversation(runtime, { userId, cid, force: false, allowInternalSharedRead: Boolean(isSharedRead) })
+                .getConversation(runtime, { userId, cid: upstreamCid, force: false, allowInternalSharedRead: Boolean(isSharedRead) })
                 .then((fresh) => {
                   if (
                     fresh &&
@@ -1411,8 +1562,8 @@ export function createWorkspaceRouter({
                     Array.isArray(fresh.turns) &&
                     fresh.turns.length > 0
                   ) {
-                    const mediaUrls = getConversationMediaUrls(runtime, cid);
-                    localCache.saveConversationText(slotId, cid, {
+                    const mediaUrls = getConversationMediaUrls(runtime, upstreamCid);
+                    localCache.saveConversationText(slotId, upstreamCid, {
                       userId: cacheOwnerUserId,
                       title: fresh.title || "",
                       turns: fresh.turns,
@@ -1429,11 +1580,38 @@ export function createWorkspaceRouter({
                 });
             }
             if (!isSharedRead && Array.isArray(cachedConv.turns)) {
-              registerScheduledChipsFromTurns(slotId, userId, cid, cachedConv.turns);
+              registerScheduledChipsFromTurns(slotId, userId, upstreamCid, cachedConv.turns);
             }
+            if (!isSharedRead && migrationManager && !logicalConv && Array.isArray(cachedConv.turns) && cachedConv.turns.length > 0) {
+              try {
+                migrationManager.ensureLogicalConversation({
+                  localConvId: cid,
+                  ownerUserId: userId,
+                  title: cachedConv.title || "新对话",
+                  activeSlotId: slotId,
+                  upstreamConvId: upstreamCid,
+                  mode: cachedConv.mode || "chat",
+                  model: cachedConv.model || "",
+                });
+                if (migrationManager.getCleanTimeline(cid).length === 0) {
+                  for (const t of cachedConv.turns) {
+                    migrationManager.appendCleanTurn(cid, {
+                      role: t?.role === "user" ? "user" : "assistant",
+                      markdown: String(t?.markdown || ""),
+                      thinking: t?.thinking || {},
+                      sourceSlotId: slotId,
+                      sourceUpstreamCid: upstreamCid,
+                    });
+                  }
+                }
+              } catch {}
+            }
+            const resolvedMeta = migrationManager ? migrationManager.getRouteMeta(cid) : routeMeta;
             res.json({
               ok: true,
               ...cachedConv,
+              cid,
+              ...(resolvedMeta ? { routeMeta: resolvedMeta } : {}),
               ...(isSharedRead ? { readOnlyShared: true } : {}),
               ...(activeJob
                 ? {
@@ -1451,7 +1629,7 @@ export function createWorkspaceRouter({
 
       const result = await convApi.getConversation(runtime, {
         userId,
-        cid,
+        cid: upstreamCid,
         force,
         signal: tracker.signal,
         allowInternalSharedRead: Boolean(isSharedRead),
@@ -1480,8 +1658,8 @@ export function createWorkspaceRouter({
         Array.isArray(result.turns) &&
         result.turns.length > 0
       ) {
-        const mediaUrls = getConversationMediaUrls(runtime, cid);
-        localCache.saveConversationText(slotId, cid, {
+        const mediaUrls = getConversationMediaUrls(runtime, upstreamCid);
+        localCache.saveConversationText(slotId, upstreamCid, {
           userId: cacheOwnerUserId,
           title: result.title || "",
           turns: result.turns,
@@ -1492,16 +1670,40 @@ export function createWorkspaceRouter({
         });
       }
       if (!isSharedRead && Array.isArray(result?.turns)) {
-        registerScheduledChipsFromTurns(slotId, userId, cid, result.turns);
+        registerScheduledChipsFromTurns(slotId, userId, upstreamCid, result.turns);
+      }
+      if (!isSharedRead && migrationManager && !result?.isTemporary && Array.isArray(result?.turns) && result.turns.length > 0) {
+        try {
+          migrationManager.ensureLogicalConversation({
+            localConvId: cid,
+            ownerUserId: userId,
+            title: result.title || "新对话",
+            activeSlotId: slotId,
+            upstreamConvId: upstreamCid,
+            mode: result.mode || "chat",
+            model: result.model || "",
+          });
+          if (migrationManager.getCleanTimeline(cid).length === 0) {
+            for (const t of result.turns) {
+              migrationManager.appendCleanTurn(cid, {
+                role: t?.role === "user" ? "user" : "assistant",
+                markdown: String(t?.markdown || ""),
+                thinking: t?.thinking || {},
+                sourceSlotId: slotId,
+                sourceUpstreamCid: upstreamCid,
+              });
+            }
+          }
+        } catch {}
       }
       let effectiveActiveJob = activeJob;
       if (!effectiveActiveJob && !isSharedRead && result?.isUpstreamGenerating && !result?.isTemporary) {
         const openPage =
-          (typeof runtime.getPageForCid === "function" ? runtime.getPageForCid(cid) : null) || runtime.page;
+          (typeof runtime.getPageForCid === "function" ? runtime.getPageForCid(upstreamCid) : null) || runtime.page;
         const surface = openPage ? await inspectRemoteBrowserSurface(openPage) : null;
         if (surface?.activitySig) {
           const watchReqId = startResumedTaskWatchJob(
-            { userId, slotId, cid, runtime },
+            { userId, slotId, cid: upstreamCid, runtime },
             { initialSurface: surface }
           );
           if (watchReqId) {
@@ -1509,9 +1711,12 @@ export function createWorkspaceRouter({
           }
         }
       }
+      const finalRouteMeta = migrationManager ? migrationManager.getRouteMeta(cid) : routeMeta;
       res.json({
         ok: true,
         ...result,
+        cid,
+        ...(finalRouteMeta ? { routeMeta: finalRouteMeta } : {}),
         ...(isSharedRead ? { readOnlyShared: true } : {}),
         ...(effectiveActiveJob
           ? {
@@ -1532,18 +1737,24 @@ export function createWorkspaceRouter({
   geminiSubRouter.patch("/conversations/:cid", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const { slotId, cid, runtime, logicalConv } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       const title = String(req.body?.title ?? "");
-      const result = await convApi.renameConversation(runtime, {
-        cid,
-        title,
-        signal: tracker.signal,
-      });
+      const upstreamCid = logicalConv?.upstreamConvId || cid;
+      let result = { cid, title };
+      if (!logicalConv || !logicalConv.activeSlotId || logicalConv.activeSlotId === slotId) {
+        result = await convApi.renameConversation(runtime, {
+          cid: upstreamCid,
+          title,
+          signal: tracker.signal,
+        });
+      }
       invalidateSlotListSwr(slotId);
-      slotPool?.localTextCache?.updateTitle?.(slotId, cid, result?.title || title);
+      slotPool?.localTextCache?.updateTitle?.(slotId, upstreamCid, result?.title || title);
+      migrationManager?.updateLogicalConversationMeta(cid, { title: result?.title || title });
       res.json({
         ok: true,
         ...result,
+        cid,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -1555,18 +1766,24 @@ export function createWorkspaceRouter({
   geminiSubRouter.post("/conversations/:cid/pin", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const { slotId, cid, runtime, logicalConv } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       const pinned = Boolean(req.body?.pinned);
-      const result = await convApi.pinConversation(runtime, {
-        cid,
-        pinned,
-        signal: tracker.signal,
-      });
+      const upstreamCid = logicalConv?.upstreamConvId || cid;
+      let result = { cid, pinned };
+      if (!logicalConv || !logicalConv.activeSlotId || logicalConv.activeSlotId === slotId) {
+        result = await convApi.pinConversation(runtime, {
+          cid: upstreamCid,
+          pinned,
+          signal: tracker.signal,
+        });
+      }
       invalidateSlotListSwr(slotId);
-      slotPool?.localTextCache?.updatePinned?.(slotId, cid, pinned);
+      slotPool?.localTextCache?.updatePinned?.(slotId, upstreamCid, pinned);
+      migrationManager?.updateLogicalConversationMeta(cid, { pinned });
       res.json({
         ok: true,
         ...result,
+        cid,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -1578,19 +1795,25 @@ export function createWorkspaceRouter({
   geminiSubRouter.delete("/conversations/:cid", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { slotId, cid, runtime } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
-      const result = await convApi.deleteConversation(runtime, {
-        cid,
-        signal: tracker.signal,
-      });
-      invalidateSlotListSwr(slotId);
-      slotPool?.localTextCache?.deleteConversation?.(slotId, cid);
-      if (typeof slotPool.clearConversationOwner === "function") {
-        slotPool.clearConversationOwner(cid, slotId);
+      const { userId, slotId, cid, runtime, logicalConv } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const upstreamCid = logicalConv?.upstreamConvId || cid;
+      let result = { cid, deleted: true };
+      if (!logicalConv || !logicalConv.activeSlotId || logicalConv.activeSlotId === slotId) {
+        result = await convApi.deleteConversation(runtime, {
+          cid: upstreamCid,
+          signal: tracker.signal,
+        });
       }
+      invalidateSlotListSwr(slotId);
+      slotPool?.localTextCache?.deleteConversation?.(slotId, upstreamCid);
+      if (typeof slotPool.clearConversationOwner === "function") {
+        slotPool.clearConversationOwner(upstreamCid, slotId);
+      }
+      migrationManager?.deleteLogicalConversation(cid, userId, { isAdmin: isAdminUser(req.user) });
       res.json({
         ok: true,
         ...result,
+        cid,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -1811,41 +2034,256 @@ export function createWorkspaceRouter({
         }
       }
 
-      const result = await chatApi.streamChatMessage(
-        ctx.runtime,
-        {
-          userId: ctx.userId,
-          cid: ctx.cid,
-          requestId,
-          prompt: body.prompt,
-          mode: body.mode,
-          model: body.model,
-          thinkingLevel: body.thinkingLevel,
-          tools: body.tools,
-          uploads: body.uploads,
-          stagedFiles,
-          gemId: body.gemId,
-          temporary: isTemporary,
-          imageAspectRatio: body.imageAspectRatio,
-          imageFormat: body.imageFormat,
-          signal: jobController.signal,
-          heartbeatIntervalMs: sseHeartbeatIntervalMs,
-        },
-        broadcastEvent
+      let deferredDonePayload = null;
+      let activeClientCid = normalizeCid(ctx.cid);
+      const createStreamEmitter = (pinnedLocalCid = "") => {
+        const fn = (eventName, data = {}) => {
+          const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
+          if (safeEvent === "heartbeat") {
+            return broadcastEvent("heartbeat");
+          }
+          const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
+          const clientCid = pinnedLocalCid || activeClientCid || normalizeCid(payloadObj.cid);
+          if (clientCid && !activeClientCid) activeClientCid = clientCid;
+          if (safeEvent === "done" && (bridgeStore || migrationManager)) {
+            deferredDonePayload = {
+              ...payloadObj,
+              ...(clientCid ? { cid: clientCid } : {}),
+            };
+            return true;
+          }
+          return broadcastEvent(safeEvent, {
+            ...payloadObj,
+            ...(clientCid ? { cid: clientCid } : {}),
+          });
+        };
+        fn.emit = fn;
+        fn.writeComment = broadcastEvent.writeComment;
+        fn.heartbeat = broadcastEvent.heartbeat;
+        fn.write = broadcastEvent.write;
+        return fn;
+      };
+
+      const logicalConv = !isTemporary ? ctx.logicalConv || null : null;
+      const needsLazyMigration = Boolean(
+        !isTemporary &&
+          migrationManager &&
+          logicalConv &&
+          logicalConv.activeSlotId &&
+          logicalConv.activeSlotId !== ctx.slotId
       );
 
-      const finalCid = normalizeCid(result?.cid || job.cid);
-      if (finalCid && typeof slotPool.registerConversationOwner === "function") {
-        slotPool.registerConversationOwner(finalCid, {
-          slotId: ctx.slotId,
+      let result = null;
+      let activeSlotIdAfterSend = ctx.slotId;
+      let activeRuntimeAfterSend = ctx.runtime;
+      let activeUpstreamCid = normalizeCid(logicalConv?.upstreamConvId || ctx.cid);
+      let resolvedLocalCid = normalizeCid(logicalConv?.localConvId || ctx.cid);
+      let latestRouteMeta = null;
+
+      if (needsLazyMigration) {
+        let fallbackSlots = [];
+        if (dbHandle) {
+          try {
+            fallbackSlots = dbHandle
+              .prepare("SELECT id, name FROM gemini_slots WHERE enabled = 1 AND id != ? AND id != ?")
+              .all(ctx.slotId, logicalConv.activeSlotId)
+              .map((r) => ({ slotId: String(r.id), slotName: String(r.name || r.id) }));
+          } catch {}
+        }
+
+        const migOutcome = await migrationManager.executeLazyMigrationOrSend({
+          localConvId: resolvedLocalCid,
+          ownerUserId: ctx.userId,
+          targetSlotId: ctx.slotId,
+          latestUserMessage: body.prompt,
+          isTemporary: false,
+          fallbackSlots,
+          sendOnSlotFn: async ({ slotId: sendSlotId, upstreamConvId: sendUpstreamCid, prompt: sendPrompt }) => {
+            const sendRuntime =
+              sendSlotId === ctx.slotId
+                ? ctx.runtime
+                : slotPool.getSlotRuntime(sendSlotId, { createIfMissing: true });
+            const r = await chatApi.streamChatMessage(
+              sendRuntime,
+              {
+                userId: ctx.userId,
+                cid: sendUpstreamCid,
+                requestId,
+                prompt: sendPrompt,
+                mode: body.mode,
+                model: body.model,
+                thinkingLevel: body.thinkingLevel,
+                tools: body.tools,
+                uploads: body.uploads,
+                stagedFiles,
+                gemId: body.gemId,
+                temporary: false,
+                imageAspectRatio: body.imageAspectRatio,
+                imageFormat: body.imageFormat,
+                signal: jobController.signal,
+                heartbeatIntervalMs: sseHeartbeatIntervalMs,
+              },
+              createStreamEmitter(resolvedLocalCid)
+            );
+            return {
+              ...r,
+              upstreamConvId: normalizeCid(r?.cid || ""),
+              assistantMarkdown: r?.turn?.markdown ?? "",
+              thinking: r?.turn?.thinking || {},
+            };
+          },
+        });
+
+        result = migOutcome.result;
+        activeSlotIdAfterSend = migOutcome.toSlotId || ctx.slotId;
+        activeRuntimeAfterSend =
+          activeSlotIdAfterSend === ctx.slotId
+            ? ctx.runtime
+            : slotPool.getSlotRuntime(activeSlotIdAfterSend, { createIfMissing: true });
+        activeUpstreamCid = normalizeCid(migOutcome.upstreamConvId || result?.cid || "");
+        latestRouteMeta = migOutcome.routeMeta || migrationManager.getRouteMeta(resolvedLocalCid);
+      } else {
+        const sendUpstreamCid = !isTemporary && logicalConv?.upstreamConvId ? logicalConv.upstreamConvId : ctx.cid;
+        result = await chatApi.streamChatMessage(
+          ctx.runtime,
+          {
+            userId: ctx.userId,
+            cid: sendUpstreamCid,
+            requestId,
+            prompt: body.prompt,
+            mode: body.mode,
+            model: body.model,
+            thinkingLevel: body.thinkingLevel,
+            tools: body.tools,
+            uploads: body.uploads,
+            stagedFiles,
+            gemId: body.gemId,
+            temporary: isTemporary,
+            imageAspectRatio: body.imageAspectRatio,
+            imageFormat: body.imageFormat,
+            signal: jobController.signal,
+            heartbeatIntervalMs: sseHeartbeatIntervalMs,
+          },
+          createStreamEmitter(resolvedLocalCid)
+        );
+
+        activeUpstreamCid = normalizeCid(result?.cid || sendUpstreamCid || job.cid);
+        if (!resolvedLocalCid) resolvedLocalCid = activeUpstreamCid;
+
+        if (!isTemporary && migrationManager && resolvedLocalCid) {
+          try {
+            migrationManager.ensureLogicalConversation({
+              localConvId: resolvedLocalCid,
+              ownerUserId: ctx.userId,
+              title: provisionalTitle || "新对话",
+              activeSlotId: ctx.slotId,
+              upstreamConvId: activeUpstreamCid || resolvedLocalCid,
+              mode: body.mode || "chat",
+              model: body.model || "",
+            });
+            migrationManager.appendCleanTurn(resolvedLocalCid, {
+              role: "user",
+              markdown: String(body.prompt || ""),
+              sourceSlotId: ctx.slotId,
+              sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
+            });
+            if (result?.turn && typeof result.turn.markdown === "string") {
+              migrationManager.appendCleanTurn(resolvedLocalCid, {
+                role: "assistant",
+                markdown: result.turn.markdown,
+                thinking: result.turn.thinking || {},
+                sourceSlotId: ctx.slotId,
+                sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
+              });
+            }
+            latestRouteMeta = migrationManager.getRouteMeta(resolvedLocalCid);
+          } catch {}
+        }
+      }
+
+      // Strict Assistant-Only Local Bridge Protocol Interceptor (<local_bridge_call>)
+      if (bridgeStore && bridgeGateway && result?.turn?.markdown && !result?.stopped && !jobController.signal.aborted) {
+        const bridgeCycle = await executeBridgeInterceptCycle({
+          assistantText: result.turn.markdown,
+          role: "assistant",
+          callerUserId: ctx.userId,
+          localConvId: resolvedLocalCid || activeUpstreamCid,
+          bridgeStore,
+          bridgeGateway,
+          migrationManager: isTemporary ? null : migrationManager,
+          emit: (ev, payload) =>
+            broadcastEvent(ev, {
+              ...(payload && typeof payload === "object" ? payload : {}),
+              cid: resolvedLocalCid || activeUpstreamCid,
+            }),
+          signal: jobController.signal,
+          continueWithPromptFn: async (resultMsg) => {
+            const followUp = await chatApi.streamChatMessage(
+              activeRuntimeAfterSend,
+              {
+                userId: ctx.userId,
+                cid: activeUpstreamCid,
+                requestId: generateRequestId("bridge"),
+                prompt: resultMsg,
+                mode: body.mode,
+                model: body.model,
+                thinkingLevel: body.thinkingLevel,
+                tools: body.tools,
+                temporary: isTemporary,
+                signal: jobController.signal,
+                heartbeatIntervalMs: sseHeartbeatIntervalMs,
+              },
+              createStreamEmitter(resolvedLocalCid)
+            );
+            if (followUp?.turn) {
+              result = followUp;
+              if (!isTemporary && migrationManager && resolvedLocalCid) {
+                try {
+                  migrationManager.appendCleanTurn(resolvedLocalCid, {
+                    role: "assistant",
+                    markdown: String(followUp.turn.markdown || ""),
+                    thinking: followUp.turn.thinking || {},
+                    sourceSlotId: activeSlotIdAfterSend,
+                    sourceUpstreamCid: activeUpstreamCid,
+                  });
+                } catch {}
+              }
+            }
+            return followUp;
+          },
+        });
+        if (bridgeCycle?.intercepted && resolvedLocalCid && migrationManager) {
+          latestRouteMeta = migrationManager.getRouteMeta(resolvedLocalCid);
+        }
+      }
+
+      if (latestRouteMeta) {
+        broadcastEvent("route_meta", {
+          cid: resolvedLocalCid || activeUpstreamCid,
+          routeMeta: latestRouteMeta,
+        });
+      }
+
+      if (deferredDonePayload && !job.terminalEmitted) {
+        broadcastEvent("done", {
+          ...deferredDonePayload,
+          ...(latestRouteMeta ? { routeMeta: latestRouteMeta } : {}),
+        });
+      }
+
+      const finalCid = normalizeCid(resolvedLocalCid || activeUpstreamCid || result?.cid || job.cid);
+      const ownerRegisterCid = normalizeCid(activeUpstreamCid || finalCid);
+      if (ownerRegisterCid && typeof slotPool.registerConversationOwner === "function") {
+        slotPool.registerConversationOwner(ownerRegisterCid, {
+          slotId: activeSlotIdAfterSend,
           userId: ctx.userId,
           isTemp: isTemporary,
         });
       }
-      if (!isTemporary && finalCid && result?.turn) {
-        registerScheduledChipsFromTurns(ctx.slotId, ctx.userId, finalCid, [result.turn]);
+      if (!isTemporary && ownerRegisterCid && result?.turn) {
+        registerScheduledChipsFromTurns(activeSlotIdAfterSend, ctx.userId, ownerRegisterCid, [result.turn]);
       }
-      invalidateSlotListSwr(ctx.slotId);
+      invalidateSlotListSwr(activeSlotIdAfterSend);
       const hasTurnContent = Boolean(
         result?.turn &&
           (String(result.turn.markdown || "").trim() ||
@@ -1854,10 +2292,10 @@ export function createWorkspaceRouter({
             (Array.isArray(result.turn.canvases) && result.turn.canvases.length > 0) ||
             (Array.isArray(result.turn.interactiveCards) && result.turn.interactiveCards.length > 0))
       );
-      if (!isTemporary && finalCid && slotPool?.localTextCache?.enabled) {
+      if (!isTemporary && ownerRegisterCid && slotPool?.localTextCache?.enabled) {
         if (result?.turn && (!result?.stopped || hasTurnContent)) {
-          const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, ctx.runtime, finalCid);
-          slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
+          const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, activeRuntimeAfterSend, ownerRegisterCid);
+          slotPool.localTextCache.appendChatTurnText(activeSlotIdAfterSend, ownerRegisterCid, {
             userId: ctx.userId,
             prompt: body.prompt,
             modelTurn: result.turn,
@@ -1865,12 +2303,12 @@ export function createWorkspaceRouter({
             mode: body.mode || "chat",
             hasComputerUse: Boolean(result?.hasComputer),
             stopped: Boolean(result?.stopped),
-            isContinuation: Boolean(ctx.cid),
+            isContinuation: Boolean(ctx.cid) && !needsLazyMigration,
             mediaUrlMap,
           });
-          scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
+          scheduleSmartTitleSync(activeSlotIdAfterSend, ownerRegisterCid, provisionalTitle);
         } else if (result?.stopped) {
-          slotPool.localTextCache.markConversationStopped?.(ctx.slotId, finalCid);
+          slotPool.localTextCache.markConversationStopped?.(activeSlotIdAfterSend, ownerRegisterCid);
         }
       }
     } catch (err) {
@@ -2064,11 +2502,12 @@ export function createWorkspaceRouter({
     });
 
     try {
-      await chatApi.editUserTurn(
+      const upstreamCid = ctx.logicalConv?.upstreamConvId || ctx.cid;
+      const editRes = await chatApi.editUserTurn(
         ctx.runtime,
         {
           userId: ctx.userId,
-          cid: ctx.cid,
+          cid: upstreamCid,
           requestId,
           turnIndex,
           prompt: body.prompt,
@@ -2077,12 +2516,23 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      if (migrationManager && ctx.cid) {
+        try {
+          migrationManager.syncEditAndResendTimeline(ctx.cid, turnIndex, {
+            newUserMarkdown: String(body.prompt || ""),
+            newAssistantMarkdown: editRes?.turn?.markdown,
+            thinking: editRes?.turn?.thinking || {},
+            sourceSlotId: ctx.slotId,
+            sourceUpstreamCid: upstreamCid,
+          });
+        } catch {}
+      }
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.logicalConv?.upstreamConvId || ctx.cid);
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
@@ -2123,11 +2573,12 @@ export function createWorkspaceRouter({
     });
 
     try {
-      await chatApi.regenerateTurn(
+      const upstreamCid = ctx.logicalConv?.upstreamConvId || ctx.cid;
+      const regenRes = await chatApi.regenerateTurn(
         ctx.runtime,
         {
           userId: ctx.userId,
-          cid: ctx.cid,
+          cid: upstreamCid,
           requestId,
           turnIndex,
           signal: sse.signal,
@@ -2135,11 +2586,21 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      if (migrationManager && ctx.cid && regenRes?.turn?.markdown !== undefined) {
+        try {
+          migrationManager.syncRegenerateTimeline(ctx.cid, {
+            newAssistantMarkdown: regenRes.turn.markdown,
+            thinking: regenRes.turn.thinking || {},
+            sourceSlotId: ctx.slotId,
+            sourceUpstreamCid: upstreamCid,
+          });
+        } catch {}
+      }
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.logicalConv?.upstreamConvId || ctx.cid);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }

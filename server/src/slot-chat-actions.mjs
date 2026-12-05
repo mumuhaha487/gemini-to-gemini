@@ -28,6 +28,11 @@ import {
   normalizeThinkingLevel,
 } from "./stream-rpc-parser.mjs";
 import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
+import {
+  BridgeCircuitBreaker,
+  extractLocalBridgeCallFromAssistantText,
+  renderLocalBridgeResultMessage,
+} from "./bridge-protocol.mjs";
 
 /**
  * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
@@ -7973,3 +7978,5 @@ export async function downloadGeneratedFile(
     cleanupLink();
   }
 }
+
+export { executeBridgeInterceptCycle } from "./bridge-protocol.mjs";

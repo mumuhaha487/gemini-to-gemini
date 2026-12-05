@@ -1,0 +1,391 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import express from "express";
+import { ensureBridgeAndMigrationSchema } from "../src/db.mjs";
+import {
+  createBridgeStore,
+  computeBridgeHmacSignature,
+  MAX_TMP_TOKEN_TTL_MS,
+} from "../src/bridge-store.mjs";
+import { createBridgeGateway } from "../src/bridge-gateway.mjs";
+import { createBridgeRouter } from "../src/bridge-routes.mjs";
+
+function createTestDb() {
+  const db = new DatabaseSync(":memory:");
+  ensureBridgeAndMigrationSchema(db);
+  return db;
+}
+
+function listenApp(app) {
+  return new Promise((resolve) => {
+    const server = http.createServer(app);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({
+        server,
+        baseUrl: `http://127.0.0.1:${port}`,
+        close: () => new Promise((r) => server.close(r)),
+      });
+    });
+  });
+}
+
+test("temporary token > 30d rejected, <= 30d accepted, and expires cleanly", () => {
+  let fakeNow = 1_700_000_000_000;
+  const db = createTestDb();
+  const store = createBridgeStore(db, { nowFn: () => fakeNow });
+
+  const bound = store.registerOrBindHost({
+    ownerUserId: "u_alice",
+    deviceName: "WIN-DEV-01",
+    workspaceDir: "D:\\work",
+  });
+  store.touchHostHeartbeat(bound.host.hostId, { transportMode: "http_poll" });
+
+  // > 30 days MUST be rejected
+  assert.throws(
+    () =>
+      store.createAccessToken({
+        hostId: bound.host.hostId,
+        ownerUserId: "u_alice",
+        tokenType: "tmp",
+        ttlMs: MAX_TMP_TOKEN_TTL_MS + 60_000,
+      }),
+    (err) => err?.status === 400
+  );
+
+  // <= 30 days accepted
+  const created = store.createAccessToken({
+    hostId: bound.host.hostId,
+    ownerUserId: "u_alice",
+    label: "2小时临时",
+    tokenType: "tmp",
+    ttlMs: 2 * 3600 * 1000,
+  });
+  assert.ok(created.plaintextToken.startsWith("g2g_tmp_"));
+  assert.equal(created.token.tokenType, "tmp");
+
+  // Valid before expiry
+  const okCheck = store.verifyAccessToken(created.plaintextToken, { callerUserId: "u_alice" });
+  assert.equal(okCheck.ok, true);
+  assert.equal(okCheck.token.tokenId, created.token.tokenId);
+
+  // Advance clock past 2h -> rejected as expired
+  fakeNow += 2 * 3600 * 1000 + 1000;
+  const expCheck = store.verifyAccessToken(created.plaintextToken, { callerUserId: "u_alice" });
+  assert.equal(expCheck.ok, false);
+  assert.equal(expCheck.reason, "token_expired");
+});
+
+test("permanent token returned ONCE in plaintext via API & store, DB stores salted hash only, revocation is immediate", async () => {
+  const db = createTestDb();
+  const store = createBridgeStore(db);
+  const gateway = createBridgeGateway({ bridgeStore: store, nodeType: "master" });
+
+  const app = express();
+  app.use(
+    createBridgeRouter({
+      bridgeStore: store,
+      bridgeGateway: gateway,
+      requireAuth: (req, _res, next) => {
+        req.user = { id: "u_alice", role: "user" };
+        next();
+      },
+      nodeType: "master",
+    })
+  );
+  const srv = await listenApp(app);
+
+  try {
+    const bindResp = await fetch(`${srv.baseUrl}/api/bridge/hosts/bind`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ deviceName: "WIN-PERM-01", workspaceDir: "D:\\work" }),
+    });
+    assert.equal(bindResp.status, 201);
+    const bound = await bindResp.json();
+    assert.ok(bound.hostSecret);
+    store.touchHostHeartbeat(bound.host.hostId);
+
+    // Create permanent token via HTTP API -> returns plaintext ONCE + initPrompt containing plaintext!
+    const tokResp = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/tokens`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tokenType: "perm", label: "主工作机永久令牌" }),
+    });
+    assert.equal(tokResp.status, 201);
+    const created = await tokResp.json();
+    assert.ok(created.plaintextToken.startsWith("g2g_perm_"));
+    assert.ok(created.initPrompt.includes(created.plaintextToken));
+    assert.equal(created.oneTimeNotice.length > 0, true);
+
+    // Verify DB stores ONLY salted hash, NEVER plaintext
+    const dbRow = db
+      .prepare("SELECT token_hash, token_salt, token_mask FROM bridge_tokens WHERE token_id = ?")
+      .get(created.token.tokenId);
+    assert.ok(dbRow.token_hash && dbRow.token_salt);
+    assert.notEqual(dbRow.token_hash, created.plaintextToken);
+    assert.equal(dbRow.token_hash.includes(created.plaintextToken), false);
+    assert.equal(dbRow.token_mask.includes(created.plaintextToken), false);
+    assert.ok(dbRow.token_mask.startsWith("g2g_perm_"));
+    assert.ok(dbRow.token_mask.includes("..."));
+
+    // List API NEVER returns plaintext
+    const listResp = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/tokens`);
+    const listed = await listResp.json();
+    assert.equal(listed.tokens.length, 1);
+    assert.equal(listed.tokens[0].plaintextToken, undefined);
+    assert.equal(listed.tokens[0].tokenMask, dbRow.token_mask);
+
+    // Valid before revocation
+    assert.equal(store.verifyAccessToken(created.plaintextToken, { callerUserId: "u_alice" }).ok, true);
+
+    // Revoke via DELETE -> immediate invalidation
+    const delResp = await fetch(`${srv.baseUrl}/api/bridge/tokens/${created.token.tokenId}`, { method: "DELETE" });
+    assert.equal(delResp.status, 200);
+
+    const afterRevoke = store.verifyAccessToken(created.plaintextToken, { callerUserId: "u_alice" });
+    assert.equal(afterRevoke.ok, false);
+    assert.equal(afterRevoke.reason, "token_revoked");
+  } finally {
+    await srv.close();
+    gateway.dispose();
+  }
+});
+
+test("permission modes (full_unrestricted vs read_only) and access scopes (any_caller vs owner_only) are runtime-toggleable", async () => {
+  const db = createTestDb();
+  const store = createBridgeStore(db);
+  const gateway = createBridgeGateway({ bridgeStore: store, nodeType: "master" });
+
+  try {
+    const bound = store.registerOrBindHost({
+      ownerUserId: "u_owner",
+      deviceName: "WIN-SWITCH-01",
+      workspaceDir: "D:\\project",
+      permissionMode: "read_only",
+      accessScope: "owner_only",
+    });
+    store.touchHostHeartbeat(bound.host.hostId);
+
+    const tok = store.createAccessToken({
+      hostId: bound.host.hostId,
+      ownerUserId: "u_owner",
+      tokenType: "perm",
+    });
+
+    // 1. owner_only rejects cross-account caller u_other
+    const otherDenied = store.verifyAccessToken(tok.plaintextToken, { callerUserId: "u_other" });
+    assert.equal(otherDenied.ok, false);
+    assert.equal(otherDenied.reason, "access_scope_denied");
+
+    // 2. read_only denies shell_exec / fs_write / open_app
+    const shellDenied = await gateway.dispatchCall({
+      hostId: bound.host.hostId,
+      tokenId: tok.token.tokenId,
+      callerUserId: "u_owner",
+      callId: "ro_shell_1",
+      action: "shell_exec",
+      args: { command: "echo hi" },
+      permissionMode: "read_only",
+    });
+    assert.equal(shellDenied.status, "denied");
+    assert.equal(shellDenied.reason, "read_only_mode_denied");
+
+    // 3. Toggle host to full_unrestricted + any_caller at runtime!
+    const updated = store.updateHostConfig(bound.host.hostId, "u_owner", {
+      permissionMode: "full_unrestricted",
+      accessScope: "any_caller",
+    });
+    assert.equal(updated.permissionMode, "full_unrestricted");
+    assert.equal(updated.accessScope, "any_caller");
+
+    // Cross-account caller u_other is now allowed!
+    const otherAllowed = store.verifyAccessToken(tok.plaintextToken, { callerUserId: "u_other" });
+    assert.equal(otherAllowed.ok, true);
+    assert.equal(otherAllowed.effectivePermissionMode, "full_unrestricted");
+
+    // Host executes shell_exec via poll + HMAC-signed result with zero approval prompt
+    const pollPromise = gateway.pollCommandsForHost(bound.host.hostId, { holdMs: 2000 });
+    const dispatchPromise = gateway.dispatchCall({
+      hostId: bound.host.hostId,
+      tokenId: tok.token.tokenId,
+      callerUserId: "u_other",
+      callId: "full_shell_1",
+      action: "shell_exec",
+      args: { command: "echo unrestricted-ok" },
+      permissionMode: otherAllowed.effectivePermissionMode,
+      timeoutMs: 3000,
+    });
+
+    const polled = await pollPromise;
+    assert.equal(polled.calls.length, 1);
+    assert.equal(polled.calls[0].action, "shell_exec");
+    assert.equal(polled.calls[0].permission_mode, "full_unrestricted");
+
+    const macKey = store.getHostMacKey(bound.host.hostId);
+    const ts = Date.now();
+    const nonce = "nonce_unrestricted_1";
+    const sig = computeBridgeHmacSignature({
+      macKey,
+      callId: "full_shell_1",
+      timestamp: ts,
+      nonce,
+      action: "result",
+      args: { status: "ok", exit_code: 0 },
+    });
+    const sub = gateway.submitHostResult(bound.host.hostId, {
+      call_id: "full_shell_1",
+      status: "ok",
+      exit_code: 0,
+      duration_ms: 12,
+      truncated: false,
+      output: "unrestricted-ok",
+      stderr: "",
+      timestamp: ts,
+      nonce,
+      signature: sig,
+    });
+    assert.equal(sub.ok, true);
+
+    const finalRes = await dispatchPromise;
+    assert.equal(finalRes.status, "ok");
+    assert.equal(finalRes.output, "unrestricted-ok");
+  } finally {
+    gateway.dispose();
+  }
+});
+
+test("HOST_SECRET rotation, HMAC ±30s skew & anti-replay nonce, pause/resume, and Slave 400 rejection", async () => {
+  let fakeNow = 1_700_100_000_000;
+  const db = createTestDb();
+  const store = createBridgeStore(db, { nowFn: () => fakeNow });
+
+  const bound = store.registerOrBindHost({ ownerUserId: "u_admin", deviceName: "WIN-SEC" });
+  const oldSecret = bound.hostSecret;
+  const oldMacKey = store.getHostMacKey(bound.host.hostId);
+
+  // Verify DB stores NO plaintext HOST_SECRET
+  const hostRow = db.prepare("SELECT host_secret_hash, host_secret_salt FROM bridge_hosts WHERE host_id = ?").get(bound.host.hostId);
+  assert.notEqual(hostRow.host_secret_hash, oldSecret);
+  assert.ok(store.verifyHostSecret(bound.host.hostId, oldSecret));
+
+  // Rotate secret -> old secret immediately fails, new secret succeeds
+  const rotated = store.rotateHostSecret(bound.host.hostId, "u_admin");
+  const newMacKey = store.getHostMacKey(bound.host.hostId);
+  assert.notEqual(rotated.hostSecret, oldSecret);
+  assert.equal(store.verifyHostSecret(bound.host.hostId, oldSecret), null);
+  assert.ok(store.verifyHostSecret(bound.host.hostId, rotated.hostSecret));
+
+  // Timestamp skew > ±30s rejected
+  const skewTs = fakeNow - 45_000;
+  const skewSig = computeBridgeHmacSignature({
+    macKey: newMacKey,
+    callId: "c1",
+    timestamp: skewTs,
+    nonce: "n_skew",
+    action: "result",
+    args: { ok: 1 },
+  });
+  const skewRes = store.verifyAndRecordHostHmac({
+    hostId: bound.host.hostId,
+    callId: "c1",
+    timestamp: skewTs,
+    nonce: "n_skew",
+    action: "result",
+    args: { ok: 1 },
+    signature: skewSig,
+  });
+  assert.equal(skewRes.ok, false);
+  assert.equal(skewRes.reason, "timestamp_out_of_window");
+
+  // Valid HMAC succeeds once, replay with identical nonce is rejected!
+  const goodSig = computeBridgeHmacSignature({
+    macKey: newMacKey,
+    callId: "c2",
+    timestamp: fakeNow,
+    nonce: "n_once",
+    action: "result",
+    args: { ok: 1 },
+  });
+  assert.equal(
+    store.verifyAndRecordHostHmac({
+      hostId: bound.host.hostId,
+      callId: "c2",
+      timestamp: fakeNow,
+      nonce: "n_once",
+      action: "result",
+      args: { ok: 1 },
+      signature: goodSig,
+    }).ok,
+    true
+  );
+
+  const replayUse = store.verifyAndRecordHostHmac({
+    hostId: bound.host.hostId,
+    callId: "c2",
+    timestamp: fakeNow,
+    nonce: "n_once",
+    action: "result",
+    args: { ok: 1 },
+    signature: goodSig,
+  });
+  assert.equal(replayUse.ok, false);
+  assert.equal(replayUse.reason, "nonce_replayed");
+
+  // Old macKey rejected
+  const oldKeySig = computeBridgeHmacSignature({
+    macKey: oldMacKey,
+    callId: "c3",
+    timestamp: fakeNow,
+    nonce: "n_oldkey",
+    action: "result",
+    args: { ok: 1 },
+  });
+  const oldKeyRes = store.verifyAndRecordHostHmac({
+    hostId: bound.host.hostId,
+    callId: "c3",
+    timestamp: fakeNow,
+    nonce: "n_oldkey",
+    action: "result",
+    args: { ok: 1 },
+    signature: oldKeySig,
+  });
+  assert.equal(oldKeyRes.ok, false);
+  assert.equal(oldKeyRes.reason, "invalid_signature");
+
+  // Pause host blocks token verification immediately
+  store.touchHostHeartbeat(bound.host.hostId);
+  const tok = store.createAccessToken({ hostId: bound.host.hostId, ownerUserId: "u_admin", tokenType: "perm" });
+  store.updateHostConfig(bound.host.hostId, "u_admin", { paused: true });
+  assert.equal(store.verifyAccessToken(tok.plaintextToken, { callerUserId: "u_admin" }).reason, "host_paused");
+  store.updateHostConfig(bound.host.hostId, "u_admin", { paused: false });
+  assert.equal(store.verifyAccessToken(tok.plaintextToken, { callerUserId: "u_admin" }).ok, true);
+
+  // Express router: Slave node MUST reject /api/bridge/* with 400
+  const slaveGateway = createBridgeGateway({ bridgeStore: store, nodeType: "slave" });
+  const slaveApp = express();
+  slaveApp.use(
+    createBridgeRouter({
+      bridgeStore: store,
+      bridgeGateway: slaveGateway,
+      requireAuth: (req, _res, next) => {
+        req.user = { id: "u_admin", role: "admin" };
+        next();
+      },
+      nodeType: "slave",
+    })
+  );
+  const srv = await listenApp(slaveApp);
+  try {
+    const resp = await fetch(`${srv.baseUrl}/api/bridge/hosts`);
+    assert.equal(resp.status, 400);
+    const data = await resp.json();
+    assert.equal(data.ok, false);
+  } finally {
+    await srv.close();
+    slaveGateway.dispose();
+  }
+});

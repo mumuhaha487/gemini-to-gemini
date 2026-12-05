@@ -1,0 +1,967 @@
+import crypto from "node:crypto";
+import { ensureBridgeAndMigrationSchema } from "./db.mjs";
+import { renderSlotMigrationContextPrompt } from "./bridge-protocol.mjs";
+
+export const MAX_MIGRATION_CONTEXT_BYTES = 20 * 1024; // Hard 20KB flat packing ceiling
+export const DEFAULT_RECENT_TURNS_MAX = 6;
+export const DEFAULT_RECENT_TURNS_MIN = 4;
+
+function normalizeConvId(raw) {
+  return String(raw ?? "").trim().replace(/^c_/, "").trim();
+}
+
+function utf8Bytes(str) {
+  return Buffer.byteLength(String(str ?? ""), "utf8");
+}
+
+function truncateUtf8(str, maxBytes) {
+  const s = String(str ?? "");
+  if (utf8Bytes(s) <= maxBytes) return s;
+  const buf = Buffer.from(s, "utf8");
+  let out = buf.subarray(0, Math.max(0, maxBytes - 4)).toString("utf8");
+  if (out.endsWith("\uFFFD")) out = out.slice(0, -1);
+  return `${out}…`;
+}
+
+/**
+ * Single-layer truncation of early turns (> recent 4-6 turns):
+ * strips verbose code/log blocks, preserves goals, conclusions & file paths,
+ * and replaces cross-slot inaccessible cloud attachments with explicit text placeholders.
+ */
+export function summarizeEarlyTurnsSingleLayer(earlyTurns = [], maxBytes = 4096) {
+  if (!Array.isArray(earlyTurns) || earlyTurns.length === 0) return "";
+  const lines = [];
+  for (const t of earlyTurns) {
+    if (!t || t.isMigrationInjection) continue;
+    const roleTag = t.role === "user" ? "用户" : t.role === "bridge_result" ? "桥接返回" : "助手";
+    let body = String(t.markdown || "").trim();
+
+    // Strip huge fenced code/log blocks (> 180 chars) into compact single-line summaries
+    body = body.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, codeBody) => {
+      const len = String(codeBody || "").length;
+      if (len <= 180) return `\`${String(codeBody || "").replace(/\s+/g, " ").trim()}\``;
+      return `[代码/日志片段已裁剪，共 ${len} 字符]`;
+    });
+
+    body = body.replace(/\s+/g, " ").trim();
+    if (body.length > 260) {
+      body = `${body.slice(0, 250)}…`;
+    }
+
+    // Replace cloud attachments/images that cannot be fetched across Google slots
+    const atts = Array.isArray(t.attachmentsMeta) ? t.attachmentsMeta : [];
+    const attNotes = atts
+      .map((a) => {
+        const name = String(a?.name || a?.filename || "未命名附件").trim();
+        const mime = String(a?.mimeType || a?.kind || "file").trim();
+        return `[历史云端附件：${name} (${mime}) — 跨槽位不可直接读取，如需查看请用本机 fs_read 重新读取]`;
+      })
+      .join(" ");
+
+    const entry = `- [${roleTag}] ${body}${attNotes ? ` ${attNotes}` : ""}`.trim();
+    if (entry.length > 10) lines.push(entry);
+  }
+  const joined = lines.join("\n");
+  return truncateUtf8(joined, maxBytes);
+}
+
+export function createConversationMigrationManager({
+  dbHandle,
+  bridgeStore = null,
+  bridgeGateway = null,
+  nowFn = () => Date.now(),
+} = {}) {
+  if (!dbHandle || typeof dbHandle.prepare !== "function") {
+    throw new Error("createConversationMigrationManager requires a valid node:sqlite DatabaseSync handle");
+  }
+  ensureBridgeAndMigrationSchema(dbHandle);
+
+  const now = () => Number(nowFn());
+
+  // Per-local_conv_id async mutex locks to prevent duplicate upstream conversation creation on concurrent sends
+  const migrationLocks = new Map();
+
+  async function withMigrationLock(localConvId, fn) {
+    const key = normalizeConvId(localConvId);
+    if (!key) return await fn();
+    const prev = migrationLocks.get(key) || Promise.resolve();
+    let release;
+    const next = new Promise((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    migrationLocks.set(key, chained);
+
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (migrationLocks.get(key) === chained) {
+        migrationLocks.delete(key);
+      }
+    }
+  }
+
+  function resolveSlotDisplayName(slotId, fallback = "") {
+    if (fallback && String(fallback).trim()) return String(fallback).trim();
+    const sid = String(slotId ?? "").trim();
+    if (!sid) return "未分配槽位";
+    try {
+      const row = dbHandle.prepare("SELECT name FROM gemini_slots WHERE id = ?").get(sid);
+      if (row?.name) return String(row.name);
+    } catch {}
+    return sid;
+  }
+
+  function ensureLogicalConversation({
+    localConvId = "",
+    ownerUserId = "",
+    title = "新对话",
+    activeSlotId = "",
+    activeSlotName = "",
+    upstreamConvId = "",
+    mode = "chat",
+    model = "",
+    pinned = false,
+  } = {}) {
+    const uid = String(ownerUserId ?? "").trim();
+    const cleanUpstream = normalizeConvId(upstreamConvId);
+    const cleanLocal = normalizeConvId(localConvId) || cleanUpstream || `lc_${crypto.randomBytes(8).toString("hex")}`;
+    const existing = dbHandle
+      .prepare("SELECT * FROM logical_conversations WHERE local_conv_id = ?")
+      .get(cleanLocal);
+
+    const ts = now();
+    const resolvedSlotName = resolveSlotDisplayName(activeSlotId, activeSlotName);
+
+    if (existing) {
+      const nextTitle =
+        title && title !== "新对话" && title !== "Untitled Chat" ? String(title).slice(0, 200) : existing.title;
+      const nextSlotId = existing.active_slot_id || String(activeSlotId || "");
+      const nextSlotName = existing.active_slot_name || resolvedSlotName;
+      const nextUpstream = existing.upstream_conv_id || cleanUpstream;
+      dbHandle
+        .prepare(
+          `UPDATE logical_conversations
+           SET title = ?, active_slot_id = ?, active_slot_name = ?, upstream_conv_id = ?,
+               mode = CASE WHEN ? <> '' THEN ? ELSE mode END,
+               model = CASE WHEN ? <> '' THEN ? ELSE model END,
+               updated_at = ?
+           WHERE local_conv_id = ?`
+        )
+        .run(
+          nextTitle,
+          nextSlotId,
+          nextSlotName,
+          nextUpstream,
+          String(mode || ""),
+          String(mode || ""),
+          String(model || ""),
+          String(model || ""),
+          ts,
+          cleanLocal
+        );
+      return getLogicalConversation(cleanLocal);
+    }
+
+    dbHandle
+      .prepare(
+        `INSERT INTO logical_conversations(
+           local_conv_id, owner_user_id, title,
+           active_slot_id, active_slot_name, upstream_conv_id,
+           migration_gen, pinned, mode, model,
+           active_bridge_host_id, active_bridge_token_id, active_bridge_session_id,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, '', '', '', ?, ?)`
+      )
+      .run(
+        cleanLocal,
+        uid,
+        String(title || "新对话").slice(0, 200),
+        String(activeSlotId || ""),
+        resolvedSlotName,
+        cleanUpstream,
+        pinned ? 1 : 0,
+        String(mode || "chat"),
+        String(model || ""),
+        ts,
+        ts
+      );
+    return getLogicalConversation(cleanLocal);
+  }
+
+  function getLogicalConversation(localConvId) {
+    const cleanLocal = normalizeConvId(localConvId);
+    if (!cleanLocal) return null;
+    const row = dbHandle
+      .prepare("SELECT * FROM logical_conversations WHERE local_conv_id = ?")
+      .get(cleanLocal);
+    if (!row) return null;
+    return {
+      localConvId: row.local_conv_id,
+      ownerUserId: row.owner_user_id,
+      title: row.title,
+      activeSlotId: row.active_slot_id,
+      activeSlotName: row.active_slot_name || resolveSlotDisplayName(row.active_slot_id),
+      upstreamConvId: row.upstream_conv_id,
+      migrationGen: Number(row.migration_gen || 0),
+      pinned: Boolean(row.pinned),
+      mode: row.mode || "chat",
+      model: row.model || "",
+      activeBridgeHostId: row.active_bridge_host_id || "",
+      activeBridgeTokenId: row.active_bridge_token_id || "",
+      activeBridgeSessionId: row.active_bridge_session_id || "",
+      createdAt: Number(row.created_at || 0),
+      updatedAt: Number(row.updated_at || 0),
+    };
+  }
+
+  function listLogicalConversationsForUser(ownerUserId) {
+    const uid = String(ownerUserId ?? "").trim();
+    if (!uid) return [];
+    const rows = dbHandle
+      .prepare(
+        `SELECT * FROM logical_conversations
+         WHERE owner_user_id = ?
+         ORDER BY pinned DESC, updated_at DESC`
+      )
+      .all(uid);
+    return rows.map((row) => ({
+      localConvId: row.local_conv_id,
+      cid: row.local_conv_id,
+      id: row.local_conv_id,
+      ownerUserId: row.owner_user_id,
+      title: row.title || "新对话",
+      activeSlotId: row.active_slot_id,
+      activeSlotName: row.active_slot_name || resolveSlotDisplayName(row.active_slot_id),
+      upstreamConvId: row.upstream_conv_id,
+      migrationGen: Number(row.migration_gen || 0),
+      pinned: Boolean(row.pinned),
+      mode: row.mode || "chat",
+      model: row.model || "",
+      updatedAt: Number(row.updated_at || 0),
+      routeMeta: buildRouteMeta(row),
+    }));
+  }
+
+  function buildRouteMeta(logicalRowOrObj) {
+    if (!logicalRowOrObj) return null;
+    const localConvId = logicalRowOrObj.localConvId || logicalRowOrObj.local_conv_id;
+    const activeSlotId = logicalRowOrObj.activeSlotId ?? logicalRowOrObj.active_slot_id ?? "";
+    const activeSlotName =
+      logicalRowOrObj.activeSlotName ||
+      logicalRowOrObj.active_slot_name ||
+      resolveSlotDisplayName(activeSlotId);
+    const upstreamConvId = logicalRowOrObj.upstreamConvId ?? logicalRowOrObj.upstream_conv_id ?? "";
+    const migrationGen = Number(logicalRowOrObj.migrationGen ?? logicalRowOrObj.migration_gen ?? 0);
+
+    const historyRows = dbHandle
+      .prepare(
+        `SELECT migration_gen, from_slot_id, from_slot_name, from_upstream_cid,
+                to_slot_id, to_slot_name, to_upstream_cid, packed_bytes, status, reason, created_at
+         FROM slot_migration_history
+         WHERE local_conv_id = ? AND status = 'committed'
+         ORDER BY migration_gen ASC, id ASC`
+      )
+      .all(localConvId);
+
+    const chain = [];
+    if (historyRows.length > 0) {
+      const first = historyRows[0];
+      chain.push({
+        gen: 0,
+        slotId: first.from_slot_id,
+        slotName: first.from_slot_name || resolveSlotDisplayName(first.from_slot_id),
+        upstreamConvId: first.from_upstream_cid,
+      });
+      for (const h of historyRows) {
+        chain.push({
+          gen: Number(h.migration_gen || 0),
+          slotId: h.to_slot_id,
+          slotName: h.to_slot_name || resolveSlotDisplayName(h.to_slot_id),
+          upstreamConvId: h.to_upstream_cid,
+          packedBytes: Number(h.packed_bytes || 0),
+          migratedAt: Number(h.created_at || 0),
+        });
+      }
+    } else if (activeSlotId || upstreamConvId) {
+      chain.push({
+        gen: 0,
+        slotId: activeSlotId,
+        slotName: activeSlotName,
+        upstreamConvId: upstreamConvId || localConvId,
+      });
+    }
+
+    const shortUpstream = upstreamConvId || localConvId;
+    const badgeLabel =
+      migrationGen > 0
+        ? `${activeSlotName} · 官网 ID: ${shortUpstream}（已接续 ${migrationGen} 次）`
+        : `${activeSlotName} · 官网 ID: ${shortUpstream}`;
+
+    const chainText = chain
+      .map((hop) => `${hop.slotName}:#${hop.upstreamConvId}`)
+      .join(" → ");
+
+    return {
+      localConvId,
+      activeSlotId,
+      activeSlotName,
+      upstreamConvId: shortUpstream,
+      migrationGen,
+      badgeLabel,
+      chainText,
+      migrationChain: chain,
+    };
+  }
+
+  function getRouteMeta(localConvId) {
+    const conv = getLogicalConversation(localConvId);
+    return conv ? buildRouteMeta(conv) : null;
+  }
+
+  function recordActiveBridgeHandshake(localConvId, { hostId = "", tokenId = "", sessionId = "" } = {}) {
+    const cleanLocal = normalizeConvId(localConvId);
+    if (!cleanLocal || !hostId || !tokenId) return false;
+    const ts = now();
+    const info = dbHandle
+      .prepare(
+        `UPDATE logical_conversations
+         SET active_bridge_host_id = ?, active_bridge_token_id = ?, active_bridge_session_id = ?, updated_at = ?
+         WHERE local_conv_id = ?`
+      )
+      .run(String(hostId), String(tokenId), String(sessionId || ""), ts, cleanLocal);
+    return Number(info?.changes || 0) > 0;
+  }
+
+  // ==================== CLEAN TIMELINE SINGLE SOURCE OF TRUTH ====================
+
+  function getCleanTimeline(localConvId) {
+    const cleanLocal = normalizeConvId(localConvId);
+    if (!cleanLocal) return [];
+    const rows = dbHandle
+      .prepare(
+        `SELECT id, turn_index, role, markdown, thinking_json, attachments_meta_json, extra_json,
+                is_migration_injection, source_slot_id, source_upstream_cid, created_at, updated_at
+         FROM conversation_turns
+         WHERE local_conv_id = ? AND is_migration_injection = 0
+         ORDER BY turn_index ASC, id ASC`
+      )
+      .all(cleanLocal);
+
+    return rows.map((r) => {
+      let thinking = {};
+      let attachmentsMeta = [];
+      let extra = {};
+      try {
+        thinking = JSON.parse(r.thinking_json || "{}");
+      } catch {}
+      try {
+        attachmentsMeta = JSON.parse(r.attachments_meta_json || "[]");
+      } catch {}
+      try {
+        extra = JSON.parse(r.extra_json || "{}");
+      } catch {}
+      return {
+        id: r.id,
+        turnIndex: Number(r.turn_index),
+        role: r.role,
+        markdown: r.markdown || "",
+        thinking,
+        attachmentsMeta: Array.isArray(attachmentsMeta) ? attachmentsMeta : [],
+        extra,
+        isMigrationInjection: false,
+        sourceSlotId: r.source_slot_id || "",
+        sourceUpstreamCid: r.source_upstream_cid || "",
+        createdAt: Number(r.created_at || 0),
+        updatedAt: Number(r.updated_at || 0),
+      };
+    });
+  }
+
+  function appendCleanTurn(
+    localConvId,
+    {
+      role = "user",
+      markdown = "",
+      thinking = {},
+      attachmentsMeta = [],
+      extra = {},
+      sourceSlotId = "",
+      sourceUpstreamCid = "",
+      isMigrationInjection = false,
+    } = {}
+  ) {
+    // HARD RULE: Migration context injections MUST NEVER pollute the clean timeline!
+    if (isMigrationInjection || String(markdown || "").trimStart().startsWith("[SLOT_MIGRATION_CONTEXT]")) {
+      return null;
+    }
+    const cleanLocal = normalizeConvId(localConvId);
+    if (!cleanLocal) return null;
+    const safeRole = role === "model" ? "assistant" : ["user", "assistant", "bridge_result"].includes(role) ? role : "assistant";
+    const maxRow = dbHandle
+      .prepare(
+        `SELECT COALESCE(MAX(turn_index), -1) AS max_idx
+         FROM conversation_turns
+         WHERE local_conv_id = ? AND is_migration_injection = 0`
+      )
+      .get(cleanLocal);
+    const nextIdx = Number(maxRow?.max_idx ?? -1) + 1;
+    const ts = now();
+
+    dbHandle
+      .prepare(
+        `INSERT INTO conversation_turns(
+           local_conv_id, turn_index, role, markdown, thinking_json, attachments_meta_json, extra_json,
+           is_migration_injection, source_slot_id, source_upstream_cid, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+      )
+      .run(
+        cleanLocal,
+        nextIdx,
+        safeRole,
+        String(markdown ?? ""),
+        JSON.stringify(thinking && typeof thinking === "object" ? thinking : {}),
+        JSON.stringify(Array.isArray(attachmentsMeta) ? attachmentsMeta : []),
+        JSON.stringify(extra && typeof extra === "object" ? extra : {}),
+        String(sourceSlotId || ""),
+        String(sourceUpstreamCid || ""),
+        ts,
+        ts
+      );
+
+    dbHandle
+      .prepare("UPDATE logical_conversations SET updated_at = ? WHERE local_conv_id = ?")
+      .run(ts, cleanLocal);
+
+    return { localConvId: cleanLocal, turnIndex: nextIdx, role: safeRole };
+  }
+
+  function syncEditAndResendTimeline(
+    localConvId,
+    editTurnIndex,
+    { newUserMarkdown = "", newAssistantMarkdown = "", thinking = {}, extra = {}, sourceSlotId = "", sourceUpstreamCid = "" } = {}
+  ) {
+    const cleanLocal = normalizeConvId(localConvId);
+    const cutIdx = Math.max(0, Math.trunc(Number(editTurnIndex) || 0));
+    const ts = now();
+
+    dbHandle.exec("BEGIN IMMEDIATE;");
+    try {
+      // Truncate the edited turn and ALL subsequent turns before appending the new branch
+      dbHandle
+        .prepare("DELETE FROM conversation_turns WHERE local_conv_id = ? AND is_migration_injection = 0 AND turn_index >= ?")
+        .run(cleanLocal, cutIdx);
+
+      dbHandle
+        .prepare(
+          `INSERT INTO conversation_turns(
+             local_conv_id, turn_index, role, markdown, thinking_json, attachments_meta_json, extra_json,
+             is_migration_injection, source_slot_id, source_upstream_cid, created_at, updated_at
+           ) VALUES (?, ?, 'user', ?, '{}', '[]', '{}', 0, ?, ?, ?, ?)`
+        )
+        .run(cleanLocal, cutIdx, String(newUserMarkdown ?? ""), String(sourceSlotId || ""), String(sourceUpstreamCid || ""), ts, ts);
+
+      if (newAssistantMarkdown !== undefined && newAssistantMarkdown !== null) {
+        dbHandle
+          .prepare(
+            `INSERT INTO conversation_turns(
+               local_conv_id, turn_index, role, markdown, thinking_json, attachments_meta_json, extra_json,
+               is_migration_injection, source_slot_id, source_upstream_cid, created_at, updated_at
+             ) VALUES (?, ?, 'assistant', ?, ?, '[]', ?, 0, ?, ?, ?, ?)`
+          )
+          .run(
+            cleanLocal,
+            cutIdx + 1,
+            String(newAssistantMarkdown ?? ""),
+            JSON.stringify(thinking && typeof thinking === "object" ? thinking : {}),
+            JSON.stringify(extra && typeof extra === "object" ? extra : {}),
+            String(sourceSlotId || ""),
+            String(sourceUpstreamCid || ""),
+            ts,
+            ts
+          );
+      }
+
+      dbHandle.prepare("UPDATE logical_conversations SET updated_at = ? WHERE local_conv_id = ?").run(ts, cleanLocal);
+      dbHandle.exec("COMMIT;");
+    } catch (err) {
+      try {
+        dbHandle.exec("ROLLBACK;");
+      } catch {}
+      throw err;
+    }
+    return getCleanTimeline(cleanLocal);
+  }
+
+  function syncRegenerateTimeline(
+    localConvId,
+    { newAssistantMarkdown = "", thinking = {}, extra = {}, sourceSlotId = "", sourceUpstreamCid = "" } = {}
+  ) {
+    const cleanLocal = normalizeConvId(localConvId);
+    const ts = now();
+    const lastAsst = dbHandle
+      .prepare(
+        `SELECT id, turn_index FROM conversation_turns
+         WHERE local_conv_id = ? AND is_migration_injection = 0 AND role = 'assistant'
+         ORDER BY turn_index DESC LIMIT 1`
+      )
+      .get(cleanLocal);
+
+    if (lastAsst) {
+      dbHandle
+        .prepare(
+          `UPDATE conversation_turns
+           SET markdown = ?, thinking_json = ?, extra_json = ?, source_slot_id = ?, source_upstream_cid = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          String(newAssistantMarkdown ?? ""),
+          JSON.stringify(thinking && typeof thinking === "object" ? thinking : {}),
+          JSON.stringify(extra && typeof extra === "object" ? extra : {}),
+          String(sourceSlotId || ""),
+          String(sourceUpstreamCid || ""),
+          ts,
+          lastAsst.id
+        );
+      dbHandle.prepare("UPDATE logical_conversations SET updated_at = ? WHERE local_conv_id = ?").run(ts, cleanLocal);
+    } else {
+      appendCleanTurn(cleanLocal, {
+        role: "assistant",
+        markdown: newAssistantMarkdown,
+        thinking,
+        extra,
+        sourceSlotId,
+        sourceUpstreamCid,
+      });
+    }
+    return getCleanTimeline(cleanLocal);
+  }
+
+  function deleteLogicalConversation(localConvId, ownerUserId = "", { isAdmin = false } = {}) {
+    const cleanLocal = normalizeConvId(localConvId);
+    if (!cleanLocal) return { ok: false, deleted: false };
+    const existing = dbHandle
+      .prepare("SELECT owner_user_id FROM logical_conversations WHERE local_conv_id = ?")
+      .get(cleanLocal);
+    if (existing && !isAdmin && ownerUserId && existing.owner_user_id !== String(ownerUserId)) {
+      const err = new Error("无权删除该对话");
+      err.status = 403;
+      err.code = "FORBIDDEN";
+      throw err;
+    }
+
+    dbHandle.exec("BEGIN IMMEDIATE;");
+    try {
+      dbHandle.prepare("DELETE FROM conversation_turns WHERE local_conv_id = ?").run(cleanLocal);
+      dbHandle.prepare("DELETE FROM slot_migration_history WHERE local_conv_id = ?").run(cleanLocal);
+      dbHandle.prepare("DELETE FROM logical_conversations WHERE local_conv_id = ?").run(cleanLocal);
+      dbHandle.exec("COMMIT;");
+    } catch (err) {
+      try {
+        dbHandle.exec("ROLLBACK;");
+      } catch {}
+      throw err;
+    }
+    return { ok: true, deleted: true, localConvId: cleanLocal };
+  }
+
+  function updateLogicalConversationMeta(localConvId, { title, pinned } = {}) {
+    const cleanLocal = normalizeConvId(localConvId);
+    if (!cleanLocal) return false;
+    const existing = dbHandle
+      .prepare("SELECT * FROM logical_conversations WHERE local_conv_id = ?")
+      .get(cleanLocal);
+    if (!existing) return false;
+    const nextTitle = title !== undefined ? String(title).trim().slice(0, 200) || existing.title : existing.title;
+    const nextPinned = pinned !== undefined ? (pinned ? 1 : 0) : existing.pinned;
+    dbHandle
+      .prepare("UPDATE logical_conversations SET title = ?, pinned = ?, updated_at = ? WHERE local_conv_id = ?")
+      .run(nextTitle, nextPinned, now(), cleanLocal);
+    return true;
+  }
+
+  // ==================== 20KB THREE-SECTION FLAT PACKER ====================
+
+  function packFlatMigrationContext(
+    localConvId,
+    latestUserMessage,
+    { maxBytes = MAX_MIGRATION_CONTEXT_BYTES, extraBridgeResultMarkdown = "" } = {}
+  ) {
+    const logical = getLogicalConversation(localConvId);
+    const cleanTurns = getCleanTimeline(localConvId);
+
+    // 1. Immutable Active Bridge Anchor (ONLY if latest handshake token is STILL active — never revives revoked/expired tokens!)
+    let bridgeAnchor = null;
+    if (logical?.activeBridgeHostId && logical?.activeBridgeTokenId && bridgeStore) {
+      const activeCheck = bridgeStore.isTokenStillActiveById(
+        logical.activeBridgeTokenId,
+        logical.activeBridgeHostId
+      );
+      if (activeCheck) {
+        bridgeAnchor = {
+          hostId: activeCheck.host.hostId,
+          deviceName: activeCheck.host.deviceName,
+          bridgeSessionId: logical.activeBridgeSessionId || localConvId,
+          tokenMask: activeCheck.token.tokenMask,
+          tokenType: activeCheck.token.tokenType,
+          permissionMode: activeCheck.effectivePermissionMode,
+          workspaceDir: activeCheck.host.workspaceDir,
+        };
+      }
+    }
+
+    const effectiveTurns = [...cleanTurns];
+    if (String(extraBridgeResultMarkdown || "").trim()) {
+      effectiveTurns.push({
+        role: "bridge_result",
+        markdown: String(extraBridgeResultMarkdown).trim(),
+        attachmentsMeta: [],
+        isMigrationInjection: false,
+      });
+    }
+
+    // Try recent window of 6 turns, then 4 turns, shrinking early summary if needed so UTF-8 size <= 20KB strictly!
+    let recentCount = Math.min(DEFAULT_RECENT_TURNS_MAX, effectiveTurns.length);
+    const buildWith = (rc, earlyCapBytes, recentPerTurnMaxBytes = 0) => {
+      const splitAt = Math.max(0, effectiveTurns.length - rc);
+      const earlyTurns = effectiveTurns.slice(0, splitAt);
+      const recentTurns = effectiveTurns.slice(splitAt).map((t) => ({
+        role: t.role,
+        markdown: recentPerTurnMaxBytes > 0 ? truncateUtf8(t.markdown, recentPerTurnMaxBytes) : t.markdown,
+      }));
+      const earlySummary = earlyCapBytes > 0 ? summarizeEarlyTurnsSingleLayer(earlyTurns, earlyCapBytes) : "";
+      const text = renderSlotMigrationContextPrompt({
+        bridgeAnchor,
+        earlySummary,
+        recentTurns,
+        latestUserMessage,
+      });
+      return {
+        text,
+        bytes: utf8Bytes(text),
+        bridgeAnchorIncluded: Boolean(bridgeAnchor),
+        earlyTurnCount: earlyTurns.length,
+        recentTurnCount: recentTurns.length,
+      };
+    };
+
+    let packed = buildWith(recentCount, 4096, 0);
+    if (packed.bytes > maxBytes) {
+      packed = buildWith(recentCount, 2048, 0);
+    }
+    if (packed.bytes > maxBytes && recentCount > DEFAULT_RECENT_TURNS_MIN) {
+      recentCount = Math.min(DEFAULT_RECENT_TURNS_MIN, effectiveTurns.length);
+      packed = buildWith(recentCount, 1536, 0);
+    }
+    if (packed.bytes > maxBytes) {
+      // Preserve immutable bridgeAnchor & latestUserMessage; tighten early summary & per-turn recent cap
+      const baseOverhead = utf8Bytes(
+        renderSlotMigrationContextPrompt({
+          bridgeAnchor,
+          earlySummary: "",
+          recentTurns: [],
+          latestUserMessage,
+        })
+      );
+      const remaining = Math.max(512, maxBytes - baseOverhead - 256);
+      const perTurnCap = Math.max(256, Math.floor((remaining * 0.8) / Math.max(1, recentCount)));
+      const earlyCap = Math.max(0, Math.floor(remaining * 0.2));
+      packed = buildWith(recentCount, earlyCap, perTurnCap);
+    }
+    if (packed.bytes > maxBytes) {
+      packed = buildWith(Math.min(2, effectiveTurns.length), 0, 1024);
+    }
+    return packed;
+  }
+
+  // ==================== LAZY MIGRATION + TWO-PHASE ATOMIC COMMIT / ROLLBACK ====================
+
+  /**
+   * Executes lazy migration ONLY when `logical.activeSlotId !== targetSlotId`.
+   * Guarantees:
+   * - Per-conversation mutex (rapid clicks NEVER spawn 2 upstream chats).
+   * - In-flight drain lock (waits for active bridge call or carries completed `[LOCAL_BRIDGE_RESULT]` into the new slot).
+   * - Always creates a FRESH upstream conversation even when switching back to a previously visited slot (A -> B -> C -> A).
+   * - Two-phase atomic commit: ONLY updates active_slot_id, upstream_conv_id, migration_gen & slot_migration_history
+   *   AFTER the new slot creates a fresh upstream conversation and returns a valid assistant response;
+   *   rolls back cleanly on failure and optionally fails over to healthy fallback slots.
+   */
+  async function executeLazyMigrationOrSend({
+    localConvId,
+    ownerUserId,
+    targetSlotId,
+    targetSlotName = "",
+    latestUserMessage = "",
+    inFlightBridgeResult = "",
+    isTemporary = false,
+    sendOnSlotFn,
+    fallbackSlots = [],
+    drainTimeoutMs = 10_000,
+  } = {}) {
+    if (typeof sendOnSlotFn !== "function") {
+      throw new Error("executeLazyMigrationOrSend requires sendOnSlotFn");
+    }
+
+    // Temporary chats NEVER persist and NEVER migrate via DB
+    if (isTemporary) {
+      const res = await sendOnSlotFn({
+        slotId: targetSlotId,
+        upstreamConvId: "",
+        prompt: latestUserMessage,
+        isMigrationInjection: false,
+      });
+      return { migrated: false, isTemporary: true, result: res, routeMeta: null };
+    }
+
+    const cleanLocal = normalizeConvId(localConvId);
+    return await withMigrationLock(cleanLocal, async () => {
+      const logical = getLogicalConversation(cleanLocal);
+      if (!logical) {
+        // Brand-new conversation on targetSlotId (no migration needed)
+        const res = await sendOnSlotFn({
+          slotId: targetSlotId,
+          upstreamConvId: "",
+          prompt: latestUserMessage,
+          isMigrationInjection: false,
+        });
+        const newUpstream = normalizeConvId(res?.upstreamConvId || res?.cid || "");
+        const resolvedLocal = cleanLocal || newUpstream || `lc_${crypto.randomBytes(8).toString("hex")}`;
+        ensureLogicalConversation({
+          localConvId: resolvedLocal,
+          ownerUserId,
+          title: res?.title || String(latestUserMessage || "新对话").slice(0, 42),
+          activeSlotId: targetSlotId,
+          activeSlotName: targetSlotName,
+          upstreamConvId: newUpstream || resolvedLocal,
+        });
+        appendCleanTurn(resolvedLocal, {
+          role: "user",
+          markdown: latestUserMessage,
+          sourceSlotId: targetSlotId,
+          sourceUpstreamCid: newUpstream || resolvedLocal,
+        });
+        if (res?.assistantMarkdown !== undefined) {
+          appendCleanTurn(resolvedLocal, {
+            role: "assistant",
+            markdown: res.assistantMarkdown,
+            thinking: res.thinking || {},
+            extra: res.extra || {},
+            sourceSlotId: targetSlotId,
+            sourceUpstreamCid: newUpstream || resolvedLocal,
+          });
+        }
+        return {
+          migrated: false,
+          localConvId: resolvedLocal,
+          upstreamConvId: newUpstream || resolvedLocal,
+          result: res,
+          routeMeta: getRouteMeta(resolvedLocal),
+        };
+      }
+
+      // Same slot -> normal continuation directly on logical.upstreamConvId!
+      if (logical.activeSlotId === String(targetSlotId || "")) {
+        const res = await sendOnSlotFn({
+          slotId: logical.activeSlotId,
+          upstreamConvId: logical.upstreamConvId,
+          prompt: latestUserMessage,
+          isMigrationInjection: false,
+        });
+        const finalUpstream = normalizeConvId(res?.upstreamConvId || res?.cid || logical.upstreamConvId);
+        appendCleanTurn(cleanLocal, {
+          role: "user",
+          markdown: latestUserMessage,
+          sourceSlotId: logical.activeSlotId,
+          sourceUpstreamCid: finalUpstream,
+        });
+        if (res?.assistantMarkdown !== undefined) {
+          appendCleanTurn(cleanLocal, {
+            role: "assistant",
+            markdown: res.assistantMarkdown,
+            thinking: res.thinking || {},
+            extra: res.extra || {},
+            sourceSlotId: logical.activeSlotId,
+            sourceUpstreamCid: finalUpstream,
+          });
+        }
+        return {
+          migrated: false,
+          localConvId: cleanLocal,
+          upstreamConvId: finalUpstream,
+          result: res,
+          routeMeta: getRouteMeta(cleanLocal),
+        };
+      }
+
+      // ===== SLOT MISMATCH -> TRIGGER SEAMLESS LAZY MIGRATION =====
+      // 1. In-Flight Drain Lock: if EXE bridge call is currently flying on this conversation, wait briefly for drain
+      if (bridgeGateway && typeof bridgeGateway.hasInFlightCallsForConv === "function" && bridgeGateway.hasInFlightCallsForConv(cleanLocal)) {
+        await bridgeGateway.waitForInFlightDrain(cleanLocal, drainTimeoutMs);
+      }
+
+      // 2. Flat-pack clean timeline (<= 20KB, zero is_migration_injection nesting, active-only bridge anchor)
+      const packed = packFlatMigrationContext(cleanLocal, latestUserMessage, {
+        extraBridgeResultMarkdown: inFlightBridgeResult,
+      });
+
+      const candidates = [
+        { slotId: String(targetSlotId), slotName: resolveSlotDisplayName(targetSlotId, targetSlotName) },
+        ...(Array.isArray(fallbackSlots)
+          ? fallbackSlots
+              .filter((s) => s && s.slotId && String(s.slotId) !== String(targetSlotId) && String(s.slotId) !== logical.activeSlotId)
+              .map((s) => ({ slotId: String(s.slotId), slotName: resolveSlotDisplayName(s.slotId, s.slotName || s.name) }))
+          : []),
+      ];
+
+      let lastErr = null;
+      const nextGen = logical.migrationGen + 1;
+
+      for (const cand of candidates) {
+        try {
+          // PHASE 1: ALWAYS create a BRAND-NEW upstream conversation on cand.slotId (even when switching back to A!)
+          const res = await sendOnSlotFn({
+            slotId: cand.slotId,
+            upstreamConvId: "", // Strictly empty -> forces brand-new upstream conversation!
+            prompt: packed.text,
+            isMigrationInjection: true,
+          });
+          const newUpstreamCid = normalizeConvId(res?.upstreamConvId || res?.cid || "");
+          if (!newUpstreamCid) {
+            throw new Error("新槽位未返回有效的新建上游会话 ID");
+          }
+
+          // PHASE 2: Atomic single-transaction commit (ONLY after new slot succeeded!)
+          const ts = now();
+          dbHandle.exec("BEGIN IMMEDIATE;");
+          try {
+            dbHandle
+              .prepare(
+                `UPDATE logical_conversations
+                 SET active_slot_id = ?, active_slot_name = ?, upstream_conv_id = ?,
+                     migration_gen = ?, updated_at = ?
+                 WHERE local_conv_id = ?`
+              )
+              .run(cand.slotId, cand.slotName, newUpstreamCid, nextGen, ts, cleanLocal);
+
+            dbHandle
+              .prepare(
+                `INSERT INTO slot_migration_history(
+                   local_conv_id, migration_gen,
+                   from_slot_id, from_slot_name, from_upstream_cid,
+                   to_slot_id, to_slot_name, to_upstream_cid,
+                   packed_bytes, status, reason, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', 'lazy_slot_switch', ?)`
+              )
+              .run(
+                cleanLocal,
+                nextGen,
+                logical.activeSlotId,
+                logical.activeSlotName,
+                logical.upstreamConvId,
+                cand.slotId,
+                cand.slotName,
+                newUpstreamCid,
+                packed.bytes,
+                ts
+              );
+
+            // If an in-flight bridge result arrived while old slot died, record it cleanly too
+            if (String(inFlightBridgeResult || "").trim()) {
+              appendCleanTurn(cleanLocal, {
+                role: "bridge_result",
+                markdown: String(inFlightBridgeResult).trim(),
+                sourceSlotId: cand.slotId,
+                sourceUpstreamCid: newUpstreamCid,
+              });
+            }
+
+            // Record ONLY the clean user message & assistant reply (NEVER the [SLOT_MIGRATION_CONTEXT] injection!)
+            appendCleanTurn(cleanLocal, {
+              role: "user",
+              markdown: latestUserMessage,
+              sourceSlotId: cand.slotId,
+              sourceUpstreamCid: newUpstreamCid,
+            });
+            if (res?.assistantMarkdown !== undefined) {
+              appendCleanTurn(cleanLocal, {
+                role: "assistant",
+                markdown: res.assistantMarkdown,
+                thinking: res.thinking || {},
+                extra: res.extra || {},
+                sourceSlotId: cand.slotId,
+                sourceUpstreamCid: newUpstreamCid,
+              });
+            }
+
+            dbHandle.exec("COMMIT;");
+          } catch (txErr) {
+            try {
+              dbHandle.exec("ROLLBACK;");
+            } catch {}
+            throw txErr;
+          }
+
+          return {
+            migrated: true,
+            localConvId: cleanLocal,
+            fromSlotId: logical.activeSlotId,
+            toSlotId: cand.slotId,
+            upstreamConvId: newUpstreamCid,
+            migrationGen: nextGen,
+            packedBytes: packed.bytes,
+            bridgeAnchorIncluded: packed.bridgeAnchorIncluded,
+            result: res,
+            routeMeta: getRouteMeta(cleanLocal),
+          };
+        } catch (err) {
+          lastErr = err;
+          // Rollback audit log ONLY — logical_conversations & conversation_turns remain 100% untouched!
+          try {
+            dbHandle
+              .prepare(
+                `INSERT INTO slot_migration_history(
+                   local_conv_id, migration_gen,
+                   from_slot_id, from_slot_name, from_upstream_cid,
+                   to_slot_id, to_slot_name, to_upstream_cid,
+                   packed_bytes, status, reason, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, 'rolled_back', ?, ?)`
+              )
+              .run(
+                cleanLocal,
+                nextGen,
+                logical.activeSlotId,
+                logical.activeSlotName,
+                logical.upstreamConvId,
+                cand.slotId,
+                cand.slotName,
+                packed.bytes,
+                String(err?.message || "migration_failed").slice(0, 200),
+                now()
+              );
+          } catch {}
+        }
+      }
+
+      throw lastErr || new Error("槽位懒迁移失败，已完整回滚状态");
+    });
+  }
+
+  return {
+    withMigrationLock,
+    ensureLogicalConversation,
+    getLogicalConversation,
+    listLogicalConversationsForUser,
+    getRouteMeta,
+    recordActiveBridgeHandshake,
+    getCleanTimeline,
+    appendCleanTurn,
+    syncEditAndResendTimeline,
+    syncRegenerateTimeline,
+    deleteLogicalConversation,
+    updateLogicalConversationMeta,
+    packFlatMigrationContext,
+    executeLazyMigrationOrSend,
+  };
+}
