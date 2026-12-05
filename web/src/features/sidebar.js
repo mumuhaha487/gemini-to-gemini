@@ -286,6 +286,10 @@ export function createSidebar(options = {}) {
     const hasAnyConversations =
       (Array.isArray(st.pinnedConversations) && st.pinnedConversations.length > 0) ||
       (Array.isArray(st.conversations) && st.conversations.length > 0);
+    const updateSig =
+      isAdminRole(st.user) && st.updateInfo?.hasUpdate
+        ? `${st.updateInfo.currentVersion || ""}|${st.updateInfo.latestVersion || ""}|${st.updateInfo.releaseUrl || ""}`
+        : "";
     return [
       st.isTemporary ? 1 : 0,
       st.tempId || "",
@@ -298,6 +302,7 @@ export function createSidebar(options = {}) {
       st.conversationsHasMore ? 1 : 0,
       u,
       slot,
+      updateSig,
       packList(st.pinnedConversations),
       packList(st.conversations),
     ].join("||");
@@ -1929,9 +1934,52 @@ export function createSidebar(options = {}) {
       }
     });
 
+    const brandGroup = doc.createElement("div");
+    brandGroup.className = "gem-ws-brand-group";
+    brandGroup.appendChild(brand);
+
+    // 仅管理员端且检测到新版本时，在左上角图标旁显示温和黄色版本胶囊（无弹窗、普通用户不可见）
+    if (isAdminRole(state.user) && state.updateInfo && state.updateInfo.hasUpdate === true) {
+      const curVer = normalizeText(state.updateInfo.currentVersion).replace(/^v/i, "");
+      const latestVer = normalizeText(state.updateInfo.latestVersion).replace(/^v/i, "");
+      const rawUrl = normalizeText(state.updateInfo.releaseUrl);
+      const safeHref = rawUrl.startsWith("https://github.com/")
+        ? rawUrl
+        : "https://github.com/mumuhaha487/gemini-to-gemini/releases";
+      const tipText = latestVer
+        ? curVer
+          ? `发现新版本 v${latestVer}（当前 v${curVer}），点击查看更新`
+          : `发现新版本 v${latestVer}，点击查看更新`
+        : "发现新版本，点击查看更新";
+
+      const badge = doc.createElement("a");
+      badge.className = "gem-ws-version-badge";
+      badge.setAttribute("data-admin-update-badge", "true");
+      badge.setAttribute("href", safeHref);
+      badge.setAttribute("target", "_blank");
+      badge.setAttribute("rel", "noopener noreferrer");
+      badge.setAttribute("title", tipText);
+      badge.setAttribute("aria-label", tipText);
+      badge.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+      });
+
+      const verText = doc.createElement("span");
+      verText.className = "gem-ws-version-badge-text";
+      verText.textContent = curVer ? `v${curVer}` : "有新版本";
+
+      const dot = doc.createElement("span");
+      dot.className = "gem-ws-version-badge-dot";
+      dot.setAttribute("aria-hidden", "true");
+
+      badge.appendChild(verText);
+      badge.appendChild(dot);
+      brandGroup.appendChild(badge);
+    }
+
     topIcons.appendChild(searchToggleBtn);
     topIcons.appendChild(toggleBtn);
-    topBar.appendChild(brand);
+    topBar.appendChild(brandGroup);
     topBar.appendChild(topIcons);
 
     // 核心操作行：单行发起新对话胶囊（桌面端临时对话移至右上顶栏，保留 DOM 供移动抽屉与自测复用）

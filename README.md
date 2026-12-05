@@ -1,194 +1,201 @@
 # Gemini-to-Gemini
 
+<p align="center">
+  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
+</p>
+
 > [!WARNING]
-> **免责声明**：本项目仅供个人学习、技术研究与自托管折腾交流使用。**不能保证项目在实际使用中不出问题，也不能保证所登录的 Google 账号不会因为违反 Google 使用条例而导致 AI 功能受限或被封禁。** 请谨慎评估风险后再使用，因使用本项目引发的任何账号封禁、数据异常或其他后果均由使用者自行承担。
+> **Disclaimer**: This project is provided strictly for personal learning, technical research, and self-hosted experimentation. **There is no guarantee that the software will operate without issues, nor that any signed-in Google account will be free from AI feature restrictions or suspension under Google's Terms of Service.** Please evaluate the risks carefully before use. Any account restriction, data issue, or other consequence arising from using this project is solely the user's responsibility.
 
 ---
 
 > [!CAUTION]
-> $$\color{#d93025}\LARGE\text{严重安全提醒：默认管理员账号为 user，默认密码为 password！}$$
+> $$\color{#d93025}\LARGE\text{CRITICAL SECURITY WARNING: Default admin is user / password!}$$
 >
-> $$\color{#d93025}\LARGE\text{部署完成后，一定、一定要第一时间修改默认用户名和密码！}$$
+> $$\color{#d93025}\LARGE\text{Change both the default username and password IMMEDIATELY after deployment!}$$
 >
-> 首次启动未自定义环境变量时，系统默认初始化管理员为 **`user` / `password`**。**请务必在首次登录后立即进入「管理控制台 → 用户管理」修改管理员用户名与强密码**（或在启动前通过 `-e ADMIN_INIT_USER=... -e ADMIN_INIT_PASSWORD=...` 覆盖），严禁在公网保留默认账密！
+> On first launch without custom environment overrides, the platform initializes the administrator account as **`user` / `password`**. **Sign in and immediately navigate to Admin Console → Users to change both the admin username and set a strong password** (or override them before first launch via `-e ADMIN_INIT_USER=... -e ADMIN_INIT_PASSWORD=...`). Never expose default credentials on a public network!
 
-> **1:1 复刻 Google Gemini 官方网页版体验的自托管多用户代理与多机集群账号管理平台**  
-> 基于真实浏览器自动化操控（支持 **Docker 一键部署**、**Master/Slave 主从多机分布式集群**、**Linux 原生桌面 Google Chrome + X11 真实输入与剪贴板上传**、**Windows / Linux Playwright Chromium**），内置多槽位账号池、跨用户会话强隔离、后台可视化远程登录、零媒体落盘流式中转、可选本地纯文本缓存加速，以及支持微信/相册直接分享的原生 Android 客户端。
+> **A self-hosted multi-user proxy & distributed multi-node account platform that recreates the official Google Gemini Web experience 1:1.**  
+> Powered by real browser automation (**one-command Docker deployment**, **Master/Slave distributed clustering**, **Linux native desktop Google Chrome + X11 genuine input & clipboard paste**, and **Windows / Linux Playwright Chromium**), featuring multi-slot account pooling, per-conversation multi-tab concurrency, direct sandboxed cloud Chrome (Computer Use) takeover, strict cross-user isolation, silent admin version update notifications, visual remote Google sign-in, zero-disk streaming media relay, optional local plain-text cache acceleration, and a lightweight native Android client with direct system sharing.
 
 <p align="center">
-  <img src="./docs/assets/preview-home.jpg" alt="Gemini-to-Gemini 界面预览" width="100%" />
+  <img src="./docs/assets/preview-home.jpg" alt="Gemini-to-Gemini Interface Preview" width="100%" />
 </p>
 
 ---
 
-## 目录
+## Table of Contents
 
-1. [项目简介与适用范围](#1-项目简介与适用范围)
-2. [账户管理机制的特点与优势](#2-账户管理机制的特点与优势)
-3. [架构与核心特性一览](#3-架构与核心特性一览)
-4. [Docker 一键部署与多机主从集群教程（推荐）](#4-docker-一键部署与多机主从集群教程推荐)
-5. [环境要求与前置依赖（源码部署）](#5-环境要求与前置依赖源码部署)
-6. [Windows 源码部署与使用指南（完整命令）](#6-windows-源码部署与使用指南完整命令)
-7. [Linux（Ubuntu / Debian）源码部署与使用指南（完整命令）](#7-linuxubuntu--debian源码部署与使用指南完整命令)
-8. [Android 客户端与系统直接分享指南](#8-android-客户端与系统直接分享指南)
-9. [首次启动与 Web 管理后台使用说明](#9-首次启动与-web-管理后台使用说明)
-10. [环境变量完整参考](#10-环境变量完整参考)
-11. [反向代理与内网穿透建议](#11-反向代理与内网穿透建议)
-12. [自动化测试与本地开发](#12-自动化测试与本地开发)
-13. [常见问题排查（FAQ）](#13-常见问题排查faq)
-14. [安全、隐私与合规声明](#14-安全隐私与合规声明)
-15. [友情链接](#15-友情链接)
+1. [Overview & Use Cases](#1-overview--use-cases)
+2. [Account Pool & Isolation Architecture](#2-account-pool--isolation-architecture)
+3. [Architecture & Repository Layout](#3-architecture--repository-layout)
+4. [Docker Quick Start & Master/Slave Cluster Guide (Recommended)](#4-docker-quick-start--masterslave-cluster-guide-recommended)
+5. [Requirements & Prerequisites (Source Install)](#5-requirements--prerequisites-source-install)
+6. [Windows Source Deployment Guide](#6-windows-source-deployment-guide)
+7. [Linux (Ubuntu / Debian) Source Deployment Guide](#7-linux-ubuntu--debian-source-deployment-guide)
+8. [Android Client & Direct System Share Guide](#8-android-client--direct-system-share-guide)
+9. [First Launch & Web Admin Console Walkthrough](#9-first-launch--web-admin-console-walkthrough)
+10. [Environment Variables Reference](#10-environment-variables-reference)
+11. [Reverse Proxy & Tunnel Configuration](#11-reverse-proxy--tunnel-configuration)
+12. [Automated Tests & Local Development](#12-automated-tests--local-development)
+13. [Troubleshooting (FAQ)](#13-troubleshooting-faq)
+14. [Security, Privacy & Compliance](#14-security-privacy--compliance)
+15. [Community Links](#15-community-links)
 
 ---
 
-## 1. 项目简介与适用范围
+## 1. Overview & Use Cases
 
-### 1.1 项目定位
+### 1.1 What Is Gemini-to-Gemini?
 
-**Gemini-to-Gemini** 是一个运行在你自己的电脑或服务器上的自托管 Web 平台。后端通过真实操控桌面 Chrome / Chromium 访问官方 `https://gemini.google.com`，前端以 **1:1 还原 Google Gemini 官方桌面端与移动端 UI** 的方式向终端用户提供服务，所有请求与大文件均由服务端统一中转，终端浏览器无需直接连接 Google，也不需要暴露 Google 账号密码或 Cookie。
+**Gemini-to-Gemini** is a self-hosted web platform that runs on your own machine or server. The backend automates a real desktop Chrome / Chromium instance connected to `https://gemini.google.com`, while the frontend faithfully replicates the official Google Gemini desktop and mobile UI 1:1. All requests, streaming responses, and large files are relayed through your server—end-user browsers never connect directly to Google domains and never see Google account credentials or cookies.
 
-### 1.2 支持的核心功能
+### 1.2 Key Features
 
-- **完整对话体验（Chat）**：流式输出、Markdown / 代码高亮 / KaTeX 数学公式渲染、思考过程（Thinking）展开、多草稿切换、编辑重试、联网搜索引用卡片、自定义模型切换（Auto / Hydrogen / Neon / Carbon 等，按实际账号订阅自动识别）。
-- **图像创作（Create images / Nano Banana）**：同时支持左侧「图像创作」入口（官方风格模板 + 比例 `1:1` / `9:16` / `3:4` / `4:3` / `16:9` + `Image` / `GIF` 格式，提交后直入对话页呈现）以及对话内开启「生成图像」工具出图、以图改图（Remix）与原图无损流式下载。
-- **远程任务接管（Task / Computer Use）**：支持在侧栏实时观看和接管 Gemini 远程浏览器任务执行画面。
-- **工作区全模块**：Canvas 交互式分屏编辑与预览、我的内容（Library 媒体库）、定时任务（Scheduled）、每日简报（Daily brief）、Gems 助手管理、已保存信息（Saved Info）、扩展与笔记本（Notebooks）、临时对话（Temporary Chat）。
-- **桌面端 & 移动端自适应 UI**：完整适配 `1280px+` 桌面宽屏与 `390px` 手机竖屏，支持浅色 / 深色 / 跟随系统三态主题。
+- **Full Chat Experience**: Real-time SSE streaming, Markdown / syntax highlighting / KaTeX math rendering, collapsible Thinking steps, multi-draft switching, prompt editing & regeneration, grounded search citations, and model selection (Auto / Hydrogen / Neon / Carbon, automatically synced from the bound subscription).
+- **Image Creation (Create Images / Nano Banana)**: Supports both the dedicated sidebar Images Studio (official style templates, `1:1` / `9:16` / `3:4` / `4:3` / `16:9` aspect ratios, `Image` / `GIF` output) and in-chat image generation, image remixing, and lossless streaming downloads.
+- **Direct Native Cloud Browser Takeover (Task / Computer Use)**: Streams and crops strictly Gemini's sandboxed cloud Chrome (`<vnc-viewer>`), isolating the host Google Chrome UI to prevent privilege escalation. Supports per-`(slotId, cid)` independent tabs so multiple conversations and completed-task `Computer` views run concurrently without conflict, automatically syncing resumed AI turns after handback and cleaning up tabs on close.
+- **Complete Workspace Modules**: Split-screen interactive Canvas editor & preview, Library ("My Stuff"), Scheduled Tasks, Daily Brief, Gems manager, Saved Info, Extensions, Notebooks, and Temporary Chat.
+- **Admin-Only Silent Version Check**: Displays a subtle amber version badge next to the top-left brand icon exclusively for signed-in `admin` accounts when a newer upstream release is available (no popups or modals; completely hidden from regular users).
+- **Responsive Desktop & Mobile UI**: Tailored for both `1280px+` desktop displays and `390px` mobile viewports with Light / Dark / System themes.
 
-### 1.3 适用范围
+### 1.3 Typical Use Cases
 
-| 场景类型 | 适用说明 |
+| Scenario | Description |
 | :--- | :--- |
-| **个人多设备统一访问** | 将平台部署在家中主机、NAS、内网 Ubuntu 服务器或云服务器上，手机 / 平板 / 办公电脑通过浏览器随时打开即可秒连自己的 Gemini 账号，无需每台设备单独折腾环境或重复登录 Google。 |
-| **家庭 / 小型团队共享订阅** | 将 1 个或多个 Gemini Pro / Ultra 账号集中托管在服务端槽位中，为每位成员分配独立的平台账号密码，共享能力的同时彼此聊天记录严格隔离。 |
-| **内网服务器 + 内网穿透部署** | 把重性能消耗（Chrome 渲染、模型流式解析、文本历史同步）放在内网高性能主机上完成，前端与离线大文件通过服务端流式中转下载，公网侧仅需极低负载穿透入口。 |
-| **无直连 Google 的终端设备访问** | 终端浏览器只访问你自己的服务地址，全部媒体（图片、音视频、PDF/压缩包等）经由服务端短期加密令牌流式代理，前端零直连 Google 域名。 |
+| **Personal Multi-Device Access** | Host on a home PC, NAS, LAN Ubuntu server, or VPS so phones, tablets, and work laptops access your Gemini workspace from any browser without re-authenticating Google on each device. |
+| **Family / Small Team Shared Subscription** | Host one or more Gemini Pro / Ultra accounts in server-managed slots and assign separate platform accounts to each member with strict per-user conversation isolation. |
+| **LAN Server + Lightweight Tunnel** | Keep heavy browser rendering and text caching on a high-memory home/LAN host while exposing a low-overhead HTTPS endpoint via Cloudflare Tunnel, FRP, or reverse proxy. |
+| **Zero Direct Google Connectivity on Clients** | Client devices only talk to your self-hosted domain; all images, audio/video, PDFs, and generated files flow through short-lived encrypted server media relay tokens. |
 
-> **边界提示**：本项目面向个人学习、研究与小规模自托管协作场景，不提供、也不鼓励将其用于大规模商业转售、自动化滥刷或违反上游服务条款的用途。
-
----
-
-## 2. 账户管理机制的特点与优势
-
-与传统的「手动抓 Cookie 脚本」或「反向代理整站」方案相比，本项目内置了一套面向自托管场景设计的 **多槽位（Slot Pool）+ 独立平台用户体系**：
-
-### 2.1 多槽位池化管理与按用户精准绑定
-
-- **账号与用户解耦**：管理员可在后台创建任意数量的 **Google 账号槽位（Gemini Slot）**，每个槽位拥有独立的浏览器持久化目录 `data/slots/<slotId>/profile/`、独立登录态、独立启停开关与独立代理配置。
-- **灵活绑定策略**：既可以让多名平台用户共用同一个 Gemini Ultra/Pro 槽位，也可以为特定成员 1:1 绑定专属槽位；支持随时在线切换用户绑定的槽位或禁用账号，无需重启服务。
-
-### 2.2 跨用户会话强隔离（零串台）
-
-- **数据库级所有权隔离**：在 `control.db` 中维护轻量级 `user_conversations(slot_id, cid, user_id)` 归属表。即使多个平台用户共享同一个 Google 账号槽位，A 用户也**只能看到和访问自己创建的对话**，直接拼接 B 用户的 `cid` 访问或操作会被后端直接拦截返回 `403 Forbidden`。
-- **流式传输三元组守卫**：每一条 SSE 流式帧都携带并校验 `{ userId, cid, requestId }` 三元组，彻底杜绝高并发切换会话时的回复串台。
-- **平台认证安全**：平台用户密码使用 Node.js 原生 `crypto.scryptSync` 加随机盐哈希存储 + `crypto.timingSafeEqual` 恒定时间比对；内置登录失败速率限制、HttpOnly 会话 Cookie 与启动安全告警提示。
-
-### 2.3 后台可视化远程登录向导（零手动导 Cookie）
-
-- **告别繁琐抓包**：无需安装浏览器插件，也不需要手动复制 `__Secure-1PSID` 等敏感 Cookie；管理员只需在 Web 管理后台点击槽位的「远程登录」，即可在弹窗中看到服务端真实浏览器画面，直接输入 Google 账号密码、完成短信 / 认证器 2FA 或 Passkey 验证。
-- **原子排空与热切换**：触发重新登录时，后端自动执行「锁定槽位 → 拒绝新请求 → 排空活跃流 → 释放旧浏览器锁 → 启动隔离登录会话 → 登录成功后热恢复槽位」的完整原子流程，不产生僵尸进程或 Profile 文件锁冲突。
-
-### 2.4 原生浏览器引擎 + 单槽位多标签并发（免排队）
-
-- **真实操控而非脆弱逆向**：通过真实浏览器会话操作官方页面；在 Linux 生产环境下支持 **`CHROME_NATIVE_X11=1`** 模式，直接启动官方桌面版 `google-chrome-stable` 配合 Xvfb 虚拟显示与 `xdotool` / `xclip` 真实键鼠输入，**零 JS 原型篡改**，兼容 `Auto / Hydrogen / Neon / Carbon` 与图像创作全功能一次直出。
-- **原生浏览器引擎 + 单槽位多标签并发（免排队）**：单槽位默认维护最多 **6 个并发页面（`SLOT_MAX_CONCURRENT_TABS=6`）**，多名用户同时发送消息或生图时并行处理，无需互相排队等待。
-- **任务发布即常驻服务端，关闭浏览器绝不中断**：提交 Chat / Task / 图像创作后左侧栏即时显示新会话与实时进度转圈，且任务与客户端连接完全解耦——即使立即关闭或刷新浏览器，服务端仍完整跑完并持久化结果，重新打开页面即可自动重连续收或查看完整答复。
-
-### 2.5 零业务媒体落盘 + 可选本地纯文本缓存加速
-
-- **大文件与媒体零落盘**：用户上传的图片/文件与 Gemini 生成的高清图片/音视频/附件均在内存中以流式通道直传或中转，服务端采用 **AES-256-GCM 加密 + 短期过期** 的 `/api/gemini/media/:token` 令牌进行权限与用户绑定校验，**不在硬盘残留任何图片、视频或附件**。
-- **可选纯文本秒开缓存（`LOCAL_TEXT_CACHE=1`）**：开启后服务端在后台定期增量同步会话标题与纯文本记录，将访问链路从 `Gemini → 服务端 → 用户` 变为 `Gemini ⇄ 服务端（后台同步）` + `服务端 → 用户（秒开读取）`，大幅降低每次打开历史对话的等待时间，而图片与大文件仍严格走服务端中转流式下载。
-
-### 2.6 网络默认直连 + 后台随时热配代理
-
-- **零侵入默认配置**：项目默认**不包含任何写死的代理 IP 或端口**，未配置代理时默认使用 **`direct`（宿主机原始网络环境）**，如果你的服务器/电脑本身就可以直接访问 Google，开箱即用。
-- **全局与单槽位代理热切换**：若宿主机需要通过代理访问 Google，可在管理控制台随时配置 `http://`、`https://` 或 `socks5h://` 代理（支持带用户名/密码鉴权，界面自动脱敏隐藏密码），支持一键探测连通性与延迟，并可为单个槽位单独覆盖代理地址。
-
-### 2.7 多机主从集群调度（Master / Slave 分布式扩展）
-
-- **单入口聚合多机算力与多地域账号**：通过环境变量 `NODE_TYPE` 即可将任意一台主机切换为 **主节点（`master`，默认）** 或 **从节点（`slave`）**。
-- **从节点极简安全隔离**：`NODE_TYPE=slave` 仅保留服务器后台管理端，直接拒绝普通用户的对话访问（`403`），只在校验主节点颁发的 SHA-256 哈希连接密钥（`X-Cluster-Key`）后才放行内部集群调度与流式代理。
-- **跨机透明零缓冲流式代理**：主节点管理员可按 `IP + 端口 + 连接密钥` 一键挂载多台从节点、实时同步从节点的 Google 槽位，并直接在主节点完成从节点账号的远程登录与用户分配。当用户发消息、传图片或生成高清图像时，请求从 `用户 → 主节点 → 从节点` 全程零缓冲流式透传，且同一从节点槽位下依然保持严格的跨用户会话隔离。
+> **Scope Notice**: Designed for personal learning, research, and small-scale self-hosted collaboration—not for commercial resale, automated scraping, or violating upstream terms of service.
 
 ---
 
-## 3. 架构与核心特性一览
+## 2. Account Pool & Isolation Architecture
+
+Instead of fragile cookie-scraping scripts or whole-site reverse proxies, Gemini-to-Gemini implements a **Multi-Slot Pool + Independent Platform User System**:
+
+### 2.1 Multi-Slot Pooling & Flexible User Binding
+
+- **Decoupled Accounts & Users**: Administrators can create any number of **Google Account Slots**, each with its own persistent Chromium profile (`data/slots/<slotId>/profile/`), login state, enable toggle, and optional per-slot proxy override.
+- **Flexible Assignment**: Bind multiple platform users to a shared Gemini Pro/Ultra slot or dedicate a 1:1 slot to specific members. Reassign slots or disable users live without restarting.
+
+### 2.2 Strict Cross-User Conversation Isolation
+
+- **Database Ownership Guard**: `control.db` maintains `user_conversations(slot_id, cid, user_id)`. Even when multiple users share the same Google slot, User A can **only view and interact with their own conversations**; accessing another user's `cid` is rejected with `403 Forbidden`.
+- **Stream Triplet Guard**: Every SSE frame validates `{ userId, cid, requestId }` to eliminate cross-talk during rapid conversation switching or concurrent requests.
+- **Platform Auth Hardening**: Passwords are stored using Node.js native `crypto.scryptSync` with random per-user salts and constant-time `crypto.timingSafeEqual` verification, backed by login rate-limiting and `HttpOnly` session cookies.
+
+### 2.3 Visual Remote Sign-In Wizard (Zero Manual Cookie Export)
+
+- **No Browser Extensions Needed**: Click **Remote Login** on any slot in the Admin Console to interact with the live server browser window—enter Google credentials, 2FA codes, or Passkeys directly.
+- **Atomic Drain & Hot Recovery**: Triggering remote sign-in atomically locks the slot, rejects new requests, drains active streams, releases profile locks, launches the isolated login wizard, and hot-resumes the slot upon sign-in.
+
+### 2.4 Native Browser Engine + Multi-Tab Concurrency
+
+- **Genuine Browser Automation**: On Linux production hosts, `CHROME_NATIVE_X11=1` runs official desktop `google-chrome-stable` on `Xvfb` with `xdotool` / `xclip` native OS input and clipboard paste—**zero JS prototype tampering** and full compatibility with `Auto / Hydrogen / Neon / Carbon` and image generation.
+- **Per-Slot Multi-Tab Pool & Isolated Task Browsers**: Each slot defaults to up to **6 concurrent tabs (`SLOT_MAX_CONCURRENT_TABS=6`)**, enabling parallel chats, image generation, and independent per-conversation `Computer` remote browser views without head-of-line blocking.
+- **Server-Persistent Execution**: Active generations are decoupled from client sockets—closing or refreshing the browser never cancels a running task; returning reconnects cleanly to the live stream or completed output.
+
+### 2.5 Zero-Disk Media Relay + Optional Local Text Cache
+
+- **Zero Media on Disk**: Uploaded attachments and generated images/videos/files stream purely through RAM via **AES-256-GCM encrypted, short-lived, user-bound** `/api/gemini/media/:token` URLs—zero media files remain on server disk.
+- **Optional Plain-Text Cache (`LOCAL_TEXT_CACHE=1`)**: Incrementally syncs conversation titles and plain text in the background for instant history loading while keeping all binary media strictly streamed on demand.
+
+### 2.6 Direct Network by Default + Hot-Swappable Proxy
+
+- **Zero Hardcoded Proxies**: Defaults to **`direct`** (the host's native network). Works out of the box on any server that can reach Google directly.
+- **Global & Per-Slot Proxy Overrides**: Configure `http://`, `https://`, or `socks5h://` proxies (with masked credentials) live in the Admin Console with built-in latency probing.
+
+### 2.7 Distributed Master / Slave Clustering
+
+- **Aggregate Multi-Region Nodes Under One Domain**: Switch any instance between **`NODE_TYPE=master`** (default) and **`NODE_TYPE=slave`**.
+- **Hardened Slave Mode**: `NODE_TYPE=slave` exposes only the admin console (blocking regular user logins with `403`) and serves internal cluster traffic only after validating SHA-256 hashed cluster keys (`X-Cluster-Key`).
+- **Zero-Buffer Transparent Streaming Proxy**: Mount multiple slave nodes from the master admin UI, remotely sign into slave Google slots from the master browser, and assign master users directly to remote slave slots with full streaming and per-user isolation.
+
+---
+
+## 3. Architecture & Repository Layout
 
 ```text
-终端浏览器（PC / 手机 / Android App，零直连 Google）
-   │  HTTPS / SSE / 流式上传下载（统一访问主节点地址）
+Client Browser (Desktop / Mobile / Android App — zero direct Google traffic)
+   │  HTTPS / SSE / Streaming Upload & Download (single Master endpoint)
    ▼
-主节点 Master（NODE_TYPE=master，默认监听 :18848）
-   ├── 完整 Gemini Web 前端 + 管理员控制台 + 多机集群管理
-   ├── 认证与权限控制（Admin / User 角色、Session Cookie、限流）
-   ├── 本机浏览器引擎池（可选，支持直接挂载本机 Google 账号槽位）
-   └── 零缓冲集群透明代理层（X-Cluster-Key + X-Cluster-User-Id / Slot-Id）
+Master Node (NODE_TYPE=master, default :18848)
+   ├── Full Gemini Web UI + Admin Console + Cluster Manager + Admin Version Checker
+   ├── Auth & RBAC (Admin / User roles, Session Cookies, Rate Limiting)
+   ├── Local Slot Pool (optional local Google Chrome slots)
+   └── Zero-Buffer Cluster Proxy (X-Cluster-Key + X-Cluster-User-Id / Slot-Id)
         │
-        ├──▶ 从节点 Slave A（NODE_TYPE=slave，仅后台端）
-        │      ├── 连接密钥签发与吊销（SHA-256 哈希 + 恒定时间校验）
-        │      ├── 跨用户会话隔离（user_conversations）与纯流式媒体/上传中转
-        │      └── 原生 google-chrome-stable + Xvfb(:77) + xdotool/xclip 真实输入
-        │            └──▶ Google Gemini（槽位 A1 / A2 ...）
+        ├──▶ Slave Node A (NODE_TYPE=slave, Admin-only)
+        │      ├── Cluster Key Issuance & Revocation (SHA-256 + timing-safe compare)
+        │      ├── Per-User Isolation (user_conversations) & Streaming Media Relay
+        │      └── Native google-chrome-stable + Xvfb(:77) + xdotool/xclip
+        │            └──▶ Google Gemini (Slots A1 / A2 ...)
         │
-        └──▶ 从节点 Slave B（NODE_TYPE=slave，仅后台端）
-               └── 原生 google-chrome-stable + Xvfb(:77) + xdotool/xclip 真实输入
-                     └──▶ Google Gemini（槽位 B1 / B2 ...）
+        └──▶ Slave Node B (NODE_TYPE=slave, Admin-only)
+               └── Native google-chrome-stable + Xvfb(:77) + xdotool/xclip
+                     └──▶ Google Gemini (Slots B1 / B2 ...)
 ```
 
-### 目录结构说明
+### Repository Structure
 
 ```text
 gemini-to-gemini/
-├── Dockerfile                    # 生产级多阶段多架构镜像（amd64/arm64：Node 22 + Chrome/Chromium + Xvfb/X11 + Playwright）
-├── docker-entrypoint.sh          # 自动拉起 Xvfb :77、初始化权限并以非 root 用户启动服务
-├── docker-compose.yml            # Docker 单机一键启动配置
-├── docker-compose.cluster.yml    # Docker 主从多机集群（Master + Slave）编排参考模板
-├── package.json                  # 根目录快捷脚本（安装、构建、启动、测试）
-├── .env.example                  # 环境变量配置模板（默认全部空值/直连）
-├── .gitignore                    # 严格忽略 data/、*.db、.env、profile/ 等敏感运行文件
+├── Dockerfile                    # Production multi-stage amd64/arm64 image (Node 22 + Chrome/Chromium + Xvfb/X11 + Playwright)
+├── docker-entrypoint.sh          # Launches Xvfb :77, fixes permissions, and drops to non-root node user
+├── docker-compose.yml            # Single-node Docker Compose setup
+├── docker-compose.cluster.yml    # Master + Slave cluster Compose reference
+├── package.json                  # Root helper scripts & app version
+├── README.md                     # Default English documentation
+├── README.zh-CN.md               # Simplified Chinese documentation
+├── .env.example                  # Environment variable template (direct network by default)
+├── .gitignore                    # Ignores data/, *.db, .env, profile/, and runtime secrets
 ├── deploy/
-│   └── systemd/                  # Linux systemd 服务配置模板（Xvfb + 主服务）
+│   └── systemd/                  # Linux systemd service templates (Xvfb + main server)
 ├── docs/
-│   └── assets/                   # README 展示截图资源
-├── android/                      # 原生 Android 客户端源码（支持微信/相册直接分享到 Gemini）
+│   └── assets/                   # README screenshots
+├── android/                      # Lightweight native Android client (direct system Share to Gemini)
 ├── server/
-│   ├── package.json              # 后端依赖（Express / Playwright / Proxy Agents / Undici）
-│   ├── src/                      # 后端核心源码（SlotPool、ClusterManager、X11 原生输入与粘贴、媒体中转等）
-│   └── test/                     # 后端单元测试（node:test，102 项用例）
+│   ├── package.json              # Backend dependencies (Express / Playwright / Proxy Agents / Undici)
+│   ├── src/                      # Backend core (SlotPool, TaskBrowser, VersionChecker, ClusterManager, X11 input, etc.)
+│   └── test/                     # Backend unit tests (node:test, 110+ tests)
 └── web/
-    ├── package.json              # 前端依赖（Vite / Marked / KaTeX / Highlight.js / DOMPurify）
-    ├── src/                      # 前端 1:1 官网 UI、管理控制台与主从集群管理界面源码
-    └── test/                     # 前端单元测试（node:test，73 项用例）
+    ├── package.json              # Frontend dependencies (Vite / Marked / KaTeX / Highlight.js / DOMPurify)
+    ├── src/                      # 1:1 Gemini Web UI, Admin Console, and Cluster UI
+    └── test/                     # Frontend unit tests (node:test, 87+ tests)
 ```
 
 ---
 
-## 4. Docker 一键部署与多机主从集群教程（推荐）
+## 4. Docker Quick Start & Master/Slave Cluster Guide (Recommended)
 
-官方已构建包含完整运行环境（Node.js 22 + 原生桌面浏览器 `google-chrome-stable` [amd64] / Debian 原生 `chromium` [arm64] + `Xvfb` + `xdotool` + `xclip` + 中文字体 + Playwright Chromium + 已构建前端产物）的开箱即用镜像，支持 **x86_64（amd64）** 与 **ARM64（aarch64）** 双架构（含 4KB / 64KB 页大小 ARM64 Linux 内核自动适配）：
+Pre-built images bundle the entire runtime stack (Node.js 22 + native desktop `google-chrome-stable` [amd64] / Debian `chromium` [arm64] + `Xvfb` + `xdotool` + `xclip` + CJK fonts + Playwright Chromium + pre-built frontend bundle) for both **x86_64 (amd64)** and **ARM64 (aarch64)** (including automatic compatibility with 4KB and 64KB page-size ARM64 kernels):
 
-| CPU 架构 | Docker Hub 镜像标签 | 适用机器 | 内置桌面浏览器 |
+| CPU Architecture | Docker Hub Tag | Target Hardware | Bundled Browser |
 | :--- | :--- | :--- | :--- |
-| **x86_64 / amd64** | `mumuemhaha/gemini-to-gemini:latest` | 常规 Intel / AMD 云服务器、x86 VPS、PC | 官方 `google-chrome-stable` + Playwright |
-| **ARM64 / aarch64** | `mumuemhaha/gemini-to-gemini:latest-arm64` | Oracle Cloud ARM、树莓派 5、Apple Silicon Linux VM、鲲鹏/倚天 ARM VPS | Debian 原生 `chromium` + Playwright（自动兼容 64KB 页大小） |
+| **x86_64 / amd64** | `mumuemhaha/gemini-to-gemini:latest` | Standard Intel / AMD servers, x86 VPS, PC | Official `google-chrome-stable` + Playwright |
+| **ARM64 / aarch64** | `mumuemhaha/gemini-to-gemini:latest-arm64` | Oracle Cloud ARM, Raspberry Pi 5, Apple Silicon Linux VM, ARM VPS | Debian `chromium` + Playwright (64KB-page safe) |
 
-- **默认网络配置**：镜像内不内置任何代理配置，默认使用 `DEFAULT_PROXY=""`（即 `direct`，直接使用容器所在宿主机网络环境）；需要代理时可通过环境变量或 Web 后台随时热配置。
-- **跨架构混部支持**：主节点与从节点可自由混用架构（例如 `amd64` 主节点挂载 `arm64` 从节点，或反之），通信协议完全一致。
+- **Default Network**: No proxy is hardcoded (`DEFAULT_PROXY=""` / `direct`). Configure proxies anytime via environment variables or the Web Admin Console.
+- **Mixed-Architecture Clusters**: Master and Slave nodes freely mix `amd64` and `arm64` hosts over the same cluster protocol.
 
-### 4.1 Docker 单机快速部署（方式 A：`docker run`）
+### 4.1 Single-Node Deployment (Option A: `docker run`)
 
 > [!CAUTION]
-> $$\color{#d93025}\LARGE\text{一定、一定要修改默认用户名（user）和密码（password）！}$$
+> $$\color{#d93025}\LARGE\text{Always change the default username (user) and password (password)!}$$
 >
-> 下方命令中的 `ADMIN_INIT_USER=user` 与 `ADMIN_INIT_PASSWORD=password` 为镜像默认值（即使省略这两个 `-e` 参数也会使用该默认账密）。**部署到公网或局域网前请务必替换为你的专属用户名与强密码，或首次登录后立即在管理后台修改！**
+> `ADMIN_INIT_USER=user` and `ADMIN_INIT_PASSWORD=password` are the image defaults. **Replace them with your own strong credentials before exposing the server, or change them immediately after your first login!**
 
-**x86_64（amd64）主机**：
+**x86_64 (amd64) hosts**:
 
 ```bash
-# 1. 拉取最新 amd64 镜像
+# 1. Pull latest amd64 image
 docker pull mumuemhaha/gemini-to-gemini:latest
 
-# 2. 启动单机容器（默认 NODE_TYPE=master，同时包含用户端与管理后台）
+# 2. Start single-node container (NODE_TYPE=master includes both Web UI and Admin Console)
 docker run -d \
   --name gemini-to-gemini \
   --restart unless-stopped \
@@ -200,17 +207,17 @@ docker run -d \
   -e ADMIN_INIT_PASSWORD=password \
   mumuemhaha/gemini-to-gemini:latest
 
-# 3. 查看启动日志（默认登录账号：user，默认密码：password，请登录后立即修改！）
+# 3. Inspect startup logs (default login: user / password — change immediately!)
 docker logs -f gemini-to-gemini
 ```
 
-**ARM64（aarch64）主机**（Oracle ARM / 树莓派 5 / 鲲鹏 ARM / Apple Silicon Linux）：
+**ARM64 (aarch64) hosts** (Oracle ARM / Raspberry Pi 5 / Apple Silicon Linux):
 
 ```bash
-# 1. 拉取最新 arm64 镜像
+# 1. Pull latest arm64 image
 docker pull mumuemhaha/gemini-to-gemini:latest-arm64
 
-# 2. 启动 ARM64 单机容器（全部依赖内置，无需宿主机安装任何组件）
+# 2. Start ARM64 single-node container
 docker run -d \
   --name gemini-to-gemini \
   --restart unless-stopped \
@@ -222,54 +229,54 @@ docker run -d \
   -e ADMIN_INIT_PASSWORD=password \
   mumuemhaha/gemini-to-gemini:latest-arm64
 
-# 3. 查看启动日志（默认登录账号：user，默认密码：password，请登录后立即修改！）
+# 3. Inspect startup logs
 docker logs -f gemini-to-gemini
 ```
 
-> **重要参数说明**：
-> - `--shm-size=1g`：**强烈建议必加**！Chrome 浏览器多标签渲染与共享内存依赖 `/dev/shm`，Docker 默认仅 64MB 极易导致页面崩溃。
-> - `-v $(pwd)/gemini-data:/app/data`：持久化保存 `control.db`（用户、槽位、集群配置）及 Google 浏览器登录态 `Profile`，重建或升级镜像不丢登录状态。
-> - 若容器需要走宿主机上的代理（例如宿主机 `7890` 端口），在 Linux 上加上 `--add-host=host.docker.internal:host-gateway` 并传 `-e DEFAULT_PROXY=http://host.docker.internal:7890`（也可留空，进入 Web 后台再配置并一键测速）。
+> **Important Flags**:
+> - `--shm-size=1g`: **Strongly recommended**! Chrome multi-tab rendering relies on `/dev/shm`; Docker's 64MB default can cause tab crashes.
+> - `-v $(pwd)/gemini-data:/app/data`: Persists `control.db` (users, slots, cluster config) and Google Chrome `profile/` login state across container upgrades.
+> - To use a proxy running on the Docker host (e.g., port `7890`), add `--add-host=host.docker.internal:host-gateway` and `-e DEFAULT_PROXY=http://host.docker.internal:7890` (or configure it later in the Admin Console).
 
-### 4.2 Docker 单机快速部署（方式 B：`docker compose`）
+### 4.2 Single-Node Deployment (Option B: `docker compose`)
 
 ```bash
 git clone https://github.com/mumuhaha487/gemini-to-gemini.git
 cd gemini-to-gemini
 
-# 启动前请务必编辑 docker-compose.yml 修改默认的 ADMIN_INIT_USER / ADMIN_INIT_PASSWORD，然后一键启动
+# Edit docker-compose.yml first to customize ADMIN_INIT_USER / ADMIN_INIT_PASSWORD
 docker compose up -d
 
-# 查看状态与日志
+# View logs
 docker compose logs -f
 ```
 
-#### 单机首次登录与必做安全配置（图文步骤）
+#### First Sign-In & Essential Security Setup
 
-1. 容器启动后，在浏览器打开 `http://<服务器IP>:18848`，使用默认管理员账号 **`user`** 与默认密码 **`password`** 登录（若启动时通过 `-e ADMIN_INIT_USER=... -e ADMIN_INIT_PASSWORD=...` 自定义过则使用你填写的值）：
-
-<p align="center">
-  <img src="./docs/assets/tutorial-1-first-login.png" alt="步骤 1：使用默认管理员账号首次登录主节点" width="92%" />
-</p>
-
-2. **第一步必做（安全强提醒）**：登录后立即点击左侧栏 **「管理控制台」 → 「用户管理」 → 点击当前管理员右侧的「编辑」**，将默认用户名 `user` 和默认密码 `password` 改为你自己的专属管理员名与高强度密码并点击 **「保存」**：
+1. Open `http://<SERVER_IP>:18848` and sign in with the initialized admin account (`user` / `password`, or your custom `ADMIN_INIT_*` credentials):
 
 <p align="center">
-  <img src="./docs/assets/tutorial-2-change-password.png" alt="步骤 2：立即修改默认管理员用户名与密码" width="92%" />
+  <img src="./docs/assets/tutorial-1-first-login.png" alt="Step 1: First admin login on Master node" width="92%" />
 </p>
 
-3. 修改完账密重新登录后，在 **「管理控制台 → 账号槽位」** 点击 **「远程登录」** 登录你的 Google 账号即可开始对话与图像创作（如宿主机需要代理访问 Google，请先到「代理与中转」页签配置代理并点击测速）。
+2. **Mandatory First Step**: Go to **Admin Console → Users → Edit** on the admin user, update both the username and password to strong custom values, and click **Save**:
 
-### 4.3 多机主从集群部署教程（Master + Slave）
+<p align="center">
+  <img src="./docs/assets/tutorial-2-change-password.png" alt="Step 2: Immediately change default admin username and password" width="92%" />
+</p>
 
-当你有多台服务器（例如：一台国内/低延迟中转机作为统一入口，另有多台不同地区或高内存主机分别挂载不同的 Google Ultra/Pro 账号）时，可通过 **`NODE_TYPE`** 环境变量搭建 **主从集群**：
+3. Re-login with your new credentials, then open **Admin Console → Slots → Remote Login** to sign into your Google account (if your server requires a proxy to reach Google, configure and test it under the **Proxy & Relay** tab first).
 
-| 节点类型 | 环境变量 | 开放页面与职责 |
+### 4.3 Multi-Node Master / Slave Cluster Deployment
+
+Use `NODE_TYPE` to build a distributed cluster (for example, a low-latency entry node as Master plus multiple regional/high-RAM hosts as Slaves):
+
+| Node Role | Env Var | Capabilities |
 | :--- | :--- | :--- |
-| **主节点（Master）** | `NODE_TYPE=master`（默认） | 提供完整的用户对话前端 + 管理员控制台 + 可选本机槽位 + **添加/管理多个从节点并把用户绑定到从节点槽位**。 |
-| **从节点（Slave）** | `NODE_TYPE=slave` | **仅保留服务器后台管理端**（登录页自动显示「从节点后台管理端」，禁止普通用户登录与直接访问对话）；负责运行本机 Google Chrome 槽位并签发连接密钥供主节点接入。 |
+| **Master** | `NODE_TYPE=master` (default) | Full user chat frontend + Admin Console + optional local slots + **manages multiple Slave nodes and assigns users to remote Slave slots**. |
+| **Slave** | `NODE_TYPE=slave` | **Admin-only backend** (regular user login blocked with `403`); runs local Chrome slots and issues SHA-256 cluster keys for Master connections. |
 
-#### 第 1 步：在从节点服务器（机器 B）启动 `NODE_TYPE=slave` 容器
+#### Step 1: Launch a `NODE_TYPE=slave` Container on Host B
 
 ```bash
 docker run -d \
@@ -284,25 +291,25 @@ docker run -d \
   mumuemhaha/gemini-to-gemini:latest
 ```
 
-*(⚠️ 启动前请务必将上述默认 `user` / `password` 修改为强密码，或首次登录从节点后台后立即修改！如需自动化编排免手动点击创建密钥，也可在首次启动时附带 `-e SLAVE_INIT_KEY="g2g_sk_自定义高强度随机密钥"`。)*
+*(⚠️ Replace `user` / `password` with strong credentials! For automated deployments, you can pre-seed an initial key with `-e SLAVE_INIT_KEY="g2g_sk_your_random_secret_key"`.)*
 
-#### 第 2 步：登录从节点后台并生成「连接密钥」
+#### Step 2: Sign Into the Slave Admin Console & Generate a Cluster Key
 
-1. 浏览器打开从节点管理端：`http://<从节点IP>:18849`。你会看到登录页自动标识为 **「从节点后台管理端（SLAVE）」**，此时仅允许管理员登录，不对外提供普通用户对话前端：
-
-<p align="center">
-  <img src="./docs/assets/tutorial-3-slave-login.png" alt="步骤 3：从节点登录界面（SLAVE 仅后台端）" width="92%" />
-</p>
-
-2. 登录后会直接进入无聊天侧栏的纯后台管理界面（顶部显示 `SLAVE · 仅后台` 徽章；同样请先到「用户管理」修改从节点的默认 `user` / `password`）。随后点击 **「连接密钥」** 页签 → 填写备注名称 → 点击 **「生成新连接密钥」**，并立即点击 **「一键复制密钥」** 保存 `g2g_sk_...`（明文仅展示一次，库内仅存 SHA-256 哈希，后续可随时停用或吊销）：
+1. Open `http://<SLAVE_IP>:18849`. The login screen automatically indicates **Slave Admin Console (`SLAVE`)** and restricts access to administrators only:
 
 <p align="center">
-  <img src="./docs/assets/tutorial-4-slave-create-key.png" alt="步骤 4：在从节点后台生成并复制主节点连接密钥" width="92%" />
+  <img src="./docs/assets/tutorial-3-slave-login.png" alt="Step 3: Slave node admin-only login screen" width="92%" />
 </p>
 
-3. *(可选)* 你可以现在就在从节点的「账号槽位」里先完成 Google 远程登录，或者稍后直接从主节点后台一键远程登录从节点的 Google 账号。
+2. Change the slave's default admin credentials under **Users**, then open **Cluster Keys**, enter a label, click **Generate New Key**, and copy the `g2g_sk_...` secret (displayed once; stored only as a SHA-256 hash):
 
-#### 第 3 步：在主节点服务器（机器 A）启动 `NODE_TYPE=master` 容器
+<p align="center">
+  <img src="./docs/assets/tutorial-4-slave-create-key.png" alt="Step 4: Create and copy cluster key on Slave node" width="92%" />
+</p>
+
+3. *(Optional)* Complete Google Remote Login on the slave now, or trigger it directly from the Master Admin Console later.
+
+#### Step 3: Launch a `NODE_TYPE=master` Container on Host A
 
 ```bash
 docker run -d \
@@ -318,55 +325,48 @@ docker run -d \
 ```
 
 > [!CAUTION]
-> $$\color{#d93025}\LARGE\text{主节点与从节点的默认账密均为 user / password，上线后一定一定要分别修改！}$$
+> $$\color{#d93025}\LARGE\text{Change default user / password on BOTH Master and Slave nodes!}$$
 
-#### 第 4 步：在主节点后台接入从节点并测试连通性
+#### Step 4: Attach the Slave Node in the Master Admin Console
 
-1. 登录主节点 `http://<主节点IP>:18848` → 进入左侧 **「管理控制台」** → 点击 **「多机集群」** 页签 → 点击右上角 **「+ 添加从节点」**。
-2. 在弹窗中依次填写：
-   - **从节点名称**：例如 `Docker-Slave-01`（或 `US-Slave-01`）
-   - **协议**：`HTTP` 或 `HTTPS`（跨公网强烈建议给从节点套 HTTPS 反代）
-   - **从节点 IP / 域名**：跨机部署填从节点 IP / 域名；若使用同一 Docker 网络（如 `docker-compose.cluster.yml`）可直接填从节点容器名 `gemini-slave`
-   - **端口**：跨机部署填映射端口（如 `18849` / `443`）；同 Docker 内网填容器内端口 `18848`
-   - **从节点连接密钥**：粘贴第 2 步在从节点生成的 `g2g_sk_...` 密钥
-3. 先点击 **「测试连接」**，确认弹出绿色成功提示（如 `连接成功（延迟 13ms），发现 1 个从节点账号槽位`）后，点击 **「验证并添加从节点」**：
+1. Open `http://<MASTER_IP>:18848` → **Admin Console → Cluster → + Add Slave Node**.
+2. Fill in the Slave name, protocol (`HTTP`/`HTTPS`), host/IP (or `gemini-slave` inside a shared Docker network), port (`18849` / `443` externally, or `18848` inside Docker), and paste the `g2g_sk_...` key.
+3. Click **Test Connection**, confirm the latency & slot discovery message, and click **Verify & Add Slave**:
 
 <p align="center">
-  <img src="./docs/assets/tutorial-5-master-add-slave-modal.png" alt="步骤 5：在主节点填写从节点 IP、端口与密钥并测试连接" width="92%" />
+  <img src="./docs/assets/tutorial-5-master-add-slave-modal.png" alt="Step 5: Add and test Slave node connection from Master" width="92%" />
 </p>
 
-4. 添加成功后，从节点卡片立即显示 **`● 在线`** 与同步到的从节点 Google 账号槽位列表。你可以直接在这里点击 **「同步槽位」**、**「+ 在从节点新增槽位」**，或者直接点击槽位右侧的 **「远程登录」** 在主节点浏览器里代理完成从节点 Google 账号登录：
+4. The slave card displays **`● Online`** alongside its discovered Google slots. You can sync slots, add new remote slots, or click **Remote Login** right from the Master browser:
 
 <p align="center">
-  <img src="./docs/assets/tutorial-6-master-cluster-online.png" alt="步骤 6：主节点成功接入从节点并展示可管理的远程槽位" width="92%" />
+  <img src="./docs/assets/tutorial-6-master-cluster-online.png" alt="Step 6: Online Slave node with manageable remote slots" width="92%" />
 </p>
 
-#### 第 5 步：将主节点用户分配到从节点账号槽位
+#### Step 5: Bind Master Users to Remote Slave Slots
 
-1. 切换到主节点的 **「用户管理」** 页签 → 点击 **「+ 新建用户」**（或编辑已有用户）。
-2. 在 **「绑定账号槽位（支持本机与从节点槽位）」** 下拉菜单中，直接选择 **`[Docker-Slave-01] Gemini-Slot-1`** 并保存：
+1. Open **Admin Console → Users → + Create User** (or edit an existing user).
+2. Under **Assigned Account Slot**, choose **`[Docker-Slave-01] Gemini-Slot-1`** and save:
 
 <p align="center">
-  <img src="./docs/assets/tutorial-7-master-bind-user-modal.png" alt="步骤 7：创建用户并绑定至从节点的远程账号槽位" width="92%" />
+  <img src="./docs/assets/tutorial-7-master-bind-user-modal.png" alt="Step 7: Bind user to a remote Slave slot" width="92%" />
 </p>
 
-3. 保存后，用户列表会清晰标注该用户绑定在哪个从节点的哪个槽位（琥珀色徽章 **`从节点 · Docker-Slave-01`**）。此后该用户在主节点发起的所有对话、图片上传、图像创作与历史记录读写，均由主节点透明零缓冲流式代理至目标从节点执行，且多人共用同一从节点槽位时依然保持严格会话隔离：
+3. The user list clearly highlights remote slot bindings. All chat turns, image uploads, image generation, and history queries for that user stream transparently through Master → Slave with full per-user isolation:
 
 <p align="center">
-  <img src="./docs/assets/tutorial-8-master-users-list.png" alt="步骤 8：用户管理列表清晰展示本机与从节点槽位绑定关系" width="92%" />
+  <img src="./docs/assets/tutorial-8-master-users-list.png" alt="Step 8: User list showing local and remote Slave slot bindings" width="92%" />
 </p>
 
-#### 同机快速体验主从集群（`docker-compose.cluster.yml`）
-
-仓库提供了开箱即用的 [`docker-compose.cluster.yml`](./docker-compose.cluster.yml)，执行：
+#### Single-Host Cluster Demo (`docker-compose.cluster.yml`)
 
 ```bash
 docker compose -f docker-compose.cluster.yml up -d
 ```
 
-即可同时拉起主节点（`:18848`）与从节点（`:18849`）；在主节点添加从节点时，主机名直接填容器服务名 `gemini-slave`、端口填 `18848` 即可完成容器内网互联。
+Starts Master on `:18848` and Slave on `:18849`. Connect them from Master using host `gemini-slave` and port `18848`.
 
-#### 本地自行构建 Docker 镜像
+#### Building the Docker Image Locally
 
 ```bash
 git clone https://github.com/mumuhaha487/gemini-to-gemini.git
@@ -374,210 +374,146 @@ cd gemini-to-gemini
 docker build -t gemini-to-gemini:latest .
 ```
 
-> **跨公网主从通信安全建议**：若主节点与从节点不在同一局域网/VPC 内，强烈建议通过 **WireGuard / Tailscale 内网组网** 或在从节点前置 **Nginx/Caddy HTTPS 反向代理**（配合 IP 白名单，仅放行主节点 IP 访问从节点端口），避免明文 HTTP 在公网传输密钥与会话流。
+> **Cross-Internet Cluster Security Tip**: When Master and Slave communicate across the public Internet, place the Slave behind **WireGuard / Tailscale** or an **Nginx/Caddy HTTPS reverse proxy** with IP allowlisting restricted to the Master's IP.
 
 ---
 
-## 5. 环境要求与前置依赖（源码部署）
+## 5. Requirements & Prerequisites (Source Install)
 
-### 5.1 硬件建议
+### 5.1 Hardware Recommendations
 
-- **最低配置**：2 核 CPU / 2 GB 内存（2 GB 内存建议开启 `SHARED_BROWSER=1` 低内存共享浏览器模式）/ 5 GB 可用磁盘空间。
-- **推荐配置**：4 核 CPU / 4~8 GB 内存（支持原生多标签并发与顺畅生图）/ 10 GB+ 可用磁盘空间。
+- **Minimum**: 2 vCPU / 2 GB RAM (enable `SHARED_BROWSER=1` on 2 GB hosts) / 5 GB free disk.
+- **Recommended**: 4 vCPU / 4–8 GB RAM (smooth multi-tab concurrency & image generation) / 10 GB+ free disk.
 
-### 5.2 软件依赖清单（仅源码部署需要，Docker 部署无需安装）
+### 5.2 Software Dependencies (Source Install Only — Not Needed for Docker)
 
 > [!TIP]
-> **使用第 4 节的 Docker 部署时，宿主机只需要安装 Docker 即可，下表所有依赖（Node.js 22、npm、Git、官方桌面 Google Chrome [amd64] / Debian 原生 Chromium [arm64]、Playwright Chromium、Xvfb、xdotool、xclip、中文字体 `fonts-noto-cjk` 以及已打包好的前端产物）已 100% 内置在 `mumuemhaha/gemini-to-gemini:latest`（amd64）与 `mumuemhaha/gemini-to-gemini:latest-arm64`（arm64）镜像中，无需在宿主机安装任何一项！**
+> **If you use Docker (Section 4), you only need Docker installed on the host.** Node.js 22, Chrome/Chromium, Playwright, Xvfb, xdotool, xclip, CJK fonts, and the compiled frontend bundle are all pre-installed inside the official `latest` (amd64) and `latest-arm64` (arm64) images.
 
-| 依赖项 | 最低版本要求 | 必需性（仅源码部署） | 说明 |
+| Dependency | Minimum Version | Required (Source Only) | Notes |
 | :--- | :--- | :--- | :--- |
-| **Node.js** | **>= 22.12.0**（推荐 22 LTS 或 24） | **必需** | 后端使用 Node.js 内置的 `node:sqlite` 模块，低于 22.12 会报模块不存在。 |
-| **npm** | >= 10.x（随 Node.js 自带） | **必需** | 用于安装前后端依赖并执行 Vite 前端打包。 |
-| **Git** | 任意现代版本 | **必需** | 用于克隆仓库源码。 |
-| **Chromium / Google Chrome** | 现代稳定版 | **必需** | Windows / Linux 默认模式通过 `npx playwright install chromium` 自动安装；Linux 原生 X11 模式需安装官方 `google-chrome-stable`。 |
-| **Xvfb + xdotool + xclip** | 系统仓库版 | **仅 Linux 原生 X11 模式必需** | 用于 Linux 下 `CHROME_NATIVE_X11=1` 模式提供虚拟屏幕与真实键鼠/剪贴板操作。 |
-| **中文字体（fonts-noto-cjk）** | 系统仓库版 | **Linux 强烈推荐** | 避免 Linux 远程登录弹窗与 Task 截屏中中文显示为方块乱码。 |
-
-> **网络说明**：运行本服务的宿主机需要能够访问 `https://gemini.google.com` 与 `https://accounts.google.com`（无论是宿主机本身具备直连能力，还是你在宿主机/管理后台配置了可用的 HTTP/SOCKS5h 代理）。
+| **Node.js** | **>= 22.12.0** (22 LTS or 24 recommended) | **Required** | Backend uses built-in `node:sqlite` (requires Node >= 22.12). |
+| **npm** | >= 10.x (bundled with Node.js) | **Required** | Installs packages and builds the Vite frontend. |
+| **Git** | Any modern version | **Required** | Clones the repository. |
+| **Chromium / Google Chrome** | Modern stable | **Required** | Default mode installs via `npx playwright install chromium`; Linux X11 mode uses official `google-chrome-stable`. |
+| **Xvfb + xdotool + xclip** | Distro packages | **Linux X11 mode only** | Virtual display + genuine OS mouse/keyboard/clipboard for `CHROME_NATIVE_X11=1`. |
+| **CJK Fonts (`fonts-noto-cjk`)** | Distro package | **Recommended on Linux** | Prevents missing CJK glyphs in remote login & cloud browser views. |
 
 ---
 
-## 6. Windows 源码部署与使用指南（完整命令）
+## 6. Windows Source Deployment Guide
 
-以下步骤在 **Windows 10 / Windows 11（64 位）** 上使用 **PowerShell** 完成验证。
+Verified on **Windows 10 / 11 (64-bit)** using **PowerShell**.
 
-### 第 1 步：安装 Node.js 与 Git
+### Step 1: Install Node.js & Git
 
-1. 前往 [Node.js 官网](https://nodejs.org/) 下载并安装 **Node.js 22 LTS（或更高版本）**。
-2. 如尚未安装 Git，前往 [Git 官网](https://git-scm.com/download/win) 安装 Git for Windows。
-3. 打开 **PowerShell** 验证版本：
+1. Install **Node.js 22 LTS+** from [nodejs.org](https://nodejs.org/) and **Git for Windows** from [git-scm.com](https://git-scm.com/download/win).
+2. Verify in PowerShell:
 
 ```powershell
 node -v
 git --version
 ```
 
-> **Windows PowerShell 执行策略提示**：如果运行 `npm -v` 时提示 `无法加载文件 npm.ps1，因为在此系统上禁止运行脚本`，请二选一处理：
-> - **方案 A（推荐）**：在 PowerShell 中放行当前用户脚本执行策略：
->   ```powershell
->   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
->   ```
-> - **方案 B**：直接将下方所有命令中的 `npm` / `npx` 替换为 `npm.cmd` / `npx.cmd`（或使用命令提示符 `cmd.exe`）。
+> **PowerShell Execution Policy Tip**: If `npm` is blocked by script policy, either run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` or invoke `npm.cmd` / `npx.cmd`.
 
-### 第 2 步：克隆源码
+### Step 2: Clone & Build
 
 ```powershell
 git clone https://github.com/mumuhaha487/gemini-to-gemini.git
 cd gemini-to-gemini
-```
 
-### 第 3 步：安装前后端依赖并构建前端
-
-```powershell
-# 1. 安装前端依赖并打包静态资源到 web/dist
+# Build frontend to web/dist
 npm --prefix web install
 npm --prefix web run build
 
-# 2. 安装后端依赖
+# Install backend dependencies & Playwright Chromium
 npm --prefix server install
-
-# 3. 安装 Playwright Chromium 浏览器内核（默认模式必需）
 cd server
 npx playwright install chromium
 cd ..
 ```
 
-*(也可以直接使用根目录快捷脚本：`npm run install:all && npm run build`，再进入 `server` 目录执行 `npx playwright install chromium`。)*
-
-### 第 4 步：启动服务
-
-**方式 A：直接启动（默认直连本机网络，默认管理员账号 `user`，默认密码 `password`）**
+### Step 3: Start the Server
 
 ```powershell
-npm start
-```
-
-或直接运行 Node 命令：
-
-```powershell
-node --max-http-header-size=131072 server/src/server.mjs
-```
-
-**方式 B：在启动前自定义端口、管理员密码或本地文本缓存（PowerShell）**
-
-```powershell
-# 强烈建议：在首次创建数据库前覆盖默认的 user / password！
-$env:ADMIN_INIT_USER = "user"
-$env:ADMIN_INIT_PASSWORD = "password"
-
-# 可选：监听端口（默认 18848）
+# Recommended: override default credentials before first DB creation
+$env:ADMIN_INIT_USER = "myadmin"
+$env:ADMIN_INIT_PASSWORD = "ChangeMe_StrongPass!"
 $env:PORT = "18848"
-
-# 可选：开启本地纯文本会话缓存加速（0=关闭，1=开启；图片与大文件仍零落盘）
 $env:LOCAL_TEXT_CACHE = "1"
-
-# 可选：若本机需要通过代理访问 Google，可在此设置；留空则默认使用本机原始网络环境（direct）
+# Optional proxy (leave unset for direct network):
 # $env:DEFAULT_PROXY = "http://127.0.0.1:7890"
 
-# 启动服务
 node --max-http-header-size=131072 server/src/server.mjs
 ```
 
-### 第 5 步：首次登录并立即修改默认账密
-
-1. 首次启动且未覆盖环境变量时，系统默认初始化管理员账号为 **`user`**、密码为 **`password`**，并在终端输出安全告警日志：
-   ```text
-   [DB Bootstrap] [SECURITY WARNING] Initialized admin account "user" with default password "password". PLEASE CHANGE BOTH USERNAME AND PASSWORD IMMEDIATELY!
-   [Server] Gemini Native Relay Platform listening on http://[::]:18848 ...
-   ```
-2. 打开浏览器访问：`http://localhost:18848`，使用默认账号 `user` / 密码 `password` 登录。
-3. **请务必第一时间进入左侧「管理控制台 → 用户管理」修改管理员用户名和密码**，然后再完成 Google 槽位远程登录（详见 [第 9 节](#9-首次启动与-web-管理后台使用说明)）。
-
-> **Windows 后台常驻运行建议**：可使用 [PM2](https://pm2.keymetrics.io/)（`npm i -g pm2 && pm2 start server/src/server.mjs --name gemini-to-gemini --node-args="--max-http-header-size=131072"`）或使用 NSSM 注册为 Windows 服务。
+Open `http://localhost:18848`, sign in, and immediately update the admin credentials if you used defaults. For background persistence on Windows, use [PM2](https://pm2.keymetrics.io/) or NSSM.
 
 ---
 
-## 7. Linux（Ubuntu / Debian）源码部署与使用指南（完整命令）
+## 7. Linux (Ubuntu / Debian) Source Deployment Guide
 
-Linux 环境下提供两种运行模式：
-- **模式 1：原生桌面 Chrome + Xvfb X11 模式（生产强烈推荐）** — 使用官方 `google-chrome-stable` + 虚拟显示 `:77` + 真实键鼠输入，抗风控与全模型（Neon/Carbon/图像创作）兼容性最佳。
-- **模式 2：标准 Playwright Chromium 模式** — 依赖最少，适合快速体验或轻量环境。
+Linux supports two browser modes:
+- **Mode 1: Native Desktop Chrome + Xvfb X11 (Recommended for production)** — Official `google-chrome-stable` + `:77` virtual display + genuine OS input. Best anti-bot resilience and full model compatibility.
+- **Mode 2: Standard Playwright Chromium** — Minimal dependencies, great for quick trials or ARM64 source installs.
 
-> **安全建议**：请使用**非 root 普通用户**（例如 `ubuntu`、`debian` 或新建用户 `gemini`）运行 Node 与 Chrome，避免以 `root` 直接启动桌面 Chrome 带来权限与安全风险。
+> **Security Tip**: Run Node.js and Chrome under a **non-root user** (e.g., `ubuntu`, `debian`, or `gemini`).
 
-### 第 1 步：安装系统基础工具与 Node.js 22+
+### Step 1: Install Node.js 22+ & System Dependencies
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y curl git ca-certificates gnupg
 
-# 安装 Node.js 22 LTS（如系统自带版本低于 22.12）
+# Install Node.js 22 LTS
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt-get install -y nodejs
-
-# 验证版本（必须 >= v22.12.0）
 node -v
-npm -v
 ```
 
-### 第 2 步：安装浏览器与 X11 虚拟显示依赖
+### Step 2: Install Browser & X11 Tools
 
-#### 若使用「原生桌面 Chrome + X11 模式」（推荐）
+**Native Desktop Chrome + X11 Mode (Recommended on amd64)**:
 
 ```bash
-# 1. 安装 Xvfb、真实键鼠/剪贴板工具与中文字体
 sudo apt-get install -y xvfb xdotool xclip fonts-noto-cjk
 
-# 2. 安装官方 Google Chrome Stable（amd64）
 curl -fsSL -o /tmp/google-chrome-stable.deb \
   https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 sudo apt-get install -y /tmp/google-chrome-stable.deb
 rm -f /tmp/google-chrome-stable.deb
-
-# 验证安装成功
-google-chrome-stable --version
-which Xvfb xdotool xclip
 ```
 
-#### 若使用「标准 Playwright Chromium 模式」（备选 / ARM64 服务器）
+**Standard Playwright Mode (Alternative / ARM64)**:
 
 ```bash
-# 仅需基础中文字体；后续由 Playwright 自动安装浏览器及系统共享库
 sudo apt-get install -y xvfb fonts-noto-cjk
 ```
 
-### 第 3 步：克隆源码、安装依赖并构建前端
+### Step 3: Clone, Build & Install Playwright
 
 ```bash
-# 建议放在 /opt/gemini-to-gemini 或当前用户目录下
 git clone https://github.com/mumuhaha487/gemini-to-gemini.git
 cd gemini-to-gemini
 
-# 1. 安装前端依赖并打包生产构建（产物输出至 web/dist）
 npm --prefix web install
 npm --prefix web run build
 
-# 2. 安装后端依赖
 npm --prefix server install
-
-# 3. 安装 Playwright Chromium（用于后台远程登录向导及标准模式）
 cd server
 npx playwright install chromium
-# 首次在干净 Linux 服务器上运行，建议自动补齐 Chromium 所需系统库：
 sudo npx playwright install-deps chromium
 cd ..
 ```
 
-### 第 4 步：前台快速启动与验证
-
-#### 方式 A：原生桌面 Chrome + X11 模式（推荐）
+### Step 4: Quick Launch & Verification
 
 ```bash
-# 1. 后台启动独立虚拟显示 :77（如已配置 systemd 则跳过此行）
+# Start Xvfb on :77
 Xvfb :77 -screen 0 1280x800x24 -nolisten tcp -ac >/tmp/xvfb77.log 2>&1 &
 
-# 2. 启动主服务（默认直连本机原始网络环境；如需代理可设置 DEFAULT_PROXY 或进后台配置）
+# Launch server in Native Chrome X11 mode
 CHROME_NATIVE_X11=1 \
 DISPLAY=:77 \
 CHROME_EXECUTABLE_PATH=/usr/bin/google-chrome-stable \
@@ -586,46 +522,30 @@ SLOT_MAX_CONCURRENT_TABS=6 \
 node --max-http-header-size=131072 server/src/server.mjs
 ```
 
-#### 方式 B：标准 Playwright 模式
-
-```bash
-LOCAL_TEXT_CACHE=1 \
-node --max-http-header-size=131072 server/src/server.mjs
-```
-
-启动后在另一个终端验证健康接口：
+Verify health in another terminal:
 
 ```bash
 curl -s http://127.0.0.1:18848/api/health
 ```
 
-看到 `{"ok":true,"service":"gemini-native-relay-platform",...}` 即表示启动成功。
+### Step 5: Production `systemd` Setup (Recommended)
 
-### 第 5 步：Linux 生产级 `systemd` 开机自启部署（推荐）
-
-仓库已在 `deploy/systemd/` 目录提供了通用服务模板，按实际路径与用户名修改后启用即可：
+Service templates are included in `deploy/systemd/`:
 
 ```bash
-# 1. 复制服务模板到 systemd 目录
 sudo cp deploy/systemd/gemini-xvfb.service.example /etc/systemd/system/gemini-xvfb.service
 sudo cp deploy/systemd/gemini-platform.service.example /etc/systemd/system/gemini-platform.service
 
-# 2. 按实际部署用户和路径编辑两个文件（例如将 User=gemini 改为你的实际用户名，
-#    将 /opt/gemini-to-gemini 改为实际仓库目录，确认 which node 的路径）
+# Update User= and WorkingDirectory= paths to match your host
 sudo nano /etc/systemd/system/gemini-xvfb.service
 sudo nano /etc/systemd/system/gemini-platform.service
 
-# 3. 重载 systemd、设置开机自启并立即启动
 sudo systemctl daemon-reload
-sudo systemctl enable --now gemini-xvfb.service
-sudo systemctl enable --now gemini-platform.service
-
-# 4. 查看运行状态与实时日志（默认初始化管理员账号 user / 密码 password，请登录后第一时间修改！）
+sudo systemctl enable --now gemini-xvfb.service gemini-platform.service
 sudo systemctl status gemini-xvfb.service gemini-platform.service
-sudo journalctl -u gemini-platform.service -f
 ```
 
-### 日常更新与重启命令（Linux）
+### Routine Source Upgrade Commands (Linux)
 
 ```bash
 cd /opt/gemini-to-gemini
@@ -637,90 +557,73 @@ sudo systemctl restart gemini-platform.service
 
 ---
 
-## 8. Android 客户端与系统直接分享指南
+## 8. Android Client & Direct System Share Guide
 
-项目在 [`android/`](./android) 目录下提供了原生轻量级 Android 客户端源码（纯 Android SDK，支持 Android 7.0 ~ Android 15）：
+The [`android/`](./android) directory contains a lightweight native Android client (pure Android SDK, supporting Android 7.0 – 15):
 
-- **微信 / 相册 / 任意 App 一键直传**：完整注册了系统 `ACTION_SEND`、`ACTION_SEND_MULTIPLE` 与 `ACTION_VIEW` 入口，在微信看图点击 **「更多打开方式 → 用 Gemini 打开」** 或在系统相册/文件管理器中点击 **「分享 → 发送给 Gemini」**，即可直接把图片、PDF、文档或文字自动附加到 Gemini 输入框，无需手动保存再上传。
-- **自定义服务器地址**：首次打开输入你的自托管部署地址（例如 `https://gemini.example.com` 或内网 IP）并持久化保存；长按桌面 `Gemini` 图标点击 **「切换服务器地址」** 可随时修改。
-- **自行编译 APK**（需 JDK 17 + Android SDK 34 + Gradle）：
+- **Direct System Share from Any App**: Registers `ACTION_SEND`, `ACTION_SEND_MULTIPLE`, and `ACTION_VIEW` so images, PDFs, documents, and text from WeChat, Gallery, or File Managers attach directly into the Gemini composer.
+- **Custom Server URL**: Enter your self-hosted URL on first launch; long-press the app icon to switch server URLs anytime.
+- **Build APK Locally** (JDK 17 + Android SDK 34 + Gradle):
   ```bash
   cd android
   gradle assembleRelease
-  # 生成的 APK 位于 android/app/build/outputs/apk/release/app-release.apk
+  # Output: android/app/build/outputs/apk/release/app-release.apk
   ```
-  详细构建与签名说明请见 [`android/README.md`](./android/README.md)。
+  See [`android/README.md`](./android/README.md) for signing and packaging instructions.
 
 ---
 
-## 9. 首次启动与 Web 管理后台使用说明
+## 9. First Launch & Web Admin Console Walkthrough
 
-### 9.1 管理员首次登录
-
-1. 在浏览器打开 `http://<服务器IP或localhost>:18848`。
-2. 输入初始化管理员账号（默认 **`user`**）与密码（默认 **`password`**，若启动前通过 `ADMIN_INIT_USER` / `ADMIN_INIT_PASSWORD` 自定义过则使用你设置的值）。
-3. **⚠️ 一定一定要第一时间进入「管理控制台 → 用户管理 → 编辑当前管理员账号」修改默认用户名和强密码！**
-
-### 9.2（可选）配置网络代理
-
-- **默认状态**：系统初始默认配置为 **`直连模式（direct）`**，即直接使用宿主机本机原始网络环境。
-- **如需配置代理**：点击左侧栏 **`管理控制台`** → **`代理与中转`** → 选择协议（`HTTP` / `HTTPS` / `SOCKS5h`）→ 填入代理主机、端口及可选用户名密码 → 点击 **`测试当前代理连通性`**（向 Google 探测 `204` 响应与延迟）→ **`保存代理与中转配置`**。配置热生效，无需重启服务。
-
-### 9.3 远程可视化登录 Google 账号槽位
-
-1. 在 **`管理控制台`** → **`账号槽位`** 中，找到默认创建的 `Gemini-Slot-1`（或点击「新建槽位」添加更多槽位）。
-2. 点击该槽位右侧的 **`远程登录`** 按钮，弹出实时交互式浏览器窗口。
-3. 在窗口中正常完成 Google 账号密码登录、二次验证（2FA）或 Passkey 验证，直至看到 Gemini 官网对话主界面。
-4. 系统会自动检测登录成功、持久化保存浏览器 Profile 并自动恢复槽位在线状态（状态变为「在线 / 已登录」）。
-
-### 9.4 创建普通用户并分配槽位（支持本机或从节点槽位）
-
-1. 在 **`管理控制台`** → **`用户管理`** 中点击 **`新建用户`**。
-2. 填写用户名、初始密码、角色（`普通用户` 或 `管理员`），并在下拉框中为该用户绑定目标 Google 账号槽位（支持选择本机槽位或任意已接入从节点的远程槽位）。
-3. 将访问地址与该用户的平台账号密码分发给成员即可使用。所有用户的历史会话严格隔离，互不可见。
+1. **Initial Admin Sign-In**: Open `http://<SERVER_IP>:18848`, sign in with the initialized admin account (`user` / `password` unless overridden), and **immediately change both username and password under Admin Console → Users**.
+2. **Optional Proxy Setup**: Defaults to `direct`. If needed, open **Admin Console → Proxy & Relay**, pick `HTTP` / `HTTPS` / `SOCKS5h`, enter host/port/optional auth, test connectivity, and save (takes effect immediately without restart).
+3. **Remote Google Account Sign-In**: Open **Admin Console → Slots**, click **Remote Login** on `Gemini-Slot-1` (or create additional slots), and complete Google sign-in + 2FA inside the live browser dialog.
+4. **Create Users & Assign Slots**: Open **Admin Console → Users → New User**, set role (`user` or `admin`), and bind a local or remote Slave slot. Every user's conversations are strictly isolated.
 
 ---
 
-## 10. 环境变量完整参考
+## 10. Environment Variables Reference
 
-所有环境变量均为**可选配置**，完整模板见 [`.env.example`](./.env.example)。
+All variables are **optional**; see [`.env.example`](./.env.example) for a clean template.
 
-| 变量名 | 默认值 | 适用平台 | 说明 |
+| Variable | Default | Platform | Description |
 | :--- | :--- | :--- | :--- |
-| `NODE_TYPE` | `master` | 全平台 / Docker | 节点角色：`master`（默认，主节点，完整前端+后台+集群调度）或 `slave`（从节点，仅后台端，通过连接密钥供主节点接入）。 |
-| `SLAVE_INIT_KEY` | `""` | 全平台 / Docker | 可选（仅 `NODE_TYPE=slave` 首次建库时生效）：预设一把初始主节点连接密钥（长度 >= 8）；留空也可进后台随时创建。 |
-| `PORT` | `18848` | 全平台 | HTTP 服务监听端口。 |
-| `HOST` | `::` | 全平台 | 监听地址；`::` 默认同时监听 IPv4 + IPv6（dual-stack），可改为 `127.0.0.1` 仅本地监听。 |
-| `DATA_DIR` | `<仓库根目录>/data` | 全平台 | 数据持久化目录，存放 `control.db` 与各槽位 `slots/<slotId>/profile/`（Docker 镜像默认为 `/app/data`）。 |
-| `DEFAULT_PROXY` | `""`（即 `direct`） | 全平台 | 首次初始化时的上游代理地址；**留空默认直连本机原始网络**。支持 `http://`、`https://`、`socks5h://`（别名：`DEFAULT_PROXY_URL`、`PROXY_URL`）。 |
-| `ADMIN_INIT_USER` | `user` | 全平台 / Docker | 首次空库初始化时的管理员用户名（默认 `user`，**部署后请务必修改**）。 |
-| `ADMIN_INIT_PASSWORD` | `password` | 全平台 / Docker | 首次空库初始化时的管理员密码（默认 `password`，**部署后一定一定要立即修改**）。 |
-| `SITE_DOMAIN` | `""` | 全平台 | 可选，仅用于管理控制台界面展示站点域名。 |
-| `CHROME_NATIVE_X11` | `0`（Docker 默认 `1`） | Linux / Docker | 设为 `1` 启用原生桌面 Chrome + X11 真实输入与剪贴板上传引擎；默认 `0` 使用 Playwright Chromium。 |
-| `CHROME_NO_SANDBOX` | 容器内自动启用 | Linux / Docker | 检测到 Docker 环境（`/.dockerenv`）时自动附加 `--no-sandbox`；若在容器外或配置了 `--security-opt seccomp=unconfined` 可显式设为 `0`。 |
-| `DISPLAY` | `:77` | Linux / Docker | 当 `CHROME_NATIVE_X11=1` 时，Chrome 挂载的 Xvfb 显示编号。 |
-| `CHROME_EXECUTABLE_PATH` | 自动探测 | 全平台 | 自定义桌面 Chrome 可执行路径（Linux/Docker 默认 `/usr/bin/google-chrome-stable`，Windows 自动探测默认安装目录）。 |
-| `SLOT_MAX_CONCURRENT_TABS` | `6` | 全平台 | 单个槽位最大并发页面数，控制多用户并发免排队上限。 |
-| `LOCAL_TEXT_CACHE` | `0`（Docker 默认 `1`） | 全平台 | 设为 `1` 开启纯文本会话本地缓存与后台增量同步（秒开历史记录，零媒体/大文件落盘）。 |
-| `LOCAL_TEXT_SYNC_INTERVAL_MS` | `90000` | 全平台 | `LOCAL_TEXT_CACHE=1` 时的后台同步周期（毫秒，最低 `15000`）。 |
-| `SHARED_BROWSER` | `0` | 全平台 | 设为 `1` 开启低内存共享浏览器进程模式（适合 2C2G 小内存服务器）。 |
-| `SLOT_IDLE_HIBERNATE_MS` | `0` | 全平台 | 低内存模式下槽位空闲自动休眠毫秒数（`0` 表示不休眠）。 |
-| `PROXY_WAIT_MAX_MS` | `90000` | 全平台 | 启动阶段等待代理就绪的最长超时毫秒数（直连模式下为快速探测，不阻塞管理后台启动）。 |
-| `SKIP_SLOT_WARMUP` | `0` | 全平台 | 设为 `1` 时服务启动后不立即拉起槽位浏览器，改为首次请求按需冷启动。 |
-| `WEB_DIST_DIR` | `<仓库根目录>/web/dist` | 全平台 | 自定义前端构建产物目录路径。 |
+| `NODE_TYPE` | `master` | All / Docker | Node role: `master` (full UI + admin + cluster controller) or `slave` (admin-only worker node). |
+| `SLAVE_INIT_KEY` | `""` | All / Docker | Optional (`NODE_TYPE=slave` initial DB bootstrap only): pre-seeds an initial cluster key (length >= 8). |
+| `PORT` | `18848` | All | HTTP listening port. |
+| `HOST` | `::` | All | Bind address (`::` dual-stack IPv4+IPv6; use `127.0.0.1` for loopback only). |
+| `DATA_DIR` | `<repo>/data` | All | Persistent data directory storing `control.db` and `slots/<slotId>/profile/` (`/app/data` in Docker). |
+| `DEFAULT_PROXY` | `""` (`direct`) | All | Initial upstream proxy (`http://`, `https://`, `socks5h://`). Empty = direct host network. Aliases: `DEFAULT_PROXY_URL`, `PROXY_URL`. |
+| `ADMIN_INIT_USER` | `user` | All / Docker | Initial admin username on empty DB (**change immediately after deployment**). |
+| `ADMIN_INIT_PASSWORD` | `password` | All / Docker | Initial admin password on empty DB (**change immediately after deployment**). |
+| `SITE_DOMAIN` | `""` | All | Optional display domain shown in the Admin Console. |
+| `CHROME_NATIVE_X11` | `0` (`1` in Docker) | Linux / Docker | Set `1` for native desktop Chrome + X11 input/clipboard engine; `0` uses Playwright Chromium. |
+| `CHROME_NO_SANDBOX` | Auto in Docker | Linux / Docker | Automatically enabled inside containers (`/.dockerenv`); set `0` if using `--security-opt seccomp=unconfined`. |
+| `DISPLAY` | `:77` | Linux / Docker | Xvfb display number when `CHROME_NATIVE_X11=1`. |
+| `CHROME_EXECUTABLE_PATH` | Auto-detected | All | Custom path to Chrome/Chromium binary. |
+| `SLOT_MAX_CONCURRENT_TABS` | `6` | All | Maximum parallel browser tabs per Google slot. |
+| `LOCAL_TEXT_CACHE` | `0` (`1` in Docker) | All | Set `1` to enable background plain-text conversation caching (zero binary media stored on disk). |
+| `LOCAL_TEXT_SYNC_INTERVAL_MS` | `90000` | All | Background text sync interval in ms (minimum `15000`). |
+| `SHARED_BROWSER` | `0` | All | Set `1` to share one Chromium process across slots for low-RAM (2 GB) servers. |
+| `SLOT_IDLE_HIBERNATE_MS` | `0` | All | Idle slot hibernation timeout in ms when `SHARED_BROWSER=1` (`0` disables hibernation). |
+| `PROXY_WAIT_MAX_MS` | `90000` | All | Max startup wait for proxy readiness (non-blocking in `direct` mode). |
+| `SKIP_SLOT_WARMUP` | `0` | All | Set `1` to lazy-start slot browsers on first request instead of at boot. |
+| `UPDATE_CHECK_DISABLED` | `0` | All | Set `1` to disable the silent admin-only version update check. |
+| `UPDATE_CHECK_REPO` | `mumuhaha487/gemini-to-gemini` | All | Optional custom `owner/repo` target for version update checks. |
+| `WEB_DIST_DIR` | `<repo>/web/dist` | All | Custom path to built frontend static assets. |
 
 ---
 
-## 11. 反向代理与内网穿透建议
+## 11. Reverse Proxy & Tunnel Configuration
 
-若通过 **Nginx / Caddy / Cloudflare Tunnel / FRP** 等反代或内网穿透工具对外提供 HTTPS 访问，请特别注意以下配置以保证 SSE 流式输出、远程登录画面和大文件传输稳定不中断：
+When serving HTTPS via **Nginx / Caddy / Cloudflare Tunnel / FRP**, make sure to:
 
-1. **关闭缓冲（关键）**：SSE 流式接口必须关闭反代缓冲，否则文字不会逐字流出。
-2. **放宽超时时间**：长思考模型（如 Deep Research / Task）与图像生成可能耗时 30~180 秒，建议将读写超时设为 `300s` 以上。
-3. **放宽上传体积限制**：支持上传大附件（图片 / PDF / 音视频），建议将 `client_max_body_size` 设为 `100M` 或更大。
-4. **传递真实来源头**：转发 `X-Forwarded-Proto https` 与 `X-Forwarded-For`，以便服务端自动开启 `Secure` Cookie 与精确登录限流。
+1. **Disable response buffering** so SSE tokens and live remote browser frames stream smoothly.
+2. **Increase read/send timeouts** (`>= 300s`, ideally `600s`) for Deep Research, Task mode, and image generation.
+3. **Raise upload limits** (`client_max_body_size 200m`) for large images, PDFs, and media attachments.
+4. **Forward origin headers** (`X-Forwarded-Proto` and `X-Forwarded-For`) for `Secure` cookies and accurate login rate-limiting.
 
-### Nginx 最小配置示例
+### Minimal Nginx Example
 
 ```nginx
 server {
@@ -741,7 +644,7 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Connection "";
 
-        # SSE 流式与远程画面必配：禁用缓冲并延长超时
+        # Required for SSE streaming & remote browser frames
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 600s;
@@ -752,23 +655,22 @@ server {
 
 ---
 
-## 12. 自动化测试与本地开发
+## 12. Automated Tests & Local Development
 
-项目自带 **175 项前后端单元测试**（后端 102 项，含多机主从集群全链路测试 + 前端 73 项），使用隔离临时目录，不触碰生产数据：
+Includes **195+ automated unit & integration tests** across backend (110+ tests covering multi-tab concurrency, cluster proxying, version checks, and isolation) and frontend (87+ tests), all using isolated temporary directories:
 
 ```bash
-# 运行前端单元测试（73 项）
+# Frontend tests
 npm run test:web
 
-# 运行后端单元测试（102 项，建议使用独立临时 DATA_DIR）
-# Linux / macOS:
+# Backend tests (Linux / macOS)
 DATA_DIR=$(mktemp -d) npm run test:server
 
-# Windows PowerShell:
+# Backend tests (Windows PowerShell)
 $env:DATA_DIR = "$env:TEMP\gemini-test-data"; npm run test:server
 ```
 
-前端开发热更新（Vite 开发服务器，默认代理 API 至本地后端）：
+Frontend Vite dev server with hot module reload:
 
 ```bash
 npm run dev:web
@@ -776,39 +678,33 @@ npm run dev:web
 
 ---
 
-## 13. 常见问题排查（FAQ）
+## 13. Troubleshooting (FAQ)
 
-### Q1：启动时报错 `Cannot find package 'node:sqlite'`？
-- **原因**：当前 Node.js 版本过低。
-- **解决**：请升级至 **Node.js >= 22.12.0**（`node -v` 确认），再重新启动。
+### Q1: `Cannot find package 'node:sqlite'` on startup?
+- Upgrade to **Node.js >= 22.12.0** (`node -v`).
 
-### Q2：打开页面空白或提示 `web/dist` 未构建？
-- **原因**：尚未执行前端打包构建。
-- **解决**：在仓库根目录运行 `npm --prefix web install && npm --prefix web run build` 后重启后端。
+### Q2: Blank page or missing `web/dist` warning?
+- Build the frontend first: `npm --prefix web install && npm --prefix web run build`, then restart the server.
 
-### Q3：Google 登录提示「此浏览器或应用可能不安全」或高端模型（Neon/Carbon）无响应？
-- **原因**：纯无头 Playwright Chromium 容易触发 Google 风控或 BotGuard 校验。
-- **解决**：
-  - 在 Linux 服务器上强烈建议切换为 **原生桌面 Chrome + Xvfb X11 模式**（`CHROME_NATIVE_X11=1`、`DISPLAY=:77`、安装 `google-chrome-stable` + `xvfb` + `xdotool` + `xclip`），并使用非 root 普通用户运行。
-  - 同时确认所用的出口 IP（宿主机直连或代理节点）能够正常访问 Google 且非严重滥用的机房 IP。
+### Q3: Google sign-in says "This browser or app may not be secure" or Neon/Carbon fails to respond?
+- Pure headless Chromium is more likely to trigger Google BotGuard checks. On Linux, switch to **Native Desktop Chrome + Xvfb X11 mode** (`CHROME_NATIVE_X11=1`, `DISPLAY=:77`, non-root user) and verify your egress IP has clean reputation.
 
-### Q4：为什么管理控制台显示 `proxyReachable: false`？
-- **说明**：这仅表示宿主机当前网络无法访问 `https://www.google.com/generate_204`，**不会阻塞管理后台启动**。如果你所在网络环境需要代理，直接在管理后台的「网络与代理设置」中填入代理地址并点击「测试连通性」即可恢复，无需重启。
+### Q4: Why does Admin Console show `proxyReachable: false`?
+- The host cannot directly reach `https://www.google.com/generate_204`. This does **not** block Admin Console startup—simply open **Proxy & Relay**, enter your proxy, and click **Test Connectivity**.
 
-### Q5：如何完全重置本地数据或找回忘记的管理员密码？
-- 所有运行期数据都保存在 `DATA_DIR`（默认 `./data/`）中。若需彻底清空重装，停止服务后删除 `data/control.db`（或整个 `data/`）再启动即可重置为默认管理员 `user` / `password`（重新登录后请立即修改）。
+### Q5: How do I reset local data or recover a forgotten admin password?
+- Stop the server and remove `data/control.db` (or the entire `DATA_DIR`), then restart to re-initialize the default `user` / `password` admin account (change immediately after logging in).
 
 ---
 
-## 14. 安全、隐私与合规声明
+## 14. Security, Privacy & Compliance
 
-1. **严禁提交运行期敏感目录**：`data/`（含 `control.db` 与各槽位浏览器登录态 `profile/`）、`.env` 等文件均已列入 `.gitignore`，请勿手动强制提交到任何公开代码仓库。
-2. **公网暴露务必启用 HTTPS**：如果在公网部署，请务必在反代层或隧道层启用 HTTPS，并及时修改初始管理员密码。
-3. **合规使用**：本项目仅作为技术架构与自托管界面复刻工具开源提供，使用者应自行遵守所在地区法律法规及 Google Gemini 的服务条款。
+1. **Never commit runtime state**: `data/` (containing `control.db` and browser `profile/` cookies) and `.env` are git-ignored—never force-commit them to any public repository.
+2. **Always use HTTPS in production**: Terminate TLS at your reverse proxy or tunnel and replace the default admin credentials immediately.
+3. **Responsible Use**: This repository is open-sourced strictly for educational and self-hosted experimentation. Users are responsible for complying with applicable laws and Google Gemini's Terms of Service.
 
 ---
 
-## 15. 友情链接
+## 15. Community Links
 
-- **[LINUX DO](https://linux.do/)** — 真诚、友善、团结、专业的开发者与技术交流社区
-
+- **[LINUX DO](https://linux.do/)** — A sincere, friendly, and professional developer & tech community

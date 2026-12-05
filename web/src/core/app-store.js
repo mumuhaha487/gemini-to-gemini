@@ -323,6 +323,7 @@ export function createAppStore(options = {}) {
   let state = {
     user: initialUser,
     role: normalizeRole(initialUser),
+    updateInfo: normalizeRole(initialUser) === "admin" && initial.updateInfo ? { ...initial.updateInfo } : null,
     slotStatus: initial.slotStatus ?? null,
     relay: initial.relay ?? { mode: "local-10808-stream", proxyReachable: null },
     themeMode: initialThemeMode,
@@ -497,12 +498,16 @@ export function createAppStore(options = {}) {
       patch.pinnedConversations = [];
       patch.activeTurns = [];
       patch.cid = "";
+      patch.updateInfo = null;
     } else if (prevUserId && prevUserId !== nextUserId) {
       streamEpoch += 1;
       patch.activeStream = createIdleStream(streamEpoch);
       patch.queueState = null;
       patch.activeTurns = [];
       patch.cid = "";
+      patch.updateInfo = null;
+    } else if (nextRole !== "admin") {
+      patch.updateInfo = null;
     }
     commit(patch);
   }
@@ -559,6 +564,26 @@ export function createAppStore(options = {}) {
     commit({ slotStatus: slotStatus && typeof slotStatus === "object" ? { ...slotStatus } : slotStatus });
   }
 
+  function setUpdateInfo(info) {
+    if (state.role !== "admin" || !info || typeof info !== "object") {
+      if (state.updateInfo !== null) {
+        commit({ updateInfo: null });
+      }
+      return;
+    }
+    const releaseUrl = String(info.releaseUrl || "").trim();
+    commit({
+      updateInfo: {
+        currentVersion: String(info.currentVersion || "").trim(),
+        latestVersion: info.latestVersion ? String(info.latestVersion).trim() : null,
+        hasUpdate: Boolean(info.hasUpdate),
+        releaseUrl: releaseUrl.startsWith("https://github.com/") ? releaseUrl : "",
+        releaseName: String(info.releaseName || "").trim(),
+        checkedAt: info.checkedAt || null,
+      },
+    });
+  }
+
   function setRelayMeta(relay) {
     commit({ relay: relay && typeof relay === "object" ? { ...state.relay, ...relay } : state.relay });
   }
@@ -611,6 +636,7 @@ export function createAppStore(options = {}) {
     commit({
       user: null,
       role: "guest",
+      updateInfo: null,
       slotStatus: null,
       view: "chat",
       viewParams: {},
@@ -1122,6 +1148,7 @@ export function createAppStore(options = {}) {
     syncOwnedCids,
     removeOwnedCid,
     setSlotStatus,
+    setUpdateInfo,
     setRelayMeta,
     clearSession,
     setThemeMode,

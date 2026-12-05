@@ -3521,7 +3521,7 @@ function createAppController() {
       });
 
       // 并行拉取初始状态、模型与会话列表（任何单项失败均温和降级，不阻塞工作台展示）
-      void Promise.allSettled([
+      const initTasks = [
         api.getGeminiStatus().then((st) => {
           if (st) appStore.setSlotStatus(st);
         }),
@@ -3575,7 +3575,17 @@ function createAppController() {
             ensureBackgroundTaskPoller();
           }
         }),
-      ]);
+      ];
+      if (appStore.getState().role === "admin" && typeof api.getAdminVersion === "function") {
+        initTasks.push(
+          api.getAdminVersion().then((vInfo) => {
+            if (appStore.getState().role === "admin" && vInfo && typeof vInfo === "object") {
+              appStore.setUpdateInfo(vInfo);
+            }
+          }),
+        );
+      }
+      void Promise.allSettled(initTasks);
     }
 
     syncViewVisibility(appStore.getState());

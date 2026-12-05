@@ -26,6 +26,7 @@ import {
   normalizeNodeType,
   parseCompositeSlotTarget,
 } from "./cluster-manager.mjs";
+import { createVersionChecker } from "./version-checker.mjs";
 
 const SERVICE_NAME = "gemini-native-relay-platform";
 const STORAGE_POLICY = "zero-business-data-on-disk";
@@ -315,6 +316,7 @@ export function createAdminRouter({
   testProxyUpstreamFn = testProxyUpstream,
   reclaimProfileLockFn = reclaimProfileLock,
   hashPasswordFn = defaultHashPassword,
+  versionChecker = null,
   slotsDir = null,
   cacheBaseDir = "/dev/shm",
 } = {}) {
@@ -350,6 +352,12 @@ export function createAdminRouter({
   };
 
   const configStore = createConfigStore(dbHandle);
+  const resolvedVersionChecker =
+    versionChecker && typeof versionChecker.checkForUpdates === "function"
+      ? versionChecker
+      : createVersionChecker({
+          getProxyUrl: () => normalizeProxyUrl(configStore.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL)),
+        });
   const resolvedCacheBaseDir = String(cacheBaseDir || "/dev/shm");
   const resolveSlotsDir = () => {
     if (slotsDir) return String(slotsDir);
@@ -547,6 +555,18 @@ export function createAdminRouter({
       return;
     }
     next(err);
+  });
+
+  // ================= VERSION UPDATE CHECK (ADMIN ONLY) =================
+
+  adminSubRouter.get("/version", async (req, res) => {
+    try {
+      const force = req.query?.force === "1" || req.query?.force === "true";
+      const info = await resolvedVersionChecker.checkForUpdates({ force });
+      res.json(info);
+    } catch (err) {
+      sendError(res, err, 500, "UPSTREAM_BUSY", "检查版本更新失败");
+    }
   });
 
   // ================= OVERVIEW & 10808 PROXY DIAGNOSTICS =================

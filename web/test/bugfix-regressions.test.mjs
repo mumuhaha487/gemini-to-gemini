@@ -1123,3 +1123,87 @@ test("Computer button strictly follows official real hasComputerUse while preser
     "流结束时不得对无云端浏览器的任务强行写入 hasComputerUse: true",
   );
 });
+
+test("Admin-only top-left yellow version badge: visible ONLY for admin with hasUpdate, hidden for regular users, zero modals, and bilingual README links intact", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { doc, win } = createMinimalDom();
+  const storage = createMemoryStorage();
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const drafts = createDraftStore({ storage: createMemoryStorage() });
+
+  // 1. Admin user with available update -> renders yellow badge next to top-left Gemini logo
+  const adminStore = createAppStore({
+    doc,
+    win,
+    themeStorage: storage,
+    initialState: { user: { id: "u-admin", username: "admin", role: "admin" } },
+  });
+  const sidebarHost = doc.createElement("div");
+  const tempHost = doc.createElement("div");
+  doc.body.appendChild(sidebarHost);
+  doc.body.appendChild(tempHost);
+
+  const sidebar = createSidebar({
+    store: adminStore,
+    drafts,
+    overlays,
+    api: { listConversations: async () => ({ items: [], pinnedItems: [], hasMore: false }) },
+    doc,
+    win,
+  });
+  await sidebar.mount(sidebarHost, tempHost);
+
+  // Before updateInfo arrives -> no badge
+  assert.equal(sidebarHost.querySelector('[data-admin-update-badge="true"]'), null);
+
+  // Up-to-date (hasUpdate: false) -> still no badge
+  adminStore.setUpdateInfo({
+    currentVersion: "1.1.0",
+    latestVersion: "1.1.0",
+    hasUpdate: false,
+    releaseUrl: "https://github.com/mumuhaha487/gemini-to-gemini/releases",
+  });
+  assert.equal(sidebarHost.querySelector('[data-admin-update-badge="true"]'), null);
+
+  // Update available (hasUpdate: true) -> subtle yellow badge appears next to top-left brand, zero modal!
+  adminStore.setUpdateInfo({
+    currentVersion: "1.0.0",
+    latestVersion: "1.1.0",
+    hasUpdate: true,
+    releaseUrl: "https://github.com/mumuhaha487/gemini-to-gemini/releases/tag/v1.1.0",
+  });
+  const badge = sidebarHost.querySelector('[data-admin-update-badge="true"]');
+  assert.ok(badge, "管理员端有新版本时必须在左上角品牌旁显示黄色版本胶囊");
+  assert.equal(badge.textContent, "v1.0.0");
+  assert.ok(badge.querySelector(".gem-ws-version-badge-dot"), "必须包含黄色状态圆点");
+  assert.equal(badge.getAttribute("href"), "https://github.com/mumuhaha487/gemini-to-gemini/releases/tag/v1.1.0");
+  assert.ok(badge.getAttribute("title")?.includes("v1.1.0"));
+  assert.equal(overlays.getStack().length, 0, "版本提醒严禁弹窗或模态框打扰");
+
+  // 2. Switching to regular user MUST wipe updateInfo and remove badge completely!
+  adminStore.setUser({ id: "u-regular", username: "bob", role: "user" });
+  assert.equal(adminStore.getState().updateInfo, null);
+  assert.equal(sidebarHost.querySelector('[data-admin-update-badge="true"]'), null);
+
+  // Even calling setUpdateInfo as a regular user MUST be ignored and NEVER render badge!
+  adminStore.setUpdateInfo({
+    currentVersion: "1.0.0",
+    latestVersion: "1.1.0",
+    hasUpdate: true,
+    releaseUrl: "https://github.com/mumuhaha487/gemini-to-gemini/releases",
+  });
+  assert.equal(adminStore.getState().updateInfo, null, "普通用户组严禁写入 updateInfo");
+  assert.equal(sidebarHost.querySelector('[data-admin-update-badge="true"]'), null, "普通用户组严禁显示版本更新提示");
+
+  // 3. Bilingual README verification: default English README links to README.zh-CN.md and vice versa
+  const enReadme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+  const zhReadme = readFileSync(new URL("../../README.zh-CN.md", import.meta.url), "utf8");
+  assert.ok(enReadme.includes("./README.zh-CN.md"), "默认英文 README.md 必须提供跳转到中文 README.zh-CN.md 的链接");
+  assert.ok(enReadme.includes("Table of Contents"), "默认 README.md 必须为英文版");
+  assert.ok(zhReadme.includes("./README.md"), "中文 README.zh-CN.md 必须提供返回英文 README.md 的链接");
+  assert.ok(zhReadme.includes("## 目录"), "README.zh-CN.md 必须为中文版");
+
+  sidebar.destroy();
+  overlays.destroy();
+  adminStore.destroy();
+});
