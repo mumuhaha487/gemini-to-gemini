@@ -1250,6 +1250,86 @@ EOF</code></pre>
     assert.equal(turn.waitingForUser, null, "nonBlocking scheduled_task & follow_up must NEVER set waitingForUser");
     assert.equal(turn.goalStatus?.status, "complete");
   });
+
+  it("extracts 2026 Luminous <elicitations> prompt suggestions as nonBlocking follow_up and never hijacks <source-inline-chip> citation buttons inside <p>", async () => {
+    const html = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+  <div class="conversation-container">
+    <user-query>
+      <div class="query-text"><div class="query-text-line">网上找个协同编辑表格App</div></div>
+    </user-query>
+    <model-response>
+      <message-content>
+        <div class="markdown markdown-main-panel">
+          <p>将以下内容保存为项目根目录下的 <code>.ide/Dockerfile</code> 即可启动：<sources-carousel-inline><source-inline-chip><div class="source-inline-chip-container luminous-sources"><button class="button multiple-button" aria-label="View source details for citation from CNB Docs. Press Enter to open sources dialog.">CNB Docs</button></div></source-inline-chip></sources-carousel-inline></p>
+          <div class="horizontal-scroll-wrapper">
+            <table>
+              <thead><tr><th>中间件</th><th>核心一致性机制</th></tr></thead>
+              <tbody>
+                <tr><td>ZooKeeper</td><td><span><response-element class="no-md"><expansion-link><button type="button" class="ec-anchor"><span class="ec-anchor-text">ZAB 协议</span><sup class="ec-cue" aria-hidden="true">?</sup></button></expansion-link></response-element></span></td></tr>
+                <tr><td>etcd</td><td><span><response-element class="no-md"><expansion-link><button type="button" class="ec-anchor"><span class="ec-anchor-text">Raft 算法</span><sup class="ec-cue" aria-hidden="true">?</sup></button></expansion-link></response-element></span></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="attachment-container">
+            <response-element class="no-md">
+              <elicitations class="lm-enabled">
+                <div class="elicitations-container">
+                  <div aria-level="2" role="heading" class="elicitations-message">如果你想进一步缩小范围：</div>
+                  <button class="elicitation-item lm-enabled">
+                    <div class="elicitation-label">推荐可自托管或开源的表格方案</div>
+                    <div class="elicitation-button-icon"><gem-icon><mat-icon>prompt_suggestion</mat-icon></gem-icon></div>
+                  </button>
+                  <button class="elicitation-item lm-enabled">
+                    <div class="elicitation-label">按我的具体场景挑一款最合适的</div>
+                    <div class="elicitation-button-icon"><gem-icon><mat-icon>prompt_suggestion</mat-icon></gem-icon></div>
+                  </button>
+                </div>
+              </elicitations>
+            </response-element>
+          </div>
+        </div>
+      </message-content>
+    </model-response>
+  </div>
+</body>
+</html>`;
+
+    await page.setContent(html, { waitUntil: "domcontentloaded" });
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+
+    const turns = normalizeConversationTurns(rawTurns, {
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      cid: "conv-elicitations-and-inline-sources",
+      secretHex: TEST_SECRET_HEX,
+    });
+
+    assert.equal(turns.length, 2);
+    const modelTurn = turns[1];
+    assert.ok(modelTurn.markdown.includes("将以下内容保存为项目根目录下的"), "Paragraph with inline citation chip must remain in markdown");
+    assert.ok(modelTurn.markdown.includes("| ZooKeeper | ZAB 协议 |"), `Expected clean table cell without ? cue:\n${modelTurn.markdown}`);
+    assert.ok(modelTurn.markdown.includes("| etcd | Raft 算法 |"), `Expected clean table cell without ? cue:\n${modelTurn.markdown}`);
+    assert.ok(!modelTurn.markdown.includes("ZAB 协议?"), "ec-cue ? must be stripped from expansion-link");
+    assert.ok(!modelTurn.markdown.includes("CNB Docs"), "Inline citation chip text must not leak raw domain text into markdown");
+    assert.ok(!modelTurn.markdown.includes("如果你想进一步缩小范围"), "Captured <elicitations> must not duplicate into markdown");
+    assert.equal(modelTurn.waitingForUser, null, "Luminous <elicitations> suggestions must NEVER trigger Waiting for your input");
+    assert.equal(modelTurn.interactiveCards.length, 1, "Only <elicitations> should be extracted (no fake <p> citation card)");
+    const fu = modelTurn.interactiveCards[0];
+    assert.equal(fu.sourceTag, "elicitations");
+    assert.equal(fu.kind, "follow_up");
+    assert.equal(fu.nonBlocking, true);
+    assert.equal(fu.title, "如果你想进一步缩小范围：");
+    assert.deepEqual(
+      fu.actions.map((a) => a.label),
+      ["推荐可自托管或开源的表格方案", "按我的具体场景挑一款最合适的"]
+    );
+  });
 });
 
 describe("M02 StreamGenerate Request Builder & Zero-Buffering UTF-8 Streaming Parser", () => {

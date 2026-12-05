@@ -2480,21 +2480,85 @@ export function createWorkspaceRouter({
       slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
     }
 
-    const sse = createSseSession(req, res, {
-      userId: ctx.userId,
-      cid: ctx.cid,
+    // Use CDN-resilient streamJobs + GET /chat/stream/:requestId?afterSeq=N resumption so EdgeOne/proxy
+    // ~30s POST SSE disconnects NEVER abort upstream interactive generation or trigger client rollback!
+    pruneStreamJobs();
+    const jobController = new AbortController();
+    const job = {
       requestId,
-      heartbeatIntervalMs: sseHeartbeatIntervalMs,
-      onCidResolved: (resolvedCid) => {
-        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
-          slotPool.registerConversationOwner(resolvedCid, {
+      userId: ctx.userId,
+      slotId: ctx.slotId,
+      cid: normalizeCid(ctx.cid),
+      prompt: actionLabel || cardKind || "interactive_action",
+      provisionalTitle: "",
+      mode: "chat",
+      model: "",
+      isTemporary: false,
+      startedAt: Date.now(),
+      seq: 0,
+      events: [],
+      done: false,
+      stopping: false,
+      doneAt: 0,
+      terminalEmitted: false,
+      subscribers: new Set(),
+      controller: jobController,
+    };
+    streamJobs.set(requestId, job);
+    ctx.runtime?.registerAbort?.(requestId, jobController);
+
+    const broadcastEvent = (eventName, data = {}) => {
+      const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
+      if (safeEvent === "heartbeat") {
+        for (const sub of Array.from(job.subscribers)) {
+          sub.sendComment(": keep-alive\n\n");
+        }
+        return true;
+      }
+      const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
+      const nextCid = normalizeCid(payloadObj.cid || job.cid);
+      if (nextCid) {
+        job.cid = nextCid;
+        if (typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(nextCid, {
             slotId: ctx.slotId,
             userId: ctx.userId,
             isTemp: false,
           });
         }
-      },
-    });
+      }
+      job.seq += 1;
+      const enriched = {
+        ...payloadObj,
+        seq: job.seq,
+        userId: ctx.userId,
+        cid: nextCid,
+        requestId,
+      };
+      updateJobSnapshot(job, safeEvent, enriched);
+      const frame = { seq: job.seq, event: safeEvent, data: enriched };
+      job.events.push(frame);
+      if (job.events.length > MAX_JOB_EVENTS) {
+        job.events.splice(0, job.events.length - MAX_JOB_EVENTS);
+      }
+      if (safeEvent === "done" || safeEvent === "error") {
+        job.terminalEmitted = true;
+      }
+      for (const sub of Array.from(job.subscribers)) {
+        sub.send(frame);
+      }
+      return true;
+    };
+    broadcastEvent.emit = broadcastEvent;
+    broadcastEvent.writeComment = (comment = ": keep-alive\n\n") => {
+      for (const sub of Array.from(job.subscribers)) {
+        sub.sendComment(comment);
+      }
+    };
+    broadcastEvent.heartbeat = broadcastEvent.writeComment;
+    broadcastEvent.write = broadcastEvent.writeComment;
+
+    attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
 
     try {
       await chatApi.triggerInteractiveCardAction(
@@ -2512,20 +2576,37 @@ export function createWorkspaceRouter({
           elicitationAction,
           elicitationAnswers,
           inputValues: body.inputValues && typeof body.inputValues === "object" ? body.inputValues : null,
-          signal: sse.signal,
+          signal: jobController.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
-        sse.emit
+        broadcastEvent
       );
       slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
-      sse.emitErrorOnce(err);
+      if (!job.terminalEmitted) {
+        const mapped = classifySlotError(err);
+        broadcastEvent("error", {
+          code: mapped.code,
+          status: mapped.status,
+          message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+          error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+        });
+      }
     } finally {
+      job.done = true;
+      job.doneAt = Date.now();
+      if (job.orphanTimer) {
+        clearTimeout(job.orphanTimer);
+        job.orphanTimer = null;
+      }
+      for (const sub of Array.from(job.subscribers)) {
+        sub.close();
+      }
       slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
-      sse.close();
+      ctx.runtime?.clearAbort?.(requestId);
     }
   });
 

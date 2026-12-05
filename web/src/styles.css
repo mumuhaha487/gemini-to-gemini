@@ -5,30 +5,30 @@
   --font-body: "Google Sans Text", "Google Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", Roboto, Arial, sans-serif;
   --font-mono: "Google Sans Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Official Luminous Light Tokens (1:1 verified against gemini.google.com screenshots) */
-  --surface: #ffffff;
+  /* Official Luminous Light Tokens (1:1 verified against gemini.google.com screenshots — ZERO invented blue) */
+  --surface: #faf9f9;
   --sidebar-bg: #ffffff;
-  --stage-surface: #ffffff;
+  --stage-surface: #faf9f9;
   --surface-bright: #ffffff;
-  --surface-low: #f8f9fa;
-  --surface-container: #f3f4f6;
-  --surface-dim: #f2f2f2;
+  --surface-low: #f5f5f5;
+  --surface-container: #f0f0f0;
+  --surface-dim: #efefef;
   --seg-track-bg: transparent;
-  --surface-active-pill: #f0f0f0;
-  --surface-hover: rgba(0, 0, 0, 0.055);
+  --surface-active-pill: #efefef;
+  --surface-hover: rgba(0, 0, 0, 0.05);
   --surface-pressed: rgba(0, 0, 0, 0.09);
   --on-surface: #1f1f1f;
   --on-surface-strong: #000000;
   --on-surface-variant: #444746;
   --on-surface-muted: #5f6368;
   --on-surface-low: #727676;
-  --outline-low: #e5e7eb;
-  --outline-variant: #d6d9dc;
-  --primary: #0b57d0;
-  --primary-container: #d3e3fd;
-  --on-primary-container: #041e49;
-  --mobile-action-bg: #e5f0ff;
-  --scrim: rgba(19, 19, 20, 0.4);
+  --outline-low: rgba(0, 0, 0, 0.08);
+  --outline-variant: rgba(0, 0, 0, 0.14);
+  --primary: #1f1f1f;
+  --primary-container: #efefef;
+  --on-primary-container: #1f1f1f;
+  --mobile-action-bg: #efefef;
+  --scrim: rgba(19, 19, 20, 0.36);
 
   --glow-chat-1: rgba(147, 205, 255, 0.56);
   --glow-chat-2: rgba(196, 228, 255, 0.34);
@@ -70,12 +70,12 @@ html.dark {
   --on-surface-variant: #c4c7c5;
   --on-surface-muted: #9aa0a6;
   --on-surface-low: #8e918f;
-  --outline-low: #2d2f31;
-  --outline-variant: #3c4043;
-  --primary: #a8c7fa;
-  --primary-container: #0842a0;
-  --on-primary-container: #d3e3fd;
-  --mobile-action-bg: rgba(168, 199, 250, 0.18);
+  --outline-low: rgba(255, 255, 255, 0.09);
+  --outline-variant: rgba(255, 255, 255, 0.16);
+  --primary: #e3e3e3;
+  --primary-container: #333538;
+  --on-primary-container: #ffffff;
+  --mobile-action-bg: rgba(255, 255, 255, 0.1);
   --scrim: rgba(0, 0, 0, 0.6);
 
   --glow-chat-1: rgba(66, 133, 244, 0.16);
@@ -164,8 +164,12 @@ input, textarea, select {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 input:focus, textarea:focus, select:focus {
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.12);
+  border-color: var(--on-surface);
+  box-shadow: 0 0 0 3px rgba(31, 31, 31, 0.08);
+}
+html.dark input:focus, html.dark textarea:focus, html.dark select:focus {
+  border-color: var(--on-surface);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.12);
 }
 
 /* Reusable Buttons */
@@ -176,10 +180,10 @@ input:focus, textarea:focus, select:focus {
   padding: 9px 18px;
   border-radius: 9999px;
   font-size: 14px;
-  transition: opacity 0.15s, transform 0.1s;
+  transition: opacity 0.15s, background-color 0.15s, transform 0.12s;
 }
-html.dark .btn-primary { color: #062e6f; }
-.btn-primary:hover { opacity: 0.92; }
+html.dark .btn-primary { color: #131314; }
+.btn-primary:hover { opacity: 0.88; }
 
 .btn-tonal {
   background: var(--surface-dim);
@@ -607,13 +611,13 @@ html.dark .sidebar { border-right-color: rgba(255, 255, 255, 0.05); }
 }
 .conv-item:hover { background: var(--surface-hover); }
 .conv-item.active {
-  background: #e8f0fe;
-  color: #041e49;
+  background: var(--surface-active-pill);
+  color: var(--on-surface-strong);
   font-weight: 500;
 }
 html.dark .conv-item.active {
-  background: rgba(168, 199, 250, 0.18);
-  color: #d3e3fd;
+  background: var(--surface-active-pill);
+  color: var(--on-surface-strong);
 }
 .conv-item-title {
   flex: 1;
@@ -691,7 +695,7 @@ html.dark .conv-item.active {
   font-size: 13px;
   font-weight: 600;
   color: #ffffff;
-  background: linear-gradient(135deg, #4285f4 0%, #8e63f6 100%);
+  background: #2b2d30;
   position: relative;
 }
 .avatar-circle.has-img {
@@ -1060,7 +1064,7 @@ html.dark .chat-pane.has-messages .composer-dock::before {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #0b57d0;
+  background: var(--on-surface);
 }
 .plus-btn.open .plus-blue-dot { display: none; }
 
@@ -1117,13 +1121,13 @@ html.dark .chat-pane.has-messages .composer-dock::before {
 .composer-action-btn.send-ready {
   background: var(--primary);
   color: #ffffff;
-  transition: background 360ms cubic-bezier(0.2, 0, 0, 1), transform 0.12s;
+  transition: background 240ms cubic-bezier(0.2, 0, 0, 1), transform 0.12s;
 }
 .composer-pill.mode-task .composer-action-btn.send-ready {
-  background: linear-gradient(135deg, #3186ff 0%, #5259fd 100%);
+  background: var(--primary);
 }
-html.dark .composer-action-btn.send-ready { color: #062e6f; }
-html.dark .composer-pill.mode-task .composer-action-btn.send-ready { color: #ffffff; }
+html.dark .composer-action-btn.send-ready { color: #131314; }
+html.dark .composer-pill.mode-task .composer-action-btn.send-ready { color: #131314; }
 .composer-action-btn.stop-ready {
   background: var(--on-surface);
   color: var(--surface);
@@ -1612,17 +1616,17 @@ html.dark .gem-inline-canvas {
   --text-secondary: rgba(0, 0, 0, 0.58);
   --text-tertiary: rgba(0, 0, 0, 0.08);
   --bg: #faf9f9;
-  --bg-card: #e9eef6;
+  --bg-card: #f0f0f0;
   --border: rgba(0, 0, 0, 0.1);
   --grid: rgba(0, 0, 0, 0.08);
-  --accent: #4285f4;
-  --accent-container: #dcf1ff;
+  --accent: #1f1f1f;
+  --accent-container: #efefef;
   --success: #008052;
   --success-container: #daf9d4;
   --danger: #de2d29;
   --danger-container: #ffdeec;
-  --warning: #00639b;
-  --warning-container: #c2e7ff;
+  --warning: #8f5b00;
+  --warning-container: #fef3c7;
   color: var(--text-primary);
   font-family: "Noto Sans SC", var(--font-sans);
 }
@@ -1636,14 +1640,14 @@ html.dark .gem-svg-preview-card {
   --bg-card: #2b2f36;
   --border: rgba(255, 255, 255, 0.14);
   --grid: rgba(255, 255, 255, 0.08);
-  --accent: #8ab4f8;
-  --accent-container: #1b3a5c;
+  --accent: #e3e3e3;
+  --accent-container: #2e3033;
   --success: #81c995;
   --success-container: #143823;
   --danger: #f28b82;
   --danger-container: #4a1c1d;
-  --warning: #78d9ec;
-  --warning-container: #173a47;
+  --warning: #fdd663;
+  --warning-container: #3a3118;
 }
 .gem-svg-preview-card svg {
   width: 100%;
@@ -1717,7 +1721,7 @@ html.dark .gem-svg-preview-card {
   transition: opacity 0.14s, transform 0.12s;
 }
 html.dark .gem-proc-chip-open {
-  color: #062e6f;
+  color: #131314;
 }
 .gem-proc-chip-open:hover:not(:disabled) {
   opacity: 0.92;
@@ -2728,8 +2732,8 @@ table.m3-table th {
   user-select: none;
 }
 .rb-viewport:focus {
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.16);
+  border-color: var(--on-surface);
+  box-shadow: 0 0 0 3px rgba(31, 31, 31, 0.12);
 }
 .rb-viewport img {
   width: 100%;
@@ -2743,8 +2747,8 @@ table.m3-table th {
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  border: 2px solid #3186ff;
-  background: rgba(49, 134, 255, 0.25);
+  border: 2px solid var(--on-surface);
+  background: rgba(31, 31, 31, 0.2);
   transform: translate(-50%, -50%);
   pointer-events: none;
   animation: rbPulse 0.45s ease-out forwards;
@@ -3186,28 +3190,7 @@ table.m3-table th {
   padding: 6px 24px;
   box-shadow: 0 2px 16px rgba(0, 0, 0, 0.03);
 }
-.gem-sched-row {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  padding: 16px 0;
-  border-bottom: 1px solid var(--outline-low);
-  text-align: left;
-  transition: opacity 0.14s;
-}
-.gem-sched-row:last-child { border-bottom: none; }
-.gem-sched-row:hover { opacity: 0.78; }
-.gem-sched-row-title {
-  font-size: 14.5px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-.gem-sched-row-sub {
-  font-size: 13px;
-  color: var(--on-surface-muted);
-}
+/* Legacy .gem-sched-row superseded by 1:1 official Scheduled styles in styles/workspace-views.css */
 
 /* /daily-brief (step_226_shot_4.png) */
 .gem-brief-hero {
@@ -3232,7 +3215,7 @@ table.m3-table th {
   width: 72px;
   height: 72px;
   border-radius: 9999px;
-  background: linear-gradient(135deg, #4285f4 0%, #8e63f6 100%);
+  background: #2b2d30;
   color: #ffffff;
   font-family: var(--font-display);
   font-size: 28px;
@@ -4306,7 +4289,7 @@ html.dark .gem-ws-conv-item.is-active {
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: #0b57d0;
+  background: #2b2d30;
   color: #ffffff;
   font-size: 13.5px;
   font-weight: 600;
@@ -4402,8 +4385,8 @@ html.dark .desktop-top-right {
 }
 
 .top-icon-circle-btn.is-active {
-  background: #d3e3fd;
-  color: #0b57d0;
+  background: var(--surface-active-pill);
+  color: var(--on-surface-strong);
 }
 
 .mobile-model-sub {
@@ -4434,8 +4417,8 @@ html.dark .desktop-top-right {
 }
 
 .mobile-hdr-icon-btn.is-active {
-  background: #d3e3fd;
-  color: #0b57d0;
+  background: var(--surface-active-pill);
+  color: var(--on-surface-strong);
 }
 
 .mobile-avatar-ring-btn {
@@ -4460,8 +4443,8 @@ html.dark .desktop-top-right {
   width: 100%;
   height: 100%;
   border-radius: 50%;
-  border: 1.5px solid var(--stage-surface, #fdfcfc);
-  background: #0b57d0;
+  border: 1.5px solid var(--stage-surface, #faf9f9);
+  background: #2b2d30;
   color: #ffffff;
   font-size: 12.5px;
   font-weight: 600;
@@ -4613,7 +4596,7 @@ html.dark #app .gem-composer-pill {
 
 /* 5. Split-Pane Canvas Drawer (Zero Right Void, Rounded Card, Unclipped Toolbar) */
 .workspace-split.has-canvas {
-  background: #f8fafd;
+  background: var(--stage-surface);
 }
 
 html.dark .workspace-split.has-canvas {
@@ -4683,10 +4666,10 @@ html.dark .workspace-split.has-canvas {
   align-self: flex-start;
   padding: 2px 10px;
   border-radius: 9999px;
-  background: #d3e3fd;
-  color: #0b57d0;
+  background: var(--surface-active-pill);
+  color: var(--on-surface-variant);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .gem-ws-hero-sub {
@@ -4702,7 +4685,7 @@ html.dark .workspace-split.has-canvas {
   padding: 10px 12px 10px 18px;
   border-radius: 9999px;
   background: var(--surface-bright, #ffffff);
-  border: 1px solid var(--outline-low, #e3e3e3);
+  border: 1px solid var(--outline-low);
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
   cursor: pointer;
 }
@@ -4716,8 +4699,8 @@ html.dark .workspace-split.has-canvas {
 .gem-ws-sug-heading {
   margin: 8px 0 2px;
   font-size: 14px;
-  font-weight: 600;
-  color: var(--on-surface);
+  font-weight: 500;
+  color: var(--on-surface-variant);
 }
 
 .gem-ws-sug-grid {
@@ -4733,14 +4716,14 @@ html.dark .workspace-split.has-canvas {
   gap: 6px;
   padding: 16px;
   border-radius: 18px;
-  background: var(--surface-container, #f0f4f9);
-  border: 1px solid transparent;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
   text-align: left;
-  transition: background-color 150ms ease, border-color 150ms ease;
+  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms ease;
 }
 
 .gem-ws-sug-card:hover {
-  background: #e4ebf5;
+  background: var(--surface-hover);
   border-color: var(--outline-variant);
 }
 
@@ -4750,7 +4733,7 @@ html.dark .gem-ws-sug-card:hover {
 
 .gem-ws-sug-card-title {
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--on-surface);
 }
 
@@ -4763,7 +4746,7 @@ html.dark .gem-ws-sug-card:hover {
 .gem-ws-sug-card-meta {
   margin-top: 4px;
   font-size: 12px;
-  color: var(--primary, #0b57d0);
+  color: var(--on-surface-muted);
   font-weight: 500;
 }
 
@@ -4772,7 +4755,8 @@ html.dark .gem-ws-sug-card:hover {
   margin: 16px auto 20px;
   padding: 28px 28px 24px;
   border-radius: 24px;
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-low);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -5062,5 +5046,150 @@ html.dark .gem-computer-popover-item:hover {
   #app .gem-composer-pill {
     width: 100%;
     max-width: 100%;
+  }
+}
+
+/* =========================================================================
+   SMOOTH GEMINI MOTION SYSTEM (Views, Drawers, Modals, Popovers & Images)
+   ========================================================================= */
+@keyframes gemViewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes gemBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes gemDialogIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes gemMenuIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes gemDrawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(32px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes gemImageReveal {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.gem-ws-view-shell,
+.gem-admin-shell,
+.gem-admin-panel,
+.gem-rlogin-card,
+.zero-state-wrap,
+.gem-chat-scroll {
+  animation: gemViewEnter 220ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.gem-ws-modal-backdrop,
+.gem-admin-modal-backdrop,
+.modal-backdrop,
+.gem-confirm-backdrop,
+.gem-lb-backdrop {
+  animation: gemBackdropIn 180ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.gem-ws-modal-card,
+.gem-admin-modal-card,
+.modal-card,
+.gem-confirm-dialog {
+  animation: gemDialogIn 220ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.gem-ws-popover,
+.popover-menu,
+.gem-popover-menu,
+.gem-studio-opt-popover {
+  animation: gemMenuIn 160ms cubic-bezier(0.2, 0, 0, 1) both;
+  transform-origin: top right;
+}
+
+.gem-canvas-workbench,
+.gem-task-panel {
+  animation: gemDrawerSlideIn 240ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.gem-mg-img,
+.gem-img-result-img,
+.gem-img-tpl-img,
+.gem-lb-img,
+.gem-lib-media-grid-wrap img,
+.gem-gen-image-card img {
+  animation: gemImageReveal 260ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gem-ws-view-shell,
+  .gem-admin-shell,
+  .gem-admin-panel,
+  .gem-rlogin-card,
+  .zero-state-wrap,
+  .gem-chat-scroll,
+  .gem-ws-modal-backdrop,
+  .gem-admin-modal-backdrop,
+  .modal-backdrop,
+  .gem-confirm-backdrop,
+  .gem-lb-backdrop,
+  .gem-ws-modal-card,
+  .gem-admin-modal-card,
+  .modal-card,
+  .gem-confirm-dialog,
+  .gem-ws-popover,
+  .popover-menu,
+  .gem-popover-menu,
+  .gem-studio-opt-popover,
+  .gem-canvas-workbench,
+  .gem-task-panel,
+  .gem-mg-img,
+  .gem-img-result-img,
+  .gem-img-tpl-img,
+  .gem-lb-img,
+  .gem-lib-media-grid-wrap img,
+  .gem-gen-image-card img {
+    animation: none !important;
   }
 }

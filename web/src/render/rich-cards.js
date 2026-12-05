@@ -1793,6 +1793,8 @@ export function createInteractiveCardsStrip({
   }
 
   function renderFollowUpCard(card) {
+    const PROMPT_SUGGESTION_ARROW_SVG =
+      '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19 15l-6 6-1.42-1.42L15.17 16H4V4h2v10h9.17l-3.59-3.58L13 9l6 6z"/></svg>';
     const sec = doc.createElement("section");
     sec.className = "gem-followup-card";
     sec.setAttribute("data-interactive-card-id", card.cardId);
@@ -1817,17 +1819,21 @@ export function createInteractiveCardsStrip({
         btn.setAttribute("data-interactive-action-index", String(act.index));
         btn.setAttribute("data-interactive-action-label", act.label);
         btn.disabled = locked || Boolean(act.disabled);
+
+        const lbl = doc.createElement("span");
+        lbl.className = "gem-followup-btn-label";
+        lbl.textContent = act.label;
+        btn.appendChild(lbl);
+
+        const ico = doc.createElement("span");
+        ico.className = "gem-followup-btn-icon";
         if (card.status === "executing" && card.selectedLabel === act.label) {
-          btn.innerHTML = `<span class="gem-btn-inline-spin">${Icons.spinnerRing}</span><span>${act.label}</span>`;
+          ico.innerHTML = `<span class="gem-btn-inline-spin">${Icons.spinnerRing}</span>`;
         } else {
-          const ico = doc.createElement("span");
-          ico.className = "gem-followup-btn-icon";
-          setSvgIcon(ico, FOLLOWUP_SPARK_SVG);
-          btn.appendChild(ico);
-          const lbl = doc.createElement("span");
-          lbl.textContent = act.label;
-          btn.appendChild(lbl);
+          setSvgIcon(ico, PROMPT_SUGGESTION_ARROW_SVG);
         }
+        btn.appendChild(ico);
+
         btn.addEventListener("click", () => {
           if (btn.disabled) return;
           onTriggerAction?.({

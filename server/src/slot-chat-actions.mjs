@@ -1566,7 +1566,7 @@ async function runPageStreamingLoop({
         const hasAsyncWidget = await page
           .evaluate(() => {
             const els = document.querySelectorAll(
-              "remy-scheduled-task-chip, follow-up, remy-output-artifact-card, remy-elicitation-card"
+              "remy-scheduled-task-chip, elicitations, follow-up, remy-output-artifact-card, remy-elicitation-card"
             );
             for (const el of els) {
               const r = el.getBoundingClientRect();
@@ -6558,7 +6558,7 @@ export async function triggerInteractiveCardAction(
             cid: cleanCid,
             waitSelector: isElicitationRequest
               ? "remy-elicitation-card, model-response"
-              : "remy-elicitation-card, action-card, remy-confirmation-card-v2, .elicitations-container, follow-up, model-response",
+              : "remy-elicitation-card, elicitations, .elicitations-container, action-card, remy-confirmation-card-v2, follow-up, prompt-flow-bar, model-response",
             signal: controller.signal,
           });
 
@@ -6599,6 +6599,43 @@ export async function triggerInteractiveCardAction(
                   .catch(() => {});
               }
               cardReady = await waitForElicitCard(7000);
+            }
+          } else if (!controller.signal.aborted && /gemini\.google\.com/i.test(String(page.url?.() || ""))) {
+            // Non-elicitation cards (<elicitations>, <follow-up>, <prompt-flow-bar>, <action-card>, dialogs)
+            // can mount 500–2500ms after <model-response> on navigation; poll briefly and exit immediately once visible.
+            const mountDeadline = Date.now() + 2600;
+            while (Date.now() < mountDeadline && !controller.signal.aborted) {
+              const ready = await page
+                .evaluate((targetLabel) => {
+                  const isVis = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width >= 1 && r.height >= 1;
+                  };
+                  const sel =
+                    'elicitations, .elicitations-container, button.elicitation-item, follow-up, prompt-flow-bar, action-card, remy-confirmation-card-v2, remy-confirmation-card, gmail-v2, [role="dialog"], mat-dialog-container';
+                  for (const el of document.querySelectorAll(sel)) {
+                    if (isVis(el) && el.querySelectorAll?.('button, [role="button"]').length > 0) return true;
+                    if (el.tagName.toLowerCase() === "button" && isVis(el)) return true;
+                  }
+                  if (targetLabel) {
+                    const normTarget = targetLabel.toLowerCase();
+                    for (const b of document.querySelectorAll("model-response button")) {
+                      if (!isVis(b)) continue;
+                      const txt = String(b.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+                      if (txt && (txt === normTarget || txt.includes(normTarget))) return true;
+                    }
+                  }
+                  return false;
+                }, reqActionLabel)
+                .catch(() => false);
+              if (ready) break;
+              await new Promise((r) => {
+                const t = setTimeout(r, 140);
+                t.unref?.();
+              });
             }
           }
 
@@ -7209,22 +7246,24 @@ export async function triggerInteractiveCardAction(
                 document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
               );
               const modelNodes = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+              const userNodes = Array.from(document.querySelectorAll("user-query, [data-role='user']"));
 
               let targetBtn = null;
               let targetScope = null;
               let targetTurnEl = null;
               let resolvedTurnIdx = -1;
 
-              // 1. Check active visible non-system dialogs & <prompt-flow-bar> first if matching
+              // 1. Check active visible non-system dialogs & <prompt-flow-bar> / <follow-up> / <elicitations> outside model-response first if matching
               const pageWidgets = Array.from(
                 document.querySelectorAll(
-                  'mat-dialog-container, [role="dialog"], [role="alertdialog"], remy-mandate-expired-dialog, tool-authorization-dialog, bard-mcp-tool-confirm-dialog, custom-mcp-app-consent-dialog, drive-share-confirmation-dialog, prompt-flow-bar'
+                  'mat-dialog-container, [role="dialog"], [role="alertdialog"], remy-mandate-expired-dialog, tool-authorization-dialog, bard-mcp-tool-confirm-dialog, custom-mcp-app-consent-dialog, drive-share-confirmation-dialog, prompt-flow-bar, follow-up, elicitations'
                 )
               ).filter(isVis);
               for (const dlg of pageWidgets) {
                 if (dlg.closest("model-response")) continue;
                 const txt = norm(dlg.textContent || "");
-                if (targetTitle && !txt.includes(targetTitle) && dlg.tagName.toLowerCase() !== "prompt-flow-bar") continue;
+                const dlgTag = dlg.tagName.toLowerCase();
+                if (targetTitle && !txt.includes(targetTitle) && dlgTag !== "prompt-flow-bar" && dlgTag !== "follow-up" && dlgTag !== "elicitations") continue;
                 const btn = pickBestButton(dlg);
                 if (btn) {
                   targetBtn = btn;
@@ -7246,7 +7285,7 @@ export async function triggerInteractiveCardAction(
 
               if (!targetBtn) {
                 const cardSel =
-                  "follow-up, action-card, gmail-v2, remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-confirmation-card, remy-webview-authorization-card, remy-closed-mandate-card, remy-task-card, .elicitations-container, elicitation-card, actuation-consent-card, mcp-consent-card, inline-consent-card, workspace-inline-consent-card, photos-consent-card, vega-confirmation-card, automation-plan-card, agentic-confirmation-widget, dialog-card, extension-opt-in, workspace-extension-opt-in, tool-consent-card, opt-in-card, consent-card, permission-card, gem-banner, [class*='opt-in'], [class*='permission'], [class*='consent'], [class*='elicitation'], [class*='action-card']";
+                  "elicitations, .elicitations-container, follow-up, action-card, gmail-v2, remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-confirmation-card, remy-webview-authorization-card, remy-closed-mandate-card, remy-task-card, elicitation-card, actuation-consent-card, mcp-consent-card, inline-consent-card, workspace-inline-consent-card, photos-consent-card, vega-confirmation-card, automation-plan-card, agentic-confirmation-widget, dialog-card, extension-opt-in, workspace-extension-opt-in, tool-consent-card, opt-in-card, consent-card, permission-card, gem-banner, [class*='opt-in'], [class*='permission'], [class*='consent'], [class*='elicitation'], [class*='action-card']";
                 for (const idx of searchOrder) {
                   const turnEl = allTurns[idx];
                   if (!turnEl) continue;
@@ -7322,16 +7361,23 @@ export async function triggerInteractiveCardAction(
 
               const beforeRawTurn = targetTurnEl ? extractor.extractModelTurnElement(targetTurnEl) : null;
               const isTaskPage = Boolean(document.querySelector("computer-use-action-menu, remy-plan-pill, .remy-plan-pill"));
+              const isFollowUp = Boolean(
+                targetBtn.matches?.("button.elicitation-item") ||
+                  targetBtn.closest?.("elicitations, .elicitations-container, follow-up, prompt-flow-bar") ||
+                  targetScope?.matches?.("elicitations, .elicitations-container, follow-up, prompt-flow-bar")
+              );
               targetBtn.setAttribute("data-gem-iact-target", opts.clickTag);
               targetBtn.scrollIntoView?.({ block: "center", behavior: "instant" });
 
               return {
                 ok: true,
                 beforeModelCount: modelNodes.length,
+                beforeUserCount: userNodes.length,
                 turnIndex: resolvedTurnIdx >= 0 ? resolvedTurnIdx : Math.max(0, allTurns.length - 1),
                 beforeRawTurn,
                 clickedLabel: cleanTxt(targetBtn),
                 isTaskPage,
+                isFollowUp,
               };
             },
             {
@@ -7344,69 +7390,153 @@ export async function triggerInteractiveCardAction(
             }
           );
 
-          if (!located?.ok) {
-            throw createRelayError(404, "NOT_FOUND", located?.message || "未找到对应的交互确认按钮");
+          let effectiveLocated = located;
+          let submittedFollowUpViaComposer = false;
+          if (!effectiveLocated?.ok) {
+            if (reqCardKind === "follow_up" && reqActionLabel) {
+              // Follow-up suggestion button may have been cleared on upstream reload; seamlessly submit as continuation prompt!
+              const preMeta = await page
+                .evaluate(() => {
+                  const allTurns = Array.from(
+                    document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+                  );
+                  const modelNodes = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+                  const userNodes = Array.from(document.querySelectorAll("user-query, [data-role='user']"));
+                  const isTaskPage = Boolean(document.querySelector("computer-use-action-menu, remy-plan-pill, .remy-plan-pill"));
+                  return {
+                    beforeModelCount: modelNodes.length,
+                    beforeUserCount: userNodes.length,
+                    turnIndex: Math.max(0, allTurns.length - 1),
+                    isTaskPage,
+                  };
+                })
+                .catch(() => ({ beforeModelCount: 0, beforeUserCount: 0, turnIndex: Math.max(0, requestedTurnIndex), isTaskPage: false }));
+              await submitPromptOnPage(page, reqActionLabel);
+              submittedFollowUpViaComposer = true;
+              effectiveLocated = {
+                ok: true,
+                ...preMeta,
+                beforeRawTurn: null,
+                clickedLabel: reqActionLabel,
+                isFollowUp: true,
+              };
+            } else {
+              throw createRelayError(404, "NOT_FOUND", effectiveLocated?.message || "未找到对应的交互确认按钮");
+            }
           }
 
-          // Click using genuine OS X11 pointer gesture in Native Chrome mode (ensures Workspace/Drive OAuth consent clicks are 100% trusted!)
-          let clicked = false;
-          try {
-            if (activeRt.nativeX11Display) {
-              clicked = await x11ClickElementOnPage(page, {
-                display: activeRt.nativeX11Display,
-                selector: `[data-gem-iact-target="${clickTag}"]`,
-                withLock: activeRt.pool?.withX11InputLock?.bind(activeRt.pool) || null,
-                signal: controller.signal,
-              }).catch(() => false);
-            }
-            if (!clicked && typeof page.locator === "function") {
-              clicked = await page
-                .locator(`[data-gem-iact-target="${clickTag}"]`)
-                .first()
-                .click({ timeout: 5000 })
-                .then(() => true)
-                .catch(() => false);
-            }
-            if (!clicked) {
-              clicked = await page
+          const isFollowUpClick = Boolean(reqCardKind === "follow_up" || effectiveLocated.isFollowUp);
+          const beforeModelCount = Number(effectiveLocated.beforeModelCount) || 0;
+          const beforeUserCount = Number(effectiveLocated.beforeUserCount) || 0;
+
+          if (!submittedFollowUpViaComposer) {
+            // Click using genuine OS X11 pointer gesture in Native Chrome mode (ensures Workspace/Drive OAuth consent clicks are 100% trusted!)
+            let clicked = false;
+            try {
+              if (activeRt.nativeX11Display) {
+                clicked = await x11ClickElementOnPage(page, {
+                  display: activeRt.nativeX11Display,
+                  selector: `[data-gem-iact-target="${clickTag}"]`,
+                  withLock: activeRt.pool?.withX11InputLock?.bind(activeRt.pool) || null,
+                  signal: controller.signal,
+                }).catch(() => false);
+              }
+              if (!clicked && typeof page.locator === "function") {
+                clicked = await page
+                  .locator(`[data-gem-iact-target="${clickTag}"]`)
+                  .first()
+                  .click({ timeout: 5000 })
+                  .then(() => true)
+                  .catch(() => false);
+              }
+              if (!clicked) {
+                clicked = await page
+                  .evaluate((tag) => {
+                    const el = document.querySelector(`[data-gem-iact-target="${tag}"]`);
+                    if (!el) return false;
+                    el.click();
+                    return true;
+                  }, clickTag)
+                  .catch(() => false);
+              }
+
+              // For follow-up prompt suggestions (<elicitations>/<follow-up>), verify click triggered submission;
+              // if X11 offset missed on a scrolled tile, retry direct DOM click or composer fallback so it never stalls!
+              if (clicked && isFollowUpClick && /gemini\.google\.com/i.test(String(page.url?.() || ""))) {
+                const verifyTriggered = async (maxWaitMs = 2000) => {
+                  const deadline = Date.now() + maxWaitMs;
+                  while (Date.now() < deadline && !controller.signal.aborted) {
+                    const started = await page
+                      .evaluate(
+                        ({ prevUsers, prevModels, tag }) => {
+                          if (document.querySelectorAll("user-query, [data-role='user']").length > prevUsers) return true;
+                          if (document.querySelectorAll("model-response, [data-role='model']").length > prevModels) return true;
+                          const stop = document.querySelector(
+                            'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]'
+                          );
+                          if (stop && stop.getBoundingClientRect().width > 0) return true;
+                          const el = document.querySelector(`[data-gem-iact-target="${tag}"]`);
+                          if (!el || el.getBoundingClientRect().width < 1) return true;
+                          return false;
+                        },
+                        { prevUsers: beforeUserCount, prevModels: beforeModelCount, tag: clickTag }
+                      )
+                      .catch(() => true);
+                    if (started) return true;
+                    await new Promise((r) => {
+                      const t = setTimeout(r, 120);
+                      t.unref?.();
+                    });
+                  }
+                  return false;
+                };
+                const didTrigger = await verifyTriggered(2000);
+                if (!didTrigger && !controller.signal.aborted) {
+                  await page
+                    .evaluate((tag) => {
+                      const el = document.querySelector(`[data-gem-iact-target="${tag}"]`);
+                      if (el) el.click();
+                    }, clickTag)
+                    .catch(() => {});
+                  const didRetryTrigger = await verifyTriggered(2200);
+                  if (!didRetryTrigger && !controller.signal.aborted && (effectiveLocated.clickedLabel || reqActionLabel)) {
+                    await submitPromptOnPage(page, effectiveLocated.clickedLabel || reqActionLabel);
+                  }
+                }
+              }
+            } finally {
+              await page
                 .evaluate((tag) => {
-                  const el = document.querySelector(`[data-gem-iact-target="${tag}"]`);
-                  if (!el) return false;
-                  el.click();
-                  return true;
+                  document.querySelectorAll(`[data-gem-iact-target="${tag}"]`).forEach((el) => {
+                    el.removeAttribute("data-gem-iact-target");
+                  });
                 }, clickTag)
-                .catch(() => false);
+                .catch(() => {});
             }
-          } finally {
-            await page
-              .evaluate((tag) => {
-                document.querySelectorAll(`[data-gem-iact-target="${tag}"]`).forEach((el) => {
-                  el.removeAttribute("data-gem-iact-target");
-                });
-              }, clickTag)
-              .catch(() => {});
+
+            if (!clicked) {
+              throw createRelayError(502, "UPSTREAM_BUSY", "触发上游交互按钮点击失败，请重试");
+            }
           }
 
-          if (!clicked) {
-            throw createRelayError(502, "UPSTREAM_BUSY", "触发上游交互按钮点击失败，请重试");
-          }
-
-          const beforeModelCount = Number(located.beforeModelCount) || 0;
-          const baseTurnIndex = Number(located.turnIndex) || 0;
+          const baseTurnIndex = Number(effectiveLocated.turnIndex) || 0;
           activeRecord.turnIndex = baseTurnIndex;
-          const previousFingerprint = fingerprintRawTurn(located.beforeRawTurn);
+          const previousFingerprint = isFollowUpClick ? null : fingerprintRawTurn(effectiveLocated.beforeRawTurn);
           const isDismissAction =
+            !isFollowUpClick &&
             /^(no thanks|not now|cancel|deny|don'?t allow|decline|skip|dismiss|取消|不用了|拒绝|不允许|跳过)$/i.test(
-              located.clickedLabel || reqActionLabel
+              effectiveLocated.clickedLabel || reqActionLabel
             );
-          const isTaskFollowup = Boolean(located.isTaskPage && !isDismissAction);
+          const isTaskFollowup = Boolean(effectiveLocated.isTaskPage && !isDismissAction);
           const loopStartMs = Date.now();
 
           tripletEmitter.emitEvent("status", {
             stage: isDismissAction ? "cancelling_action" : "executing_action",
-            message: isDismissAction
-              ? `已点击「${located.clickedLabel || reqActionLabel}」，正在同步状态…`
-              : `已确认「${located.clickedLabel || reqActionLabel}」，正在继续执行任务…`,
+            message: isFollowUpClick
+              ? `已发送追问「${effectiveLocated.clickedLabel || reqActionLabel}」，正在等待回复…`
+              : isDismissAction
+                ? `已点击「${effectiveLocated.clickedLabel || reqActionLabel}」，正在同步状态…`
+                : `已确认「${effectiveLocated.clickedLabel || reqActionLabel}」，正在继续执行任务…`,
           });
 
           const loopRes = await runPageStreamingLoop({
@@ -7420,7 +7550,7 @@ export async function triggerInteractiveCardAction(
             pollIntervalMs,
             timeoutMs,
             previousFingerprint,
-            expectChange: true,
+            expectChange: !isFollowUpClick,
             readSnapshot: async () => {
               const elapsedMs = Date.now() - loopStartMs;
               const latestSnap = await readModelTurnSnapshotFromPage(page, {
@@ -7429,7 +7559,7 @@ export async function triggerInteractiveCardAction(
                 isTaskMode: isTaskFollowup,
                 elapsedMs,
               });
-              if (latestSnap?.found) return latestSnap;
+              if (latestSnap?.found || isFollowUpClick) return latestSnap;
               return readModelTurnSnapshotFromPage(page, {
                 targetMode: "byTurnIndex",
                 turnIndex: baseTurnIndex,
@@ -7439,6 +7569,20 @@ export async function triggerInteractiveCardAction(
             },
           });
 
+          const appendedNewTurn = Boolean(isFollowUpClick || loopRes.turnIndex > baseTurnIndex);
+          const submittedUserTurn = appendedNewTurn
+            ? await evaluateWithExtractor(
+                page,
+                (extractor, prevCount) => {
+                  const userNodes = Array.from(document.querySelectorAll("user-query, [data-role='user']"));
+                  if (userNodes.length <= prevCount) return null;
+                  const lastUser = userNodes[userNodes.length - 1];
+                  return lastUser ? extractor.extractUserTurnElement(lastUser) : null;
+                },
+                beforeUserCount
+              ).catch(() => null)
+            : null;
+
           safeInvalidateConvCache(runtime, cleanCid);
 
           const donePayload = activeRecord.emitDoneOnce({
@@ -7446,9 +7590,10 @@ export async function triggerInteractiveCardAction(
             turn: loopRes.turn,
             extra: {
               cardId: String(cardId || ""),
-              actionLabel: located.clickedLabel || reqActionLabel,
-              appendedNewTurn: loopRes.turnIndex > baseTurnIndex,
+              actionLabel: effectiveLocated.clickedLabel || reqActionLabel,
+              appendedNewTurn,
               sourceTurnIndex: baseTurnIndex,
+              ...(submittedUserTurn && submittedUserTurn.markdown ? { submittedUserTurn } : {}),
             },
           });
 
@@ -7458,7 +7603,7 @@ export async function triggerInteractiveCardAction(
             cid: cleanCid,
             requestId,
             cardId: String(cardId || ""),
-            actionLabel: located.clickedLabel || reqActionLabel,
+            actionLabel: effectiveLocated.clickedLabel || reqActionLabel,
             stopped: loopRes.stopped,
             turn: finalTurn,
           };

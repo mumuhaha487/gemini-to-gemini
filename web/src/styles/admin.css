@@ -6,12 +6,12 @@
 
 .gem-admin-shell {
   width: 100%;
-  max-width: 1180px;
+  max-width: 1080px;
   margin: 0 auto;
-  padding: 20px 24px 48px;
+  padding: 28px 28px 56px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
   color: var(--on-surface);
   overflow-y: auto;
   min-height: 0;
@@ -35,26 +35,26 @@
 .gem-admin-heading {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
 }
 
 .gem-admin-heading-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 12px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
+  background: var(--surface-active-pill);
+  color: var(--on-surface);
 }
 
 .gem-admin-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 22px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
+  font-size: 24px;
+  font-weight: 400;
+  letter-spacing: -0.015em;
   color: var(--on-surface-strong);
 }
 
@@ -62,9 +62,9 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  gap: 6px;
-  padding: 5px;
-  border-radius: 999px;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 9999px;
   background: var(--surface-container);
   border: 1px solid var(--outline-low);
   width: fit-content;
@@ -75,12 +75,12 @@
 
 .gem-admin-tab {
   padding: 8px 18px;
-  border-radius: 999px;
-  font-size: 14px;
+  border-radius: 9999px;
+  font-size: 13.5px;
   font-weight: 500;
-  color: var(--on-surface-variant);
+  color: var(--on-surface-muted);
   white-space: nowrap;
-  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+  transition: background-color 180ms cubic-bezier(0.2, 0, 0, 1), color 180ms ease, box-shadow 180ms ease;
 }
 
 .gem-admin-tab:hover {
@@ -89,9 +89,14 @@
 }
 
 .gem-admin-tab.is-active {
-  background: var(--seg-active-bg);
+  background: var(--surface-bright);
   color: var(--on-surface-strong);
-  box-shadow: var(--seg-active-shadow);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+html.dark .gem-admin-tab.is-active {
+  background: var(--surface-active-pill);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
 }
 
 .gem-admin-body,
@@ -115,13 +120,17 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  padding: 9px 16px;
-  border-radius: 999px;
+  padding: 9px 18px;
+  border-radius: 9999px;
   font-size: 13.5px;
   font-weight: 500;
   line-height: 1.25;
   white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms ease, opacity 160ms ease, transform 120ms ease;
+}
+
+.gem-admin-btn:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .gem-admin-btn.is-sm {
@@ -135,21 +144,22 @@
 }
 
 html.dark .gem-admin-btn.is-primary {
-  color: #062e6f;
+  color: #131314;
 }
 
 .gem-admin-btn.is-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  opacity: 0.88;
 }
 
 .gem-admin-btn.is-secondary {
   background: var(--surface-bright);
   color: var(--on-surface);
-  border: 1px solid var(--outline-variant);
+  border: 1px solid var(--outline-low);
 }
 
 .gem-admin-btn.is-secondary:hover:not(:disabled) {
-  background: var(--surface-hover);
+  background: var(--surface-active-pill);
+  border-color: var(--outline-variant);
 }
 
 .gem-admin-btn.is-amber {
@@ -377,13 +387,19 @@ html.dark .gem-admin-btn.is-danger {
 }
 
 .gem-admin-kpi-card {
-  padding: 18px;
+  padding: 20px 22px;
   border-radius: 20px;
   background: var(--surface-bright);
   border: 1px solid var(--outline-low);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.gem-admin-kpi-card:hover {
+  border-color: var(--outline-variant);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
 }
 
 .gem-admin-kpi-label {
@@ -393,8 +409,9 @@ html.dark .gem-admin-btn.is-danger {
 
 .gem-admin-kpi-value {
   font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 600;
+  font-size: 26px;
+  font-weight: 400;
+  letter-spacing: -0.02em;
   color: var(--on-surface-strong);
 }
 
@@ -466,13 +483,18 @@ html.dark .gem-admin-btn.is-danger {
 }
 
 .gem-admin-card {
-  padding: 20px 22px;
-  border-radius: 20px;
+  padding: 22px 24px;
+  border-radius: 22px;
   background: var(--surface-bright);
   border: 1px solid var(--outline-low);
   display: flex;
   flex-direction: column;
   gap: 14px;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.gem-admin-card:hover {
+  border-color: var(--outline-variant);
 }
 
 .gem-admin-card-head {
@@ -524,13 +546,19 @@ html.dark .gem-admin-btn.is-danger {
 }
 
 .gem-admin-slot-card {
-  padding: 18px 20px;
-  border-radius: 20px;
+  padding: 20px 22px;
+  border-radius: 22px;
   background: var(--surface-bright);
   border: 1px solid var(--outline-low);
   display: flex;
   flex-direction: column;
   gap: 12px;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.gem-admin-slot-card:hover {
+  border-color: var(--outline-variant);
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.04);
 }
 
 .gem-admin-slot-head {
@@ -629,9 +657,17 @@ html.dark .gem-admin-btn.is-danger {
 
 .gem-admin-table th {
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--on-surface-muted);
   background: var(--surface-low);
+}
+
+.gem-admin-table tbody tr {
+  transition: background-color 140ms ease;
+}
+
+.gem-admin-table tbody tr:hover {
+  background: var(--surface-hover);
 }
 
 .gem-admin-table tbody tr:last-child td {
@@ -653,10 +689,10 @@ html.dark .gem-admin-btn.is-danger {
 
 .gem-admin-self-tag {
   margin-left: 8px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: var(--surface-active-pill);
+  color: var(--on-surface);
   font-size: 11px;
   font-weight: 500;
 }
@@ -732,18 +768,18 @@ html.dark .gem-admin-btn.is-danger {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 14px;
-  border-radius: 14px;
-  background: rgba(11, 87, 208, 0.07);
-  border: 1px solid rgba(11, 87, 208, 0.22);
-  color: var(--on-surface);
+  padding: 13px 16px;
+  border-radius: 16px;
+  background: var(--surface-container);
+  border: 1px solid var(--outline-low);
+  color: var(--on-surface-variant);
   font-size: 13px;
   line-height: 1.5;
 }
 
 html.dark .gem-admin-security-notice {
-  background: rgba(168, 199, 250, 0.1);
-  border-color: rgba(168, 199, 250, 0.25);
+  background: var(--surface-dim);
+  border-color: var(--outline-low);
 }
 
 /* ===== 表单与 CRUD 模态框（z-index: 120 < M07 二次确认框 200） ===== */
@@ -779,8 +815,14 @@ html.dark .gem-admin-security-notice {
 
 .gem-admin-input:focus,
 .gem-admin-select:focus {
-  outline: 2px solid var(--primary);
-  outline-offset: 1px;
+  border-color: var(--on-surface);
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(31, 31, 31, 0.08);
+}
+
+html.dark .gem-admin-input:focus,
+html.dark .gem-admin-select:focus {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.12);
 }
 
 .gem-admin-checkbox-row {
@@ -1141,7 +1183,7 @@ html.dark .gem-admin-security-notice {
   min-height: 100vh;
   min-height: var(--vvh, 100vh);
   width: 100%;
-  background: var(--surface-base);
+  background: var(--stage-surface);
   display: flex;
   flex-direction: column;
 }

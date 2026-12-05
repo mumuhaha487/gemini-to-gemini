@@ -83,11 +83,11 @@
 .gem-canvas-resizer.is-dragging::after {
   opacity: 1;
   height: 64px;
-  background: var(--primary, #0b57d0);
+  background: var(--primary, #1f1f1f);
 }
 
 .gem-canvas-resizer:focus-visible {
-  box-shadow: inset 2px 0 0 var(--primary, #0b57d0);
+  box-shadow: inset 2px 0 0 var(--primary, #1f1f1f);
 }
 
 /* 拖拽期间屏蔽 iframe 指针穿透，防止失焦卡顿 */
@@ -128,8 +128,8 @@
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: var(--surface-container, #f0f4f9);
-  color: var(--primary, #0b57d0);
+  background: var(--surface-container, #f0f0f0);
+  color: var(--primary, #1f1f1f);
   flex-shrink: 0;
 }
 
@@ -196,7 +196,7 @@
 }
 
 .gem-canvas-mode-tab:focus-visible {
-  outline: 2px solid var(--primary, #0b57d0);
+  outline: 2px solid var(--primary, #1f1f1f);
   outline-offset: 1px;
 }
 
@@ -229,7 +229,7 @@
 }
 
 .gem-canvas-icon-btn:focus-visible {
-  outline: 2px solid var(--primary, #0b57d0);
+  outline: 2px solid var(--primary, #1f1f1f);
   outline-offset: 1px;
 }
 
@@ -246,7 +246,7 @@
   padding: 0 14px;
   border-radius: 9999px;
   border: 0;
-  background: var(--primary, #0b57d0);
+  background: var(--primary, #1f1f1f);
   color: #ffffff;
   font-size: 12.5px;
   font-weight: 500;
@@ -256,7 +256,7 @@
 }
 
 html.dark .gem-canvas-sync-btn {
-  color: #062e6f;
+  color: #131314;
 }
 
 .gem-canvas-sync-btn:hover:not(:disabled) {
@@ -317,7 +317,7 @@ html.dark .gem-canvas-sync-btn {
 }
 
 .gem-canvas-export-item:focus-visible {
-  outline: 2px solid var(--primary, #0b57d0);
+  outline: 2px solid var(--primary, #1f1f1f);
   outline-offset: -2px;
 }
 
@@ -328,7 +328,7 @@ html.dark .gem-canvas-sync-btn {
   justify-content: space-between;
   gap: 12px;
   padding: 8px 18px;
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
   border-bottom: 1px solid var(--outline-low, #e5e7eb);
   font-size: 12.5px;
   color: var(--on-surface-variant, #444746);
@@ -539,7 +539,7 @@ html.dark .gem-canvas-sync-btn {
   padding: 0 16px;
   border-radius: 9999px;
   border: 0;
-  background: var(--primary, #0b57d0);
+  background: var(--primary, #1f1f1f);
   color: #ffffff;
   font-size: 13px;
   font-weight: 500;
@@ -547,7 +547,7 @@ html.dark .gem-canvas-sync-btn {
 }
 
 html.dark .gem-sandbox-switch-source-btn {
-  color: #062e6f;
+  color: #131314;
 }
 
 .gem-sandbox-retry-btn {
@@ -636,12 +636,12 @@ html.dark .gem-sandbox-switch-source-btn {
 }
 
 .gem-canvas-editor:focus {
-  border-color: var(--primary, #0b57d0);
-  box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.12);
+  border-color: var(--primary, #1f1f1f);
+  box-shadow: 0 0 0 3px rgba(31, 31, 31, 0.1);
 }
 
 html.dark .gem-canvas-editor:focus {
-  box-shadow: 0 0 0 3px rgba(168, 199, 250, 0.18);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14);
 }
 
 /* 空态 */

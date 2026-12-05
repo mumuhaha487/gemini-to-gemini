@@ -48,7 +48,7 @@
   margin: 0;
   border-radius: 20px;
   overflow: hidden;
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
   border: 0;
   transition: box-shadow 0.2s ease;
 }
@@ -106,9 +106,9 @@ html.dark .gem-mg-tile-frame {
   z-index: 1;
   background: linear-gradient(
     90deg,
-    var(--surface-container, #f0f4f9) 25%,
+    var(--surface-container, #f0f0f0) 25%,
     var(--surface-bright, #ffffff) 50%,
-    var(--surface-container, #f0f4f9) 75%
+    var(--surface-container, #f0f0f0) 75%
   );
   background-size: 200% 100%;
   animation: gem-mg-shimmer 1.45s ease-in-out infinite;
@@ -169,7 +169,7 @@ html.dark .gem-mg-skeleton {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
 }
 
 html.dark .gem-mg-error-overlay {
@@ -206,8 +206,8 @@ html.dark .gem-mg-error-overlay {
 
 .gem-mg-retry-btn:hover {
   background: var(--surface-hover, rgba(0, 0, 0, 0.055));
-  border-color: var(--primary, #0b57d0);
-  color: var(--primary, #0b57d0);
+  border-color: var(--primary, #1f1f1f);
+  color: var(--primary, #1f1f1f);
 }
 
 html.dark .gem-mg-retry-btn {
@@ -218,8 +218,8 @@ html.dark .gem-mg-retry-btn {
 
 html.dark .gem-mg-retry-btn:hover {
   background: var(--surface-active-pill, #333538);
-  border-color: var(--primary, #a8c7fa);
-  color: var(--primary, #a8c7fa);
+  border-color: var(--primary, #e3e3e3);
+  color: var(--primary, #e3e3e3);
 }
 
 /* ==================== 图片右上角 3 枚半透明毛玻璃圆形按钮（1:1 复刻官网 generated-image-controls） ==================== */
@@ -290,12 +290,12 @@ html.dark .gem-mg-action-btn:hover {
 }
 
 .gem-mg-action-btn--accent {
-  background: rgba(11, 87, 208, 0.86);
+  background: rgba(31, 31, 31, 0.84);
   color: #ffffff;
 }
 
 .gem-mg-action-btn--accent:hover {
-  background: rgba(11, 87, 208, 0.98);
+  background: rgba(31, 31, 31, 0.96);
 }
 
 .gem-mg-btn-icon {
@@ -354,7 +354,7 @@ html.dark .gem-mg-video-card {
   gap: 12px;
   padding: 10px 14px;
   border-top: 1px solid var(--outline-low, #e5e7eb);
-  background: var(--surface-low, #f8fafd);
+  background: var(--surface-low, #f5f5f5);
 }
 
 html.dark .gem-mg-media-footer {
@@ -377,14 +377,14 @@ html.dark .gem-mg-media-footer {
   width: 30px;
   height: 30px;
   border-radius: 10px;
-  background: var(--primary-container, #d3e3fd);
-  color: var(--on-primary-container, #041e49);
+  background: var(--primary-container, #efefef);
+  color: var(--on-primary-container, #1f1f1f);
   flex-shrink: 0;
 }
 
 html.dark .gem-mg-media-icon {
-  background: var(--primary-container, #0842a0);
-  color: var(--on-primary-container, #d3e3fd);
+  background: var(--primary-container, #333538);
+  color: var(--on-primary-container, #ffffff);
 }
 
 .gem-mg-media-title {
@@ -401,7 +401,7 @@ html.dark .gem-mg-media-icon {
   align-items: center;
   padding: 2px 8px;
   border-radius: 9999px;
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
   color: var(--on-surface-muted, #5f6368);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
@@ -440,8 +440,8 @@ html.dark .gem-mg-meta-badge {
 
 .gem-mg-download-btn:hover {
   background: var(--surface-hover, rgba(0, 0, 0, 0.055));
-  border-color: var(--primary, #0b57d0);
-  color: var(--primary, #0b57d0);
+  border-color: var(--primary, #1f1f1f);
+  color: var(--primary, #1f1f1f);
 }
 
 html.dark .gem-mg-download-btn {
@@ -452,8 +452,8 @@ html.dark .gem-mg-download-btn {
 
 html.dark .gem-mg-download-btn:hover {
   background: var(--surface-active-pill, #333538);
-  border-color: var(--primary, #a8c7fa);
-  color: var(--primary, #a8c7fa);
+  border-color: var(--primary, #e3e3e3);
+  color: var(--primary, #e3e3e3);
 }
 
 .gem-mg-audio-card {
@@ -464,7 +464,7 @@ html.dark .gem-mg-download-btn:hover {
   padding: 12px 14px;
   border-radius: 16px;
   border: 1px solid var(--outline-low, #e5e7eb);
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
 }
 
 html.dark .gem-mg-audio-card {
@@ -505,7 +505,7 @@ html.dark .gem-mg-audio-card {
   border-radius: 12px;
   overflow: hidden;
   border: 1px solid var(--outline-low, #e5e7eb);
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
   flex-shrink: 0;
 }
 
@@ -568,7 +568,7 @@ html.dark .gem-user-media-thumb-img {
   justify-content: center;
   gap: 4px;
   border: none;
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
   color: var(--on-surface-variant, #444746);
   font-size: 11px;
   font-weight: 500;
@@ -680,8 +680,8 @@ html.dark .gem-user-media-retry {
 }
 
 .gem-lb-tool-btn[aria-pressed="true"] {
-  background: var(--primary, #0b57d0);
-  border-color: rgba(168, 199, 250, 0.5);
+  background: var(--primary, #1f1f1f);
+  border-color: rgba(255, 255, 255, 0.35);
 }
 
 .gem-lb-tool-btn[hidden] {
@@ -689,12 +689,12 @@ html.dark .gem-user-media-retry {
 }
 
 .gem-lb-tool-btn--accent {
-  background: #0b57d0;
-  border-color: rgba(168, 199, 250, 0.45);
+  background: #2b2d30;
+  border-color: rgba(255, 255, 255, 0.32);
 }
 
 .gem-lb-tool-btn--accent:hover {
-  background: #1a69e8;
+  background: #3c4043;
 }
 
 .gem-lb-close-btn {
@@ -798,8 +798,8 @@ html.dark .gem-user-media-retry {
   width: 64px;
   height: 64px;
   border-radius: 20px;
-  background: rgba(168, 199, 250, 0.16);
-  color: #a8c7fa;
+  background: rgba(255, 255, 255, 0.12);
+  color: #e3e3e3;
 }
 
 .gem-lb-audio {
@@ -999,7 +999,7 @@ html.dark .gem-lb-info-header {
   padding: 4px 10px;
   border-radius: 9999px;
   border: 1px solid var(--outline-low, #e5e7eb);
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
   color: var(--on-surface, #1f1f1f);
   font-size: 12px;
   font-weight: 500;
@@ -1016,7 +1016,7 @@ html.dark .gem-lb-info-copy-btn {
   margin: 0;
   padding: 10px 12px;
   border-radius: 12px;
-  background: var(--surface-container, #f0f4f9);
+  background: var(--surface-container, #f0f0f0);
   color: var(--on-surface, #1f1f1f);
   font-size: 13px;
   line-height: 1.55;
@@ -1086,7 +1086,7 @@ html.dark .gem-lb-info-prompt {
 
 .gem-lb-filmstrip-item.is-active {
   opacity: 1;
-  border-color: #a8c7fa;
+  border-color: #e3e3e3;
   transform: translateY(-2px);
 }
 

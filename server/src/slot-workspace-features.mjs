@@ -4723,10 +4723,30 @@ async function readDailyBriefFromPage(page) {
     const sections = [];
     const seen = new Set();
 
+    const stripIconTokens = (rawText) =>
+      String(rawText || "")
+        .replace(/\b(?:more_horiz|more_vert|open_in_new|arrow_forward|chevron_right|tune)\b/g, " ")
+        .replace(/\blink\s+See\s+chat\b/gi, "\n")
+        .replace(/\bSee\s+chat\b/gi, "\n")
+        .replace(/[ \t]+\n/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
+
     for (const card of cards) {
       if (card.closest("bard-sidenav, nav, header")) continue;
       const title = (card.querySelector("h2, h3, h4, [role='heading']")?.textContent || "").trim();
-      const body = (card.innerText || card.textContent || "").trim();
+      const clone = card.cloneNode(true);
+      clone.querySelectorAll("mat-icon, button, [role='button'], svg").forEach((n) => n.remove());
+      clone.querySelectorAll("h1, h2, h3, h4, h5, p, li, div, br").forEach((el) => {
+        el.appendChild(document.createTextNode("\n"));
+      });
+      const rawLines = (clone.textContent || "")
+        .split(/\n+/)
+        .map((s) => stripIconTokens(s))
+        .filter(Boolean);
+      const bodyLines = title && rawLines[0] === title ? rawLines.slice(1) : rawLines;
+      const body = stripIconTokens(bodyLines.join("\n"));
       if (!body || body.length < 8) continue;
       if (
         /Your day,\s*all in one place|Quickly scan highlights from chats|Stay ahead of your day|你的一天，汇聚于一处|你的一天，井井有条/i.test(
@@ -4761,7 +4781,7 @@ async function readDailyBriefFromPage(page) {
 
     return {
       title: heading,
-      summary: sections[0]?.summary || "",
+      summary: sections.length === 0 ? "" : "",
       generatedAt: root.getAttribute("data-generated-at") || new Date().toISOString(),
       refreshedAt: root.getAttribute("data-refreshed-at") || null,
       sections,

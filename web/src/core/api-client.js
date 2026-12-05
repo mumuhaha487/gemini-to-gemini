@@ -2038,15 +2038,18 @@ export function createApiClient({
       inputValues = null,
     } = {},
     streamOpts = {},
-  ) =>
-    openSseStream(
+  ) => {
+    const resolvedReqId = String(requestId || generateRequestId());
+    return openSseStream(
       `/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/turns/${encodeURIComponent(String(turnIndex))}/interactive-action`,
       {
         ...streamOpts,
         method: "POST",
         allowReconnect: false,
+        resumeGetUrlBuilder: (afterSeq) =>
+          `/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}?afterSeq=${Math.max(0, Number(afterSeq) || 0)}`,
         body: {
-          requestId: String(requestId || generateRequestId()),
+          requestId: resolvedReqId,
           cardId: String(cardId ?? ""),
           cardTitle: String(cardTitle ?? ""),
           ...(cardKind ? { cardKind: String(cardKind) } : {}),
@@ -2058,6 +2061,7 @@ export function createApiClient({
         },
       },
     );
+  };
 
   // ===== 画布接口 =====
   const openCanvas = (cid, payload = {}, { signal = null } = {}) =>

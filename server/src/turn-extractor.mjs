@@ -1087,11 +1087,14 @@ function __createBrowserTurnExtractor() {
     const cls = safeClassName(node).toLowerCase();
     return (
       tag === "sources-carousel" ||
+      tag === "sources-carousel-inline" ||
+      tag === "source-inline-chip" ||
       tag === "grounding-sources" ||
       tag === "source-card" ||
       tag === "citation-card" ||
       tag === "search-sources" ||
       cls.includes("sources-carousel") ||
+      cls.includes("source-inline-chip") ||
       cls.includes("grounding-sources") ||
       cls.includes("grounding-attributions") ||
       cls.includes("citations-container") ||
@@ -1130,7 +1133,7 @@ function __createBrowserTurnExtractor() {
     if (!node || node.nodeType !== 1 || typeof node.closest !== "function") return false;
     return Boolean(
       node.closest(
-        "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, remy-goal-status-footer, code-block, pre, generated-file, generated-image, single-image, immersive-entry-chip, inline-preview, genui-sandbox, sources-carousel, grounding-sources, deep-research-plan, research-plan-card, agentic-plan-card, base-carousel, base-video, .base-video-card, remy-output-artifact-card, .draft-switcher, draft-switcher, response-container-header, bard-sidenav, input-area-v2"
+        "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, remy-goal-status-footer, code-block, pre, generated-file, generated-image, single-image, immersive-entry-chip, inline-preview, genui-sandbox, sources-carousel, sources-carousel-inline, source-inline-chip, .source-inline-chip-container, grounding-sources, expansion-link, .ec-anchor, table-block, .table-footer, .table-block-component, .horizontal-scroll-wrapper, table, thead, tbody, tfoot, tr, td, th, deep-research-plan, research-plan-card, agentic-plan-card, base-carousel, base-video, .base-video-card, remy-output-artifact-card, .draft-switcher, draft-switcher, response-container-header, bard-sidenav, input-area-v2"
       )
     );
   }
@@ -1352,6 +1355,43 @@ function __createBrowserTurnExtractor() {
         iconUrl: "",
         links: [],
         actions: [],
+        inputs: [],
+        isRemyConfirm: false,
+      };
+    }
+
+    // Dedicated extractor for <elicitations> / .elicitations-container (2026 Luminous non-blocking prompt suggestions)
+    if (
+      tag === "elicitations" ||
+      cls.includes("elicitations-container") ||
+      Boolean(cardEl.querySelector("button.elicitation-item"))
+    ) {
+      const headingEl = cardEl.querySelector(".elicitations-message, [role='heading'], h2, h3, h4");
+      const fuText = headingEl ? cleanTextNoIcons(headingEl) : "";
+      const fuBtns = Array.from(cardEl.querySelectorAll("button.elicitation-item, button")).filter((b) => {
+        if (!isVisibleDomElement(b)) return false;
+        const lbl = cleanTextNoIcons(b.querySelector(".elicitation-label") || b);
+        return Boolean(lbl);
+      });
+      if (fuBtns.length === 0) return null;
+      return {
+        sourceTag: "elicitations",
+        kind: "follow_up",
+        status: "pending",
+        nonBlocking: true,
+        title: fuText || "继续追问",
+        body: "",
+        codeBlock: "",
+        iconUrl: "",
+        links: [],
+        actions: fuBtns.map((b, idx) => ({
+          index: idx,
+          label: cleanTextNoIcons(b.querySelector(".elicitation-label") || b),
+          ariaLabel: String(b.getAttribute("aria-label") || "").trim(),
+          variant: "secondary",
+          role: "option",
+          disabled: Boolean(b.disabled || b.getAttribute("aria-disabled") === "true"),
+        })),
         inputs: [],
         isRemyConfirm: false,
       };
@@ -2674,6 +2714,7 @@ function __createBrowserTurnExtractor() {
         clsLower.includes("visually-hidden") ||
         clsLower.includes("cdk-visually-hidden") ||
         clsLower.includes("sr-only") ||
+        clsLower.includes("ec-cue") ||
         clsLower.includes("katex-html") ||
         clsLower.includes("katex-mathml") ||
         tag === "mjx-assistive-mml" ||
@@ -2827,6 +2868,20 @@ function __createBrowserTurnExtractor() {
             : parsedIdx;
           return `[${finalIdx}]`;
         }
+      }
+
+      // Official 2026 Luminous inline expandable concept link (<expansion-link><button class="ec-anchor"><span class="ec-anchor-text">...</span><sup class="ec-cue">?</sup></button></expansion-link>)
+      // Preserve the concept term text cleanly inside prose/tables while stripping the visual "?" cue!
+      if (tag === "expansion-link" || (tag === "button" && clsLower.includes("ec-anchor"))) {
+        const anchorTextEl = node.querySelector(".ec-anchor-text");
+        if (anchorTextEl) {
+          return Array.from(anchorTextEl.childNodes)
+            .map((c) => toMd(c, listDepth, insideCanvas))
+            .join("");
+        }
+        return Array.from(node.childNodes)
+          .map((c) => toMd(c, listDepth, insideCanvas))
+          .join("");
       }
 
       if (tag === "button" || tag === "svg") {
@@ -3041,6 +3096,7 @@ function __createBrowserTurnExtractor() {
       "remy-confirmation-card-v2",
       "remy-confirmation-card",
       "[data-test-id='action-confirmation-card']",
+      "elicitations",
       ".elicitations-container",
       "elicitation-card",
       "actuation-consent-card",
@@ -3073,16 +3129,50 @@ function __createBrowserTurnExtractor() {
     // (e.g. new Google Drive / Workspace / Tool / Clarification cards with arbitrary Angular tag names!)
     const allBtnCandidates = Array.from(rootEl.querySelectorAll('button, [role="button"]')).filter((btn) => {
       if (!isVisibleDomElement(btn) || isInteractiveCardExcludedZone(btn)) return false;
+      if (btn.matches?.(".ec-anchor") || btn.closest?.("expansion-link, table, p, li, dd, dt, blockquote, h1, h2, h3, h4, h5, h6")) {
+        return false;
+      }
       for (const captured of capturedInteractiveNodes) {
         if (captured.contains(btn)) return false;
       }
       const lbl = cleanTextNoIcons(btn);
       if (!lbl || lbl.length > 60) return false;
+      const aria = String(btn.getAttribute("aria-label") || "");
+      if (/view source details for citation|open sources dialog|more options/i.test(aria)) {
+        return false;
+      }
       if (/^(copy|复制|expand|collapse|展开|收起|show more|show less|更多|close|关闭|learn more|了解详情|review risks|查看风险|export|导出|open|打开)$/i.test(lbl)) {
         return false;
       }
       return true;
     });
+    const PROSE_NON_CARD_TAGS = new Set([
+      "p",
+      "li",
+      "ul",
+      "ol",
+      "dl",
+      "dt",
+      "dd",
+      "td",
+      "th",
+      "tr",
+      "thead",
+      "tbody",
+      "tfoot",
+      "caption",
+      "colgroup",
+      "table",
+      "span",
+      "a",
+      "blockquote",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+    ]);
     for (const btn of allBtnCandidates) {
       let host = btn.parentElement;
       let bestHost = null;
@@ -3097,13 +3187,15 @@ function __createBrowserTurnExtractor() {
         ) {
           break;
         }
-        const txtLen = String(host.textContent || "").trim().length;
-        if (txtLen > 12 && txtLen <= 900) {
-          const btnCount = host.querySelectorAll('button, [role="button"]').length;
-          if (btnCount >= 1 && btnCount <= 8) {
-            bestHost = host;
-            if (hTag.includes("-") || /card|banner|prompt|dialog|confirm|consent|permission|opt|action|elicit/i.test(safeClassName(host))) {
-              break;
+        if (!PROSE_NON_CARD_TAGS.has(hTag)) {
+          const txtLen = String(host.textContent || "").trim().length;
+          if (txtLen > 12 && txtLen <= 900) {
+            const btnCount = host.querySelectorAll('button, [role="button"]').length;
+            if (btnCount >= 1 && btnCount <= 8) {
+              bestHost = host;
+              if (hTag.includes("-") || /card|banner|prompt|dialog|confirm|consent|permission|opt|action|elicit/i.test(safeClassName(host))) {
+                break;
+              }
             }
           }
         }
