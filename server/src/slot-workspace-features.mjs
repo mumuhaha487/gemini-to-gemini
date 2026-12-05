@@ -880,23 +880,464 @@ export function normalizeScheduledStatusFilter(status = "all") {
   return normalized;
 }
 
+const SCHEDULED_UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+const DAY_NAME_MAP = Object.freeze({
+  mon: "Monday",
+  monday: "Monday",
+  一: "Monday",
+  周一: "Monday",
+  星期一: "Monday",
+  礼拜一: "Monday",
+  tue: "Tuesday",
+  tues: "Tuesday",
+  tuesday: "Tuesday",
+  二: "Tuesday",
+  周二: "Tuesday",
+  星期二: "Tuesday",
+  礼拜二: "Tuesday",
+  wed: "Wednesday",
+  wednesday: "Wednesday",
+  三: "Wednesday",
+  周三: "Wednesday",
+  星期三: "Wednesday",
+  礼拜三: "Wednesday",
+  thu: "Thursday",
+  thur: "Thursday",
+  thurs: "Thursday",
+  thursday: "Thursday",
+  四: "Thursday",
+  周四: "Thursday",
+  星期四: "Thursday",
+  礼拜四: "Thursday",
+  fri: "Friday",
+  friday: "Friday",
+  五: "Friday",
+  周五: "Friday",
+  星期五: "Friday",
+  礼拜五: "Friday",
+  sat: "Saturday",
+  saturday: "Saturday",
+  六: "Saturday",
+  周六: "Saturday",
+  星期六: "Saturday",
+  礼拜六: "Saturday",
+  sun: "Sunday",
+  sunday: "Sunday",
+  日: "Sunday",
+  天: "Sunday",
+  周日: "Sunday",
+  周天: "Sunday",
+  星期日: "Sunday",
+  星期天: "Sunday",
+  礼拜日: "Sunday",
+  礼拜天: "Sunday",
+});
+
+const DAY_ZH_MAP = Object.freeze({
+  Monday: "周一",
+  Tuesday: "周二",
+  Wednesday: "周三",
+  Thursday: "周四",
+  Friday: "周五",
+  Saturday: "周六",
+  Sunday: "周日",
+});
+
+const DAY_INDEX_MAP = Object.freeze({
+  Sunday: 0,
+  Monday: 1,
+  Tuesday: 2,
+  Wednesday: 3,
+  Thursday: 4,
+  Friday: 5,
+  Saturday: 6,
+});
+
+function formatGoogleHourLabel(hour24) {
+  const h = ((Number(hour24) % 24) + 24) % 24;
+  if (h === 0) return "12:00 AM";
+  if (h < 12) return `${h}:00 AM`;
+  if (h === 12) return "12:00 PM";
+  return `${h - 12}:00 PM`;
+}
+
+function getTzWallClockParts(epochMs, timeZone = "Asia/Shanghai") {
+  let tz = String(timeZone || "Asia/Shanghai").trim() || "Asia/Shanghai";
+  let fmt;
+  try {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+      weekday: "long",
+    });
+  } catch {
+    tz = "Asia/Shanghai";
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+      weekday: "long",
+    });
+  }
+  const parts = {};
+  for (const p of fmt.formatToParts(new Date(epochMs))) {
+    if (p.type !== "literal") parts[p.type] = p.value;
+  }
+  const h = Number.parseInt(parts.hour, 10) % 24;
+  return {
+    timeZone: tz,
+    year: Number.parseInt(parts.year, 10),
+    month: Number.parseInt(parts.month, 10),
+    day: Number.parseInt(parts.day, 10),
+    hour: Number.isFinite(h) ? h : 0,
+    minute: Number.parseInt(parts.minute, 10) || 0,
+    second: Number.parseInt(parts.second, 10) || 0,
+    weekday: String(parts.weekday || "Monday"),
+  };
+}
+
+function wallClockToEpochMs({ year, month, day, hour = 9, minute = 0 }, timeZone = "Asia/Shanghai") {
+  // Iterative UTC offset solver (exact across DST & all IANA timezones, zero external deps)
+  const targetUtcApprox = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  let guess = targetUtcApprox;
+  for (let i = 0; i < 3; i += 1) {
+    const p = getTzWallClockParts(guess, timeZone);
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
+    const diff = targetUtcApprox - asUtc;
+    guess += diff;
+    if (Math.abs(diff) < 1000) break;
+  }
+  return guess;
+}
+
+function pad2(n) {
+  return String(Math.max(0, Number(n) || 0)).padStart(2, "0");
+}
+
+function normalizeRunDaysList(rawDays, text = "") {
+  const out = [];
+  const pushDay = (d) => {
+    const k = String(d || "").trim().toLowerCase();
+    const mapped = DAY_NAME_MAP[k];
+    if (mapped && !out.includes(mapped)) out.push(mapped);
+  };
+  if (Array.isArray(rawDays)) {
+    for (const d of rawDays) pushDay(d);
+  } else if (typeof rawDays === "string" && rawDays.trim()) {
+    for (const part of rawDays.split(/[,，、\s/]+/)) pushDay(part);
+  }
+  if (out.length === 0 && text) {
+    const s = String(text);
+    const zhGroup = s.match(/(?:每周|每星期|每礼拜|周|星期|礼拜)([一二三四五六日天](?:[、,，/和与\s]*(?:周|星期)?[一二三四五六日天])*)/g);
+    if (zhGroup) {
+      for (const g of zhGroup) {
+        const chars = g.match(/[一二三四五六日天]/g) || [];
+        for (const ch of chars) pushDay(ch);
+      }
+    }
+    const enMatches = s.match(/\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b/gi);
+    if (enMatches) {
+      for (const em of enMatches) pushDay(em);
+    }
+  }
+  return out;
+}
+
+function parseTimeHourMinute(rawTime = "", text = "") {
+  const candidates = [String(rawTime || "").trim(), String(text || "").trim()].filter(Boolean);
+  for (const s of candidates) {
+    // 12-hour AM/PM e.g. "8:30 PM", "9:00 AM", "5 PM"
+    const ampm = s.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+    if (ampm) {
+      let h = Number.parseInt(ampm[1], 10);
+      const min = ampm[2] !== undefined ? Number.parseInt(ampm[2], 10) : 0;
+      const mer = ampm[3].toLowerCase();
+      if (h >= 1 && h <= 12 && min >= 0 && min <= 59) {
+        if (mer === "am") h = h === 12 ? 0 : h;
+        else h = h === 12 ? 12 : h + 12;
+        return { hour: h, minute: min, explicit: true };
+      }
+    }
+    // 24-hour HH:MM e.g. "08:30", "18:55", "9:05"
+    const hm = s.match(/(?:^|[^\d])(\d{1,2})\s*[:：]\s*(\d{2})(?:[^\d]|$)/);
+    if (hm) {
+      let h = Number.parseInt(hm[1], 10);
+      const min = Number.parseInt(hm[2], 10);
+      if (/(下午|晚上|傍晚|pm)/i.test(s) && h >= 1 && h <= 11) h += 12;
+      if (/(凌晨|上午|早上)/i.test(s) && h === 12) h = 0;
+      if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+        return { hour: h, minute: min, explicit: true };
+      }
+    }
+    // Chinese "上午9点半" / "晚上8点15分" / "18点40"
+    const zh = s.match(/(凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*(\d{1,2})\s*(?:点|时)(?:(半)|(\d{1,2})\s*分?)?/);
+    if (zh) {
+      let h = Number.parseInt(zh[2], 10);
+      const min = zh[3] ? 30 : zh[4] !== undefined ? Number.parseInt(zh[4], 10) : 0;
+      const period = zh[1] || "";
+      if ((period === "下午" || period === "傍晚" || period === "晚上") && h >= 1 && h <= 11) h += 12;
+      if (period === "中午" && h >= 1 && h <= 6) h += 12;
+      if (period === "凌晨" && h === 12) h = 0;
+      if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+        return { hour: h, minute: min, explicit: true };
+      }
+    }
+  }
+  return { hour: 9, minute: 0, explicit: false };
+}
+
+/**
+ * Pure schedule cadence parser & exact-minute next-run calculator (exported for unit testing).
+ * Maps Chinese/English free-text OR structured UI fields onto official Google Gemini /scheduled
+ * side-pane controls plus optional exact-minute auto-dispatch timestamp.
+ */
+export function parseScheduledCadenceSpec({
+  schedule = "",
+  cadence = "",
+  repeatMode = "",
+  runTime = "",
+  runDays = "",
+  runDate = "",
+  timezone = "Asia/Shanghai",
+  nowMs = Date.now(),
+} = {}) {
+  const rawText = String(schedule || cadence || "").trim();
+  const nowParts = getTzWallClockParts(nowMs, timezone);
+  const tz = nowParts.timeZone;
+
+  // Detect relative "X分钟后" / "in X minutes"
+  const relMinMatch = rawText.match(/(?:^|\s)(\d{1,3})\s*(?:分钟后|分后|min(?:utes?)?\s*(?:later|from\s+now)?)/i);
+  if (relMinMatch && !repeatMode) {
+    const deltaMin = Math.max(1, Math.min(720, Number.parseInt(relMinMatch[1], 10) || 2));
+    const targetMs = nowMs + deltaMin * 60_000;
+    const tp = getTzWallClockParts(targetMs, tz);
+    const dateStr = `${tp.year}-${pad2(tp.month)}-${pad2(tp.day)}`;
+    const timeStr = `${pad2(tp.hour)}:${pad2(tp.minute)}`;
+    const googleHour = (tp.hour + 1) % 24;
+    const googleDateMs = tp.hour === 23 ? targetMs + 3600_000 : targetMs;
+    const gp = getTzWallClockParts(googleDateMs, tz);
+    return {
+      repeatMode: "once",
+      googleFrequency: "Once",
+      googleTimeLabel: formatGoogleHourLabel(googleHour),
+      googleDayLabels: [],
+      googleDate: `${gp.year}-${pad2(gp.month)}-${pad2(gp.day)}`,
+      runTime: timeStr,
+      runDays: [],
+      runDate: dateStr,
+      timezone: tz,
+      displaySchedule: `一次性 ${dateStr} ${timeStr}`,
+      needsExactMinuteDispatch: true,
+      nextAutoDispatchAt: wallClockToEpochMs(tp, tz),
+      isPastOnce: false,
+    };
+  }
+
+  let mode = String(repeatMode || "").trim().toLowerCase();
+  if (!["hourly", "daily", "weekly", "monthly", "yearly", "once"].includes(mode)) {
+    if (/每小时|hourly|every\s+hour/i.test(rawText)) mode = "hourly";
+    else if (/每年|yearly|annually|every\s+year/i.test(rawText)) mode = "yearly";
+    else if (/每月|monthly|every\s+month/i.test(rawText)) mode = "monthly";
+    else if (/每周|每星期|每礼拜|weekly|every\s+week|(?:^|\s)(?:周|星期)[一二三四五六日天]/i.test(rawText)) mode = "weekly";
+    else if (/一次|单次|仅一次|今天|今日|明天|明日|once|\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b/i.test(rawText)) mode = "once";
+    else mode = "daily";
+  }
+
+  const parsedTime = parseTimeHourMinute(runTime, rawText);
+  const timeStr = `${pad2(parsedTime.hour)}:${pad2(parsedTime.minute)}`;
+  let days = normalizeRunDaysList(runDays, rawText);
+  if (mode === "weekly" && days.length === 0) {
+    days = [nowParts.weekday || "Monday"];
+  }
+
+  let dateStr = String(runDate || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    const dm = rawText.match(/\b(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})/);
+    if (dm) {
+      dateStr = `${dm[1]}-${pad2(dm[2])}-${pad2(dm[3])}`;
+    } else if (/明天|明日|tomorrow/i.test(rawText)) {
+      const tom = getTzWallClockParts(nowMs + 86_400_000, tz);
+      dateStr = `${tom.year}-${pad2(tom.month)}-${pad2(tom.day)}`;
+    } else if (mode === "once") {
+      dateStr = `${nowParts.year}-${pad2(nowParts.month)}-${pad2(nowParts.day)}`;
+    } else {
+      dateStr = "";
+    }
+  }
+
+  const googleFreqMap = {
+    hourly: "Hourly",
+    daily: "Daily",
+    weekly: "Weekly",
+    monthly: "Monthly",
+    yearly: "Yearly",
+    once: "Once",
+  };
+
+  let isPastOnce = false;
+  let nextTargetMs = null;
+  let googleHour = parsedTime.hour;
+  let googleDate = dateStr;
+
+  if (mode === "once") {
+    const [yy, mm, dd] = dateStr.split("-").map((v) => Number.parseInt(v, 10));
+    nextTargetMs = wallClockToEpochMs({ year: yy, month: mm, day: dd, hour: parsedTime.hour, minute: parsedTime.minute }, tz);
+    if (nextTargetMs <= nowMs - 30_000) {
+      isPastOnce = true;
+    }
+    // Google's /scheduled side pane only allows on-the-hour options strictly in the future!
+    // For exact-minute once tasks (e.g. 18:48), pick the next future hour >= target + 1h so Google accepts Create
+    // and never double-fires before our exact-minute dispatcher fires & pauses it.
+    if (parsedTime.minute !== 0 || nextTargetMs < nowMs + 3600_000) {
+      const safeGoogleMs = Math.max(nextTargetMs, nowMs) + 3600_000;
+      const gp = getTzWallClockParts(safeGoogleMs, tz);
+      googleHour = gp.hour;
+      googleDate = `${gp.year}-${pad2(gp.month)}-${pad2(gp.day)}`;
+    }
+  } else if (mode === "daily") {
+    const todayMs = wallClockToEpochMs(
+      { year: nowParts.year, month: nowParts.month, day: nowParts.day, hour: parsedTime.hour, minute: parsedTime.minute },
+      tz
+    );
+    nextTargetMs = todayMs > nowMs + 5_000 ? todayMs : todayMs + 86_400_000;
+  } else if (mode === "weekly") {
+    const targetDayIndices = days.map((d) => DAY_INDEX_MAP[d]).filter((n) => Number.isInteger(n));
+    let best = null;
+    for (let offset = 0; offset <= 7; offset += 1) {
+      const probe = getTzWallClockParts(nowMs + offset * 86_400_000, tz);
+      const probeDow = DAY_INDEX_MAP[probe.weekday];
+      if (!targetDayIndices.includes(probeDow)) continue;
+      const cand = wallClockToEpochMs(
+        { year: probe.year, month: probe.month, day: probe.day, hour: parsedTime.hour, minute: parsedTime.minute },
+        tz
+      );
+      if (cand > nowMs + 5_000 && (best === null || cand < best)) {
+        best = cand;
+      }
+    }
+    nextTargetMs = best;
+  } else if (mode === "hourly") {
+    const curHourMs = wallClockToEpochMs(
+      { year: nowParts.year, month: nowParts.month, day: nowParts.day, hour: nowParts.hour, minute: parsedTime.minute },
+      tz
+    );
+    nextTargetMs = curHourMs > nowMs + 5_000 ? curHourMs : curHourMs + 3600_000;
+  } else if (mode === "monthly") {
+    const cand = wallClockToEpochMs(
+      { year: nowParts.year, month: nowParts.month, day: nowParts.day, hour: parsedTime.hour, minute: parsedTime.minute },
+      tz
+    );
+    nextTargetMs = cand > nowMs + 5_000 ? cand : cand + 30 * 86_400_000;
+  } else if (mode === "yearly") {
+    const cand = wallClockToEpochMs(
+      { year: nowParts.year, month: nowParts.month, day: nowParts.day, hour: parsedTime.hour, minute: parsedTime.minute },
+      tz
+    );
+    nextTargetMs = cand > nowMs + 5_000 ? cand : cand + 365 * 86_400_000;
+  }
+
+  const needsExactMinuteDispatch = Boolean(
+    !isPastOnce &&
+      nextTargetMs &&
+      (parsedTime.minute !== 0 || (mode === "once" && nextTargetMs <= nowMs + 2 * 3600_000))
+  );
+
+  let displaySchedule = rawText;
+  if (mode === "hourly") displaySchedule = parsedTime.minute ? `每小时 :${pad2(parsedTime.minute)}` : "每小时";
+  else if (mode === "daily") displaySchedule = `每天 ${timeStr}`;
+  else if (mode === "weekly") {
+    const zhDays = days.map((d) => DAY_ZH_MAP[d] || d).join("、");
+    displaySchedule = `每${zhDays.replace(/^周/, "周")} ${timeStr}`;
+  } else if (mode === "monthly") displaySchedule = rawText || `每月 ${timeStr}`;
+  else if (mode === "yearly") displaySchedule = rawText || `每年 ${timeStr}`;
+  else if (mode === "once") displaySchedule = `一次性 ${dateStr} ${timeStr}`;
+
+  return {
+    repeatMode: mode,
+    googleFrequency: googleFreqMap[mode] || "Daily",
+    googleTimeLabel: formatGoogleHourLabel(googleHour),
+    googleDayLabels: days,
+    googleDate,
+    runTime: timeStr,
+    runDays: days,
+    runDate: dateStr,
+    timezone: tz,
+    displaySchedule: displaySchedule || rawText || "每天 09:00",
+    needsExactMinuteDispatch,
+    nextAutoDispatchAt: needsExactMinuteDispatch ? nextTargetMs : null,
+    isPastOnce,
+  };
+}
+
+export function computeNextAutoDispatchAt(record = {}, nowMs = Date.now()) {
+  const mode = String(record.repeatMode || record.repeat_mode || "").trim().toLowerCase();
+  if (!mode || mode === "once") return null;
+  const spec = parseScheduledCadenceSpec({
+    repeatMode: mode,
+    runTime: record.runTime || record.run_time || "",
+    runDays: record.runDays || record.run_days || "",
+    runDate: record.runDate || record.run_date || "",
+    schedule: record.scheduleText || record.schedule_text || record.schedule || "",
+    timezone: record.timezone || "Asia/Shanghai",
+    nowMs: nowMs + 60_000,
+  });
+  return spec.nextAutoDispatchAt;
+}
+
 export function normalizeScheduledTaskDto(raw = {}) {
   const title = String(raw.title ?? raw.name ?? "").trim().slice(0, 160);
   const prompt = String(raw.prompt ?? raw.instruction ?? raw.description ?? title).trim().slice(0, 4000);
   const schedule = String(raw.schedule ?? raw.cadence ?? raw.cron ?? raw.frequency ?? "").trim().slice(0, 160);
   const cadence = String(raw.cadence ?? raw.frequency ?? schedule).trim().slice(0, 160);
+  const subtitle = String(raw.subtitle ?? "").trim().slice(0, 200);
   const timezone = String(raw.timezone ?? "Asia/Shanghai").trim() || "Asia/Shanghai";
 
+  const rawStatus = String(raw.status ?? "active").trim().toLowerCase();
+  const completed = Boolean(raw.completed) || rawStatus === "completed" || /\bcompleted\b|已完成/i.test(subtitle);
   let status;
   if (typeof raw.enabled === "boolean") {
     status = raw.enabled ? "active" : "paused";
   } else {
-    const rawStatus = String(raw.status ?? "active").trim().toLowerCase();
-    status = rawStatus === "paused" || rawStatus === "disabled" || rawStatus === "inactive" ? "paused" : "active";
+    status =
+      rawStatus === "paused" || rawStatus === "disabled" || rawStatus === "inactive" || rawStatus === "completed"
+        ? "paused"
+        : "active";
   }
   const enabled = status === "active";
-  const cid = normalizeCid(raw.cid || extractCidFromHref(raw.href || ""));
+  const cid = normalizeCid(raw.cid || raw.threadCid || extractCidFromHref(raw.href || ""));
+  const lastRunCid = normalizeCid(raw.lastRunCid || cid);
   const id = String(raw.id ?? raw.taskId ?? "").trim() || createStableId("sched", `${title}|${prompt}|${schedule}`);
+  const repeatMode = String(raw.repeatMode ?? "").trim().toLowerCase();
+  const runTime = String(raw.runTime ?? "").trim().slice(0, 16);
+  const runDays = Array.isArray(raw.runDays)
+    ? raw.runDays.map((d) => String(d || "").trim()).filter(Boolean)
+    : typeof raw.runDays === "string" && raw.runDays.trim()
+      ? raw.runDays.split(/[,，、\s]+/).filter(Boolean)
+      : [];
+  const runDate = String(raw.runDate ?? "").trim().slice(0, 16);
+  const runHistory = Array.isArray(raw.runHistory)
+    ? raw.runHistory
+        .filter((r) => r && r.cid)
+        .map((r) => ({
+          cid: normalizeCid(r.cid),
+          triggeredAt: normalizeIsoTimestamp(r.triggeredAt, null),
+          source: String(r.source || "scheduled").slice(0, 24),
+        }))
+        .filter((r) => r.cid)
+        .slice(0, 20)
+    : [];
 
   return {
     id,
@@ -904,12 +1345,24 @@ export function normalizeScheduledTaskDto(raw = {}) {
     prompt,
     schedule,
     cadence,
+    ...(subtitle ? { subtitle } : {}),
     timezone,
     status,
     enabled,
+    ...(completed ? { completed: true } : {}),
+    ...(repeatMode ? { repeatMode } : {}),
+    ...(runTime ? { runTime } : {}),
+    ...(runDays.length > 0 ? { runDays } : {}),
+    ...(runDate ? { runDate } : {}),
     nextRunAt: normalizeIsoTimestamp(raw.nextRunAt, null),
     lastRunAt: normalizeIsoTimestamp(raw.lastRunAt, null),
     cid,
+    ...(lastRunCid ? { lastRunCid } : {}),
+    ...(raw.hasUnreadRun ? { hasUnreadRun: true } : {}),
+    ...(runHistory.length > 0 ? { runHistory } : {}),
+    ...(Number.isFinite(Number(raw.autoDispatchAt)) && Number(raw.autoDispatchAt) > 0
+      ? { autoDispatchAt: Number(raw.autoDispatchAt), exactMinute: true }
+      : {}),
     createdAt: normalizeIsoTimestamp(raw.createdAt, null),
     updatedAt: normalizeIsoTimestamp(raw.updatedAt, null),
   };
@@ -2976,11 +3429,151 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
 }
 
 // ============================================================================
-// 3. Scheduled Tasks CRUD (/scheduled)
+// 3. Scheduled Tasks CRUD & Live Execution (/scheduled — 2026 Luminous DOM)
 // ============================================================================
 
-async function readScheduledTasksFromPage(page) {
+async function waitForScheduledTabReady(
+  page,
+  maxMs = 8000,
+  { expectRows = false, shellOnly = false, emptySettleMs = 3000 } = {}
+) {
+  if (!page || typeof page.evaluate !== "function") return;
+  const effectiveMaxMs = expectRows ? Math.max(maxMs, 10_000) : maxMs;
+  const deadline = Date.now() + effectiveMaxMs;
+  let shellStableSince = 0;
+  let nonOfficialSince = 0;
+
+  while (Date.now() < deadline) {
+    const probe = await page
+      .evaluate(() => {
+        if (typeof globalThis.__geminiScheduledBridge === "object") return { state: "ready" };
+        const tab = document.querySelector("scheduled-tasks-tab");
+        if (tab) {
+          const hasRealRow = Boolean(
+            tab.querySelector(
+              ".tasks-section:not(.suggested-schedules-section) .schedules-list-item:not(.suggested-schedule-item)"
+            )
+          );
+          if (hasRealRow) return { state: "ready" };
+          const hasSpinner = Boolean(
+            tab.querySelector(
+              'mat-spinner, mat-progress-bar, [role="progressbar"], [aria-busy="true"], .loading-spinner, .skeleton'
+            )
+          );
+          if (hasSpinner) return { state: "loading" };
+          const hasCreate = Boolean(tab.querySelector('button[aria-label*="Create a scheduled task" i]'));
+          const hasShell = Boolean(
+            hasCreate || tab.querySelector(".empty-state, .suggested-schedules-section")
+          );
+          return { state: hasShell ? "shell" : "loading" };
+        }
+        if (document.querySelector('[data-scheduled-id], [data-test-id*="scheduled-task"]')) {
+          return { state: "ready" };
+        }
+        const isGeminiHost = /gemini\.google\.com/i.test(String(location?.hostname || ""));
+        return { state: isGeminiHost ? "loading" : "mock" };
+      })
+      .catch(() => ({ state: "ready" }));
+
+    const st = probe?.state || "ready";
+    if (st === "ready") break;
+    if (st === "shell") {
+      if (shellOnly) break;
+      if (!shellStableSince) shellStableSince = Date.now();
+      const neededMs = expectRows ? Math.max(emptySettleMs, 6500) : emptySettleMs;
+      if (Date.now() - shellStableSince >= neededMs) break;
+    } else if (st === "mock") {
+      if (!nonOfficialSince) nonOfficialSince = Date.now();
+      if (Date.now() - nonOfficialSince >= 150) break;
+    } else {
+      shellStableSince = 0;
+    }
+
+    await new Promise((r) => {
+      const t = setTimeout(r, 180);
+      t.unref?.();
+    });
+  }
+}
+
+async function readScheduledTasksFromPage(page, { expectRows = false } = {}) {
+  await waitForScheduledTabReady(page, expectRows ? 10_000 : 8000, { expectRows });
   const raw = await page.evaluate(() => {
+    const decodeUuidFromEl = (el) => {
+      if (!el) return "";
+      const nodes = [el, ...el.querySelectorAll("[jslog]")];
+      for (const n of nodes) {
+        const jslog = String(n.getAttribute("jslog") || "");
+        const m = jslog.match(/BardVeMetadataKey:([A-Za-z0-9+/=_-]+)/);
+        if (!m) continue;
+        try {
+          const decoded = atob(m[1].replace(/-/g, "+").replace(/_/g, "/"));
+          const um = decoded.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+          if (um) return um[0].toLowerCase();
+        } catch {}
+      }
+      return "";
+    };
+
+    // 1. Official 2026 Google Gemini <scheduled-tasks-tab> Luminous DOM
+    const tab = document.querySelector("scheduled-tasks-tab");
+    if (tab) {
+      const sections = Array.from(tab.querySelectorAll(".tasks-section:not(.suggested-schedules-section)"));
+      const out = [];
+      const seen = new Set();
+      for (const sec of sections) {
+        if (sec.classList.contains("suggested-schedules-section")) continue;
+        const heading = String(sec.querySelector(".section-title, h2, h3")?.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
+        if (/suggested|推荐/.test(heading)) continue;
+        const isPausedSec = /paused|已暂停|停用/.test(heading);
+        const isCompletedSec = /completed|已完成|已结束/.test(heading);
+        const rows = Array.from(sec.querySelectorAll(".schedules-list-item:not(.suggested-schedule-item)"));
+        for (const row of rows) {
+          const title = String(row.querySelector(".schedules-list-item-title")?.textContent || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!title) continue;
+          const subtitle = String(row.querySelector(".schedules-list-item-subtitle")?.textContent || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          const href = String(
+            row.querySelector('a.go-to-thread-button[href*="/app/"], a[href*="/app/"]')?.getAttribute("href") || ""
+          ).trim();
+          const id =
+            decodeUuidFromEl(row) ||
+            String(row.getAttribute("data-scheduled-id") || row.getAttribute("data-id") || "").trim();
+          const badgeTxt = String(row.querySelector("scheduled-task-status-badge")?.textContent || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          const enabled = !isPausedSec && !isCompletedSec && !/\bpaused\b|已暂停/i.test(subtitle);
+          const cadencePart = subtitle.split(/[·•]/)[0]?.trim() || subtitle;
+          const key = id || `${title}|${href}|${subtitle}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({
+            id,
+            title,
+            prompt: "",
+            schedule: cadencePart,
+            cadence: cadencePart,
+            subtitle: badgeTxt && !subtitle.includes(badgeTxt) ? `${subtitle} · ${badgeTxt}` : subtitle,
+            timezone: "Asia/Shanghai",
+            enabled,
+            status: enabled ? "active" : isCompletedSec ? "completed" : "paused",
+            completed: isCompletedSec,
+            nextRunAt: null,
+            lastRunAt: null,
+            href,
+          });
+        }
+      }
+      return out;
+    }
+
+    // 2. Fallback parser for legacy DOM & unit-test fixtures
     const root = document.querySelector("main") || document.body;
     const rows = root.querySelectorAll(
       '[data-test-id*="scheduled-task"], [data-scheduled-id], [role="listitem"], mat-card, article'
@@ -2995,7 +3588,7 @@ async function readScheduledTasksFromPage(page) {
         .filter(Boolean);
       if (lines.length === 0) continue;
       const title = lines[0];
-      if (/^(Scheduled|All|Active|Paused|Suggested|Beta|New scheduled action)$/i.test(title)) continue;
+      if (/^(Scheduled|All|Active|Paused|Completed|Suggested|Beta|New scheduled action)$/i.test(title)) continue;
       const id = row.getAttribute("data-scheduled-id") || row.getAttribute("data-id") || "";
       const toggle = row.querySelector('input[type="checkbox"], [role="switch"], button[aria-pressed]');
       let enabled = true;
@@ -3028,15 +3621,179 @@ async function readScheduledTasksFromPage(page) {
   return (Array.isArray(raw) ? raw : []).map((item) => normalizeScheduledTaskDto(item));
 }
 
-export async function listScheduledTasks(runtime, { userId = "", status = "all", signal = null } = {}) {
+async function selectOfficialScheduledRow(page, taskId, { titleHint = "" } = {}) {
+  const cleanId = String(taskId || "").trim().toLowerCase();
+  const cleanTitle = String(titleHint || "").trim();
+  const rowTag = `gem-sched-row-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const matched = await page.evaluate(
+    ({ id, title, tag }) => {
+      document.querySelectorAll("[data-gem-sched-row]").forEach((n) => n.removeAttribute("data-gem-sched-row"));
+      const rows = Array.from(
+        document.querySelectorAll(
+          "scheduled-tasks-tab .tasks-section:not(.suggested-schedules-section) .schedules-list-item:not(.suggested-schedule-item)"
+        )
+      );
+      const decodeUuid = (el) => {
+        for (const n of [el, ...el.querySelectorAll("[jslog]")]) {
+          const jslog = String(n.getAttribute("jslog") || "");
+          const m = jslog.match(/BardVeMetadataKey:([A-Za-z0-9+/=_-]+)/);
+          if (!m) continue;
+          try {
+            const dec = atob(m[1].replace(/-/g, "+").replace(/_/g, "/"));
+            const um = dec.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+            if (um) return um[0].toLowerCase();
+          } catch {}
+        }
+        return "";
+      };
+      let target = null;
+      if (id) {
+        target = rows.find((r) => {
+          const u = decodeUuid(r);
+          if (u && u === id) return true;
+          const attr = String(r.getAttribute("data-scheduled-id") || r.getAttribute("data-id") || "").toLowerCase();
+          return attr && attr === id;
+        });
+      }
+      if (!target && title) {
+        target = rows.find((r) => {
+          const t = String(r.querySelector(".schedules-list-item-title")?.textContent || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          return t === title;
+        });
+      }
+      if (!target) return { found: false };
+      target.setAttribute("data-gem-sched-row", tag);
+      const sec = target.closest(".tasks-section");
+      const heading = String(sec?.querySelector(".section-title, h2, h3")?.textContent || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+      return {
+        found: true,
+        uuid: decodeUuid(target) || id,
+        title: String(target.querySelector(".schedules-list-item-title")?.textContent || "").trim(),
+        subtitle: String(target.querySelector(".schedules-list-item-subtitle")?.textContent || "").trim(),
+        href: String(target.querySelector('a.go-to-thread-button[href*="/app/"]')?.getAttribute("href") || "").trim(),
+        paused: /paused|已暂停|completed|已完成/.test(heading),
+      };
+    },
+    { id: cleanId, title: cleanTitle, tag: rowTag }
+  );
+  if (!matched?.found) return null;
+
+  const btnSel = `[data-gem-sched-row="${rowTag}"] .schedules-list-item-content`;
+  if (typeof page.locator === "function") {
+    await page.locator(btnSel).first().click({ timeout: 5000 }).catch(async () => {
+      await page.evaluate((s) => document.querySelector(s)?.click(), btnSel);
+    });
+  } else {
+    await page.evaluate((s) => document.querySelector(s)?.click(), btnSel);
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  return { ...matched, rowTag };
+}
+
+async function applyOfficialSidePaneScheduleControls(page, spec) {
+  if (!spec || typeof page.locator !== "function") return;
+  const pickMenuOption = async (triggerSel, targetTexts = []) => {
+    const trig = page.locator(triggerSel).first();
+    if ((await trig.count().catch(() => 0)) === 0) return false;
+    const isVis = await trig.isVisible().catch(() => false);
+    if (!isVis) return false;
+    const curText = String((await trig.innerText().catch(() => "")) || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+    const wanted = (Array.isArray(targetTexts) ? targetTexts : [targetTexts]).filter(Boolean);
+    if (wanted.length === 0) return false;
+    if (wanted.some((w) => curText === w.toLowerCase())) return true;
+    await trig.click({ timeout: 4000 });
+    await new Promise((r) => setTimeout(r, 320));
+    let picked = false;
+    for (const w of wanted) {
+      const opt = page.locator(`.cdk-overlay-pane gem-menu-item`).filter({ hasText: new RegExp(`^\\s*${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "i") }).first();
+      if ((await opt.count().catch(() => 0)) > 0) {
+        await opt.click({ timeout: 3000 });
+        picked = true;
+        break;
+      }
+    }
+    if (!picked) {
+      await page.keyboard?.press?.("Escape").catch(() => {});
+    }
+    await new Promise((r) => setTimeout(r, 280));
+    return picked;
+  };
+
+  const freqMapZh = {
+    Hourly: ["Hourly", "每小时"],
+    Daily: ["Daily", "每天"],
+    Weekly: ["Weekly", "每周"],
+    Monthly: ["Monthly", "每月"],
+    Yearly: ["Yearly", "每年"],
+    Once: ["Once", "一次", "仅一次"],
+  };
+  await pickMenuOption(
+    'scheduled-tasks-side-pane button[aria-label="Schedule frequency"], scheduled-tasks-side-pane button[aria-label*="frequency" i]',
+    freqMapZh[spec.googleFrequency] || [spec.googleFrequency]
+  );
+
+  if (spec.googleFrequency === "Weekly" && Array.isArray(spec.googleDayLabels) && spec.googleDayLabels.length > 0) {
+    const dayTrig = page.locator('scheduled-tasks-side-pane button[aria-label="Schedule run days"]').first();
+    if ((await dayTrig.count().catch(() => 0)) > 0 && (await dayTrig.isVisible().catch(() => false))) {
+      await pickMenuOption('scheduled-tasks-side-pane button[aria-label="Schedule run days"]', [spec.googleDayLabels[0]]);
+    }
+  }
+
+  if (spec.googleFrequency === "Once" && spec.googleDate && /^\d{4}-\d{2}-\d{2}$/.test(spec.googleDate)) {
+    const dateBtn = page.locator('scheduled-tasks-side-pane button[aria-label="Select date"]').first();
+    if ((await dateBtn.count().catch(() => 0)) > 0 && (await dateBtn.isVisible().catch(() => false))) {
+      const [yy, mm, dd] = spec.googleDate.split("-").map((v) => Number.parseInt(v, 10));
+      const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      const wantLabel = `${monthNames[mm - 1]} ${dd}, ${yy}`;
+      const curDateText = String((await dateBtn.innerText().catch(() => "")) || "").trim();
+      if (curDateText.toLowerCase() !== wantLabel.toLowerCase()) {
+        await dateBtn.click({ timeout: 3000 }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 320));
+        const dayCell = page
+          .locator(`.cdk-overlay-pane button[aria-label*="${monthNames[mm - 1]} ${dd}, ${yy}"], .cdk-overlay-pane button.mat-calendar-body-cell:has-text("${dd}")`)
+          .first();
+        if ((await dayCell.count().catch(() => 0)) > 0) {
+          await dayCell.click({ timeout: 3000 }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 250));
+        } else {
+          await page.keyboard?.press?.("Escape").catch(() => {});
+        }
+      }
+    }
+  }
+
+  if (spec.googleFrequency !== "Hourly" && spec.googleTimeLabel) {
+    await pickMenuOption(
+      'scheduled-tasks-side-pane button[aria-label="Schedule run time"], scheduled-tasks-side-pane button[aria-label*="run time" i]',
+      [spec.googleTimeLabel]
+    );
+  }
+}
+
+export async function listScheduledTasks(
+  runtime,
+  { userId = "", status = "all", forceReload = false, expectRows = false, signal = null } = {}
+) {
   const statusFilter = normalizeScheduledStatusFilter(status);
   assertWorkspaceNavigationAllowed(runtime);
 
   return runtime.enqueue(
-    async () => {
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
       try {
-        const page = await navigateFeaturePage(runtime, GEMINI_FEATURE_URLS.scheduled, { signal });
-        const allTasks = await readScheduledTasksFromPage(page);
+        const page = await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.scheduled, {
+          signal,
+          forceReload: Boolean(forceReload),
+        });
+        const allTasks = await readScheduledTasksFromPage(page, { expectRows: Boolean(expectRows) });
         const counts = {
           all: allTasks.length,
           active: allTasks.filter((t) => t.status === "active").length,
@@ -3045,7 +3802,7 @@ export async function listScheduledTasks(runtime, { userId = "", status = "all",
         const items = statusFilter === "all" ? allTasks : allTasks.filter((t) => t.status === statusFilter);
         return {
           ok: true,
-          slotId: String(runtime.slotId || ""),
+          slotId: String(activeRt.slotId || runtime.slotId || ""),
           userId: String(userId || ""),
           status: statusFilter,
           counts,
@@ -3060,9 +3817,101 @@ export async function listScheduledTasks(runtime, { userId = "", status = "all",
   );
 }
 
+export async function getScheduledTaskDetail(runtime, { userId = "", id, titleHint = "", signal = null } = {}) {
+  const taskId = String(id ?? "").trim();
+  if (!taskId) {
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少定时任务标识");
+  }
+  assertWorkspaceNavigationAllowed(runtime);
+
+  return runtime.enqueue(
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
+      try {
+        const page = await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.scheduled, { signal });
+        await waitForScheduledTabReady(page, 10_000, { expectRows: true });
+        const hasOfficial = await page.evaluate(() => Boolean(document.querySelector("scheduled-tasks-tab"))).catch(() => false);
+        if (!hasOfficial) {
+          const all = await readScheduledTasksFromPage(page);
+          const hit = all.find((t) => t.id === taskId);
+          if (!hit) throw createWorkspaceError(404, "NOT_FOUND", "未找到指定的定时任务");
+          return { ok: true, slotId: String(activeRt.slotId || ""), userId: String(userId || ""), task: hit };
+        }
+        const selected = await selectOfficialScheduledRow(page, taskId, { titleHint });
+        if (!selected) {
+          throw createWorkspaceError(404, "NOT_FOUND", "未找到指定的定时任务");
+        }
+        const pane = await page.evaluate(() => {
+          const sp = document.querySelector("scheduled-tasks-side-pane");
+          if (!sp) return null;
+          const titleVal = String(sp.querySelector('input[data-test-id="pane-title-input"]')?.value || "").trim();
+          const promptVal = String(sp.querySelector('.ql-editor[contenteditable="true"]')?.innerText || "").trim();
+          const freqVal = String(sp.querySelector('button[aria-label="Schedule frequency"]')?.innerText || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          const daysVal = String(sp.querySelector('button[aria-label="Schedule run days"]')?.innerText || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          const timeVal = String(sp.querySelector('button[aria-label="Schedule run time"]')?.innerText || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          const dateVal = String(sp.querySelector('button[aria-label="Select date"]')?.innerText || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          return { titleVal, promptVal, freqVal, daysVal, timeVal, dateVal };
+        });
+        const scheduleStr = [pane?.freqVal, pane?.daysVal, pane?.dateVal, pane?.timeVal].filter(Boolean).join(" · ");
+        const parsed = parseScheduledCadenceSpec({
+          repeatMode: String(pane?.freqVal || "").toLowerCase(),
+          runTime: pane?.timeVal || "",
+          runDays: pane?.daysVal || "",
+          schedule: scheduleStr || selected.subtitle,
+        });
+        const task = normalizeScheduledTaskDto({
+          id: selected.uuid || taskId,
+          title: pane?.titleVal || selected.title,
+          prompt: pane?.promptVal || selected.title,
+          schedule: parsed.displaySchedule || scheduleStr || selected.subtitle,
+          cadence: pane?.freqVal || selected.subtitle,
+          subtitle: selected.subtitle,
+          repeatMode: parsed.repeatMode,
+          runTime: parsed.runTime,
+          runDays: parsed.runDays,
+          runDate: parsed.runDate,
+          enabled: !selected.paused,
+          status: selected.paused ? "paused" : "active",
+          href: selected.href,
+        });
+        return {
+          ok: true,
+          slotId: String(activeRt.slotId || runtime.slotId || ""),
+          userId: String(userId || ""),
+          task,
+        };
+      } catch (err) {
+        throw classifyWorkspaceError(err, "读取定时任务详情失败，请重试");
+      }
+    },
+    { signal, mutatesPage: true }
+  );
+}
+
 export async function createScheduledTask(
   runtime,
-  { userId = "", title = "", prompt = "", schedule = "", cadence = "", timezone = "Asia/Shanghai", enabled = true, signal = null } = {}
+  {
+    userId = "",
+    title = "",
+    prompt = "",
+    schedule = "",
+    cadence = "",
+    repeatMode = "",
+    runTime = "",
+    runDays = "",
+    runDate = "",
+    timezone = "Asia/Shanghai",
+    enabled = true,
+    signal = null,
+  } = {}
 ) {
   const cleanTitle = String(title ?? "").trim().slice(0, 160);
   const cleanPrompt = String(prompt ?? "").trim().slice(0, 4000);
@@ -3072,16 +3921,142 @@ export async function createScheduledTask(
   if (!cleanPrompt) {
     throw createWorkspaceError(400, "UNSUPPORTED_FILE", "请输入定时任务的执行内容或提示词");
   }
-  if (!cleanSchedule) {
+  if (!cleanSchedule && !repeatMode) {
     throw createWorkspaceError(400, "UNSUPPORTED_FILE", "请指定定时任务的执行周期或时间");
   }
 
+  const spec = parseScheduledCadenceSpec({
+    schedule: cleanSchedule,
+    cadence,
+    repeatMode,
+    runTime,
+    runDays,
+    runDate,
+    timezone: cleanTimezone,
+  });
+  if (spec.isPastOnce) {
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "一次性定时任务的执行时间必须晚于当前时间");
+  }
+
+  const finalTitle = cleanTitle || cleanPrompt.slice(0, 48);
   assertWorkspaceNavigationAllowed(runtime);
 
   return runtime.enqueue(
-    async () => {
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
       try {
-        const page = await navigateFeaturePage(runtime, GEMINI_FEATURE_URLS.scheduled, { signal });
+        const page = await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.scheduled, { signal });
+        await waitForScheduledTabReady(page, 8000, { shellOnly: true });
+
+        const envKind = await page.evaluate(() => ({
+          hasBridge: typeof globalThis.__geminiScheduledBridge?.create === "function",
+          hasOfficialTab: Boolean(document.querySelector("scheduled-tasks-tab")),
+        }));
+
+        if (envKind.hasOfficialTab && !envKind.hasBridge) {
+          const beforeRows = await readScheduledTasksFromPage(page);
+          const beforeIds = new Set(beforeRows.map((r) => r.id));
+
+          const openCreateBtn = page.locator('scheduled-tasks-tab button[aria-label*="Create a scheduled task" i]').first();
+          if ((await openCreateBtn.count().catch(() => 0)) === 0) {
+            throw createWorkspaceError(503, "UPSTREAM_BUSY", "上游定时任务创建入口当前不可用");
+          }
+          await openCreateBtn.click({ timeout: 5000 });
+          await new Promise((r) => setTimeout(r, 450));
+
+          const titleInput = page.locator('scheduled-tasks-side-pane input[data-test-id="pane-title-input"]').first();
+          if ((await titleInput.count().catch(() => 0)) > 0) {
+            await titleInput.fill(finalTitle, { timeout: 4000 });
+          }
+
+          const promptEditor = page.locator('scheduled-tasks-side-pane .ql-editor[contenteditable="true"]').first();
+          if ((await promptEditor.count().catch(() => 0)) === 0) {
+            throw createWorkspaceError(503, "UPSTREAM_BUSY", "未找到定时任务指令输入框");
+          }
+          await promptEditor.click({ timeout: 4000 });
+          await page.keyboard?.press?.("Control+A").catch(() => {});
+          await page.keyboard?.press?.("Backspace").catch(() => {});
+          await promptEditor.fill(cleanPrompt).catch(async () => {
+            await page.keyboard?.insertText?.(cleanPrompt);
+          });
+          await new Promise((r) => setTimeout(r, 260));
+
+          await applyOfficialSidePaneScheduleControls(page, spec);
+
+          const saveBtn = page.locator('scheduled-tasks-side-pane button[aria-label="Save changes"]').first();
+          if ((await saveBtn.count().catch(() => 0)) === 0 || (await saveBtn.isDisabled().catch(() => true))) {
+            throw createWorkspaceError(503, "UPSTREAM_BUSY", "上游定时任务保存按钮不可用，请检查标题与指令内容");
+          }
+          await saveBtn.click({ timeout: 5000 });
+
+          // Poll up to 8s until the new official UUID row appears in /scheduled
+          let createdRow = null;
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 450));
+            const curRows = await readScheduledTasksFromPage(page);
+            createdRow =
+              curRows.find((r) => r.id && !beforeIds.has(r.id) && r.title === finalTitle) ||
+              curRows.find((r) => r.id && !beforeIds.has(r.id)) ||
+              null;
+            if (createdRow) break;
+          }
+          if (!createdRow) {
+            const errText = await page
+              .evaluate(() =>
+                Array.from(document.querySelectorAll("simple-snack-bar, .mat-mdc-snack-bar-label, [role='alert'], .error-message"))
+                  .map((e) => String(e.innerText || "").trim())
+                  .filter(Boolean)
+                  .join("；")
+              )
+              .catch(() => "");
+            throw createWorkspaceError(
+              502,
+              "UPSTREAM_BUSY",
+              errText ? `创建定时任务失败：${errText}` : "上游未确认定时任务创建成功，请稍后重试"
+            );
+          }
+
+          // If user requested starting paused, pause immediately on upstream
+          if (enabled === false) {
+            const sel = await selectOfficialScheduledRow(page, createdRow.id, { titleHint: createdRow.title });
+            if (sel) {
+              await page.locator("scheduled-tasks-side-pane button.overflow-menu-button").first().click({ timeout: 4000 }).catch(() => {});
+              await new Promise((r) => setTimeout(r, 350));
+              await page.locator('gem-menu.schedules-overflow-menu gem-menu-item[value="pause"]').first().click({ timeout: 4000 }).catch(() => {});
+              await new Promise((r) => setTimeout(r, 1200));
+            }
+          }
+
+          const task = normalizeScheduledTaskDto({
+            id: createdRow.id,
+            title: createdRow.title || finalTitle,
+            prompt: cleanPrompt,
+            schedule: spec.displaySchedule,
+            cadence: spec.displaySchedule,
+            subtitle: createdRow.subtitle || `${spec.googleFrequency} · Waiting to run`,
+            repeatMode: spec.repeatMode,
+            runTime: spec.runTime,
+            runDays: spec.runDays,
+            runDate: spec.runDate,
+            timezone: spec.timezone,
+            enabled: Boolean(enabled),
+            status: enabled ? "active" : "paused",
+            cid: createdRow.cid || "",
+            nextRunAt: spec.nextAutoDispatchAt ? new Date(spec.nextAutoDispatchAt).toISOString() : null,
+            autoDispatchAt: enabled && spec.needsExactMinuteDispatch ? spec.nextAutoDispatchAt : null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          });
+          return {
+            ok: true,
+            slotId: String(activeRt.slotId || runtime.slotId || ""),
+            userId: String(userId || ""),
+            task,
+          };
+        }
+
+        // Legacy & mock-bridge path (preserves 100% unit test compatibility)
         const result = await page.evaluate(
           (payload) => {
             if (typeof globalThis.__geminiScheduledBridge?.create === "function") {
@@ -3120,13 +4095,18 @@ export async function createScheduledTask(
             return { ok: true, task: payload };
           },
           {
-            title: cleanTitle || cleanPrompt.slice(0, 60),
+            title: finalTitle,
             prompt: cleanPrompt,
-            schedule: cleanSchedule,
-            cadence: String(cadence || cleanSchedule).trim(),
+            schedule: cleanSchedule || spec.displaySchedule,
+            cadence: String(cadence || cleanSchedule || spec.displaySchedule).trim(),
+            repeatMode: spec.repeatMode,
+            runTime: spec.runTime,
+            runDays: spec.runDays,
+            runDate: spec.runDate,
             timezone: cleanTimezone,
             enabled: Boolean(enabled),
             status: enabled ? "active" : "paused",
+            autoDispatchAt: enabled && spec.needsExactMinuteDispatch ? spec.nextAutoDispatchAt : null,
           }
         );
 
@@ -3141,7 +4121,7 @@ export async function createScheduledTask(
         const task = normalizeScheduledTaskDto(result.task || result);
         return {
           ok: true,
-          slotId: String(runtime.slotId || ""),
+          slotId: String(activeRt.slotId || runtime.slotId || ""),
           userId: String(userId || ""),
           task,
         };
@@ -3153,7 +4133,10 @@ export async function createScheduledTask(
   );
 }
 
-export async function updateScheduledTask(runtime, { userId = "", id, patch = {}, signal = null } = {}) {
+export async function updateScheduledTask(
+  runtime,
+  { userId = "", id, titleHint = "", patch = {}, signal = null } = {}
+) {
   const taskId = String(id ?? "").trim();
   if (!taskId) {
     throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少定时任务标识");
@@ -3175,10 +4158,16 @@ export async function updateScheduledTask(runtime, { userId = "", id, patch = {}
   }
   if (patch.schedule !== undefined || patch.cadence !== undefined) {
     const s = String(patch.schedule ?? patch.cadence ?? "").trim();
-    if (!s) throw createWorkspaceError(400, "UNSUPPORTED_FILE", "定时任务周期不能为空");
-    normalizedPatch.schedule = s.slice(0, 160);
-    normalizedPatch.cadence = s.slice(0, 160);
+    if (!s && !patch.repeatMode) throw createWorkspaceError(400, "UNSUPPORTED_FILE", "定时任务周期不能为空");
+    if (s) {
+      normalizedPatch.schedule = s.slice(0, 160);
+      normalizedPatch.cadence = s.slice(0, 160);
+    }
   }
+  if (patch.repeatMode !== undefined) normalizedPatch.repeatMode = String(patch.repeatMode ?? "").trim().toLowerCase();
+  if (patch.runTime !== undefined) normalizedPatch.runTime = String(patch.runTime ?? "").trim().slice(0, 16);
+  if (patch.runDays !== undefined) normalizedPatch.runDays = patch.runDays;
+  if (patch.runDate !== undefined) normalizedPatch.runDate = String(patch.runDate ?? "").trim().slice(0, 16);
   if (patch.timezone !== undefined) {
     normalizedPatch.timezone = String(patch.timezone ?? "").trim() || "Asia/Shanghai";
   }
@@ -3197,12 +4186,162 @@ export async function updateScheduledTask(runtime, { userId = "", id, patch = {}
     normalizedPatch.status = patch.enabled ? "active" : "paused";
   }
 
+  const hasScheduleEdit = Boolean(
+    normalizedPatch.schedule ||
+      normalizedPatch.repeatMode ||
+      normalizedPatch.runTime ||
+      normalizedPatch.runDays ||
+      normalizedPatch.runDate
+  );
+  const parsedSpec = hasScheduleEdit
+    ? parseScheduledCadenceSpec({
+        schedule: normalizedPatch.schedule || "",
+        cadence: normalizedPatch.cadence || "",
+        repeatMode: normalizedPatch.repeatMode || "",
+        runTime: normalizedPatch.runTime || "",
+        runDays: normalizedPatch.runDays || "",
+        runDate: normalizedPatch.runDate || "",
+        timezone: normalizedPatch.timezone || "Asia/Shanghai",
+      })
+    : null;
+  if (parsedSpec?.isPastOnce) {
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "一次性定时任务的执行时间必须晚于当前时间");
+  }
+
   assertWorkspaceNavigationAllowed(runtime);
 
   return runtime.enqueue(
-    async () => {
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
       try {
-        const page = await navigateFeaturePage(runtime, GEMINI_FEATURE_URLS.scheduled, { signal });
+        const page = await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.scheduled, { signal });
+        await waitForScheduledTabReady(page, 10_000, { expectRows: true });
+
+        const envKind = await page.evaluate(() => ({
+          hasBridge: typeof globalThis.__geminiScheduledBridge?.update === "function",
+          hasOfficialTab: Boolean(document.querySelector("scheduled-tasks-tab")),
+        }));
+
+        if (envKind.hasOfficialTab && !envKind.hasBridge) {
+          const selected = await selectOfficialScheduledRow(page, taskId, { titleHint });
+          if (!selected) {
+            throw createWorkspaceError(404, "NOT_FOUND", "未找到指定的定时任务");
+          }
+          const resolvedId = selected.uuid || taskId;
+
+          // 1. Handle field edits inside <scheduled-tasks-side-pane>
+          if (normalizedPatch.title || normalizedPatch.prompt || parsedSpec) {
+            if (normalizedPatch.title) {
+              const titleInput = page.locator('scheduled-tasks-side-pane input[data-test-id="pane-title-input"]').first();
+              if ((await titleInput.count().catch(() => 0)) > 0) {
+                await titleInput.fill(normalizedPatch.title, { timeout: 4000 });
+              }
+            }
+            if (normalizedPatch.prompt) {
+              const editor = page.locator('scheduled-tasks-side-pane .ql-editor[contenteditable="true"]').first();
+              if ((await editor.count().catch(() => 0)) === 0) {
+                throw createWorkspaceError(503, "UPSTREAM_BUSY", "未找到定时任务提示词输入框");
+              }
+              await editor.click({ timeout: 4000 });
+              await page.keyboard?.press?.("Control+A").catch(() => {});
+              await page.keyboard?.press?.("Backspace").catch(() => {});
+              await editor.fill(normalizedPatch.prompt).catch(async () => {
+                await page.keyboard?.insertText?.(normalizedPatch.prompt);
+              });
+              await new Promise((r) => setTimeout(r, 250));
+            }
+            if (parsedSpec) {
+              await applyOfficialSidePaneScheduleControls(page, parsedSpec);
+            }
+            const saveBtn = page.locator('scheduled-tasks-side-pane button[aria-label="Save changes"]').first();
+            if ((await saveBtn.count().catch(() => 0)) > 0 && !(await saveBtn.isDisabled().catch(() => true))) {
+              await saveBtn.click({ timeout: 5000 });
+              await new Promise((r) => setTimeout(r, 1800));
+            }
+          }
+
+          // 2. Handle Pause / Resume via official <gem-menu class="schedules-overflow-menu">
+          if (typeof normalizedPatch.enabled === "boolean") {
+            const currentlyEnabled = !selected.paused;
+            if (currentlyEnabled !== normalizedPatch.enabled) {
+              const menuTrigger = page.locator("scheduled-tasks-side-pane button.overflow-menu-button").first();
+              if ((await menuTrigger.count().catch(() => 0)) === 0) {
+                await selectOfficialScheduledRow(page, resolvedId, {
+                  titleHint: normalizedPatch.title || selected.title,
+                });
+              }
+              await page.locator("scheduled-tasks-side-pane button.overflow-menu-button").first().click({ timeout: 4000 });
+              await new Promise((r) => setTimeout(r, 380));
+              const wantVal = normalizedPatch.enabled ? "resume" : "pause";
+              const itemLoc = page
+                .locator(
+                  `gem-menu.schedules-overflow-menu gem-menu-item[value="${wantVal}"], gem-menu.schedules-overflow-menu gem-menu-item:has-text("${normalizedPatch.enabled ? "Resume" : "Pause"}")`
+                )
+                .first();
+              if ((await itemLoc.count().catch(() => 0)) === 0) {
+                await page.keyboard?.press?.("Escape").catch(() => {});
+                throw createWorkspaceError(503, "UPSTREAM_BUSY", "未找到任务启停菜单项");
+              }
+              await itemLoc.click({ timeout: 4000 });
+
+              // Poll up to 6s for official row to move to Active / Paused section!
+              let verified = false;
+              const deadline = Date.now() + 6000;
+              while (Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 400));
+                const rowsNow = await readScheduledTasksFromPage(page);
+                const hit = rowsNow.find((r) => r.id === resolvedId);
+                if (hit && hit.enabled === normalizedPatch.enabled) {
+                  verified = true;
+                  break;
+                }
+              }
+              if (!verified) {
+                throw createWorkspaceError(503, "UPSTREAM_BUSY", "定时任务启停状态未生效，请重试");
+              }
+            }
+          }
+
+          const latestRows = await readScheduledTasksFromPage(page);
+          const fresh = latestRows.find((r) => r.id === resolvedId);
+          const effectiveEnabled =
+            typeof normalizedPatch.enabled === "boolean"
+              ? normalizedPatch.enabled
+              : fresh
+                ? fresh.enabled
+                : !selected.paused;
+          const task = normalizeScheduledTaskDto({
+            id: resolvedId,
+            title: normalizedPatch.title || fresh?.title || selected.title,
+            prompt: normalizedPatch.prompt || "",
+            schedule: parsedSpec?.displaySchedule || normalizedPatch.schedule || fresh?.schedule || "",
+            cadence: parsedSpec?.displaySchedule || normalizedPatch.cadence || fresh?.cadence || "",
+            subtitle: fresh?.subtitle || selected.subtitle,
+            ...(parsedSpec
+              ? {
+                  repeatMode: parsedSpec.repeatMode,
+                  runTime: parsedSpec.runTime,
+                  runDays: parsedSpec.runDays,
+                  runDate: parsedSpec.runDate,
+                  timezone: parsedSpec.timezone,
+                  autoDispatchAt: effectiveEnabled && parsedSpec.needsExactMinuteDispatch ? parsedSpec.nextAutoDispatchAt : null,
+                  nextRunAt: parsedSpec.nextAutoDispatchAt ? new Date(parsedSpec.nextAutoDispatchAt).toISOString() : null,
+                }
+              : {}),
+            enabled: effectiveEnabled,
+            status: effectiveEnabled ? "active" : "paused",
+            cid: fresh?.cid || extractCidFromHref(selected.href),
+            updatedAt: new Date().toISOString(),
+          });
+          return {
+            ok: true,
+            slotId: String(activeRt.slotId || runtime.slotId || ""),
+            userId: String(userId || ""),
+            task,
+          };
+        }
+
+        // Legacy & mock-bridge path
         const result = await page.evaluate(
           ({ id: targetId, patch: updatePatch }) => {
             if (typeof globalThis.__geminiScheduledBridge?.update === "function") {
@@ -3306,7 +4445,7 @@ export async function updateScheduledTask(runtime, { userId = "", id, patch = {}
         const task = normalizeScheduledTaskDto({ id: taskId, ...(result.task || {}) });
         return {
           ok: true,
-          slotId: String(runtime.slotId || ""),
+          slotId: String(activeRt.slotId || runtime.slotId || ""),
           userId: String(userId || ""),
           task,
         };
@@ -3318,7 +4457,15 @@ export async function updateScheduledTask(runtime, { userId = "", id, patch = {}
   );
 }
 
-export async function deleteScheduledTask(runtime, { userId = "", id, signal = null } = {}) {
+/**
+ * Triggers official Gemini's real "Run now" (value="run-now") for an owned scheduled task
+ * and returns the newly opened/delivered conversation cid so the caller can bind it
+ * EXCLUSIVELY to the task's owner userId!
+ */
+export async function runScheduledTaskNow(
+  runtime,
+  { userId = "", id, titleHint = "", signal = null } = {}
+) {
   const taskId = String(id ?? "").trim();
   if (!taskId) {
     throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少定时任务标识");
@@ -3326,9 +4473,192 @@ export async function deleteScheduledTask(runtime, { userId = "", id, signal = n
   assertWorkspaceNavigationAllowed(runtime);
 
   return runtime.enqueue(
-    async () => {
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
       try {
-        const page = await navigateFeaturePage(runtime, GEMINI_FEATURE_URLS.scheduled, { signal });
+        const page = await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.scheduled, { signal });
+        await waitForScheduledTabReady(page, 10_000, { expectRows: true });
+
+        const envKind = await page.evaluate(() => ({
+          hasBridge: typeof globalThis.__geminiScheduledBridge?.runNow === "function",
+          hasOfficialTab: Boolean(document.querySelector("scheduled-tasks-tab")),
+        }));
+
+        if (envKind.hasBridge) {
+          const bridgeRes = await page.evaluate((tid) => globalThis.__geminiScheduledBridge.runNow(tid), taskId);
+          if (!bridgeRes || bridgeRes.ok === false) {
+            throw createWorkspaceError(bridgeRes?.status || 503, bridgeRes?.code || "UPSTREAM_BUSY", bridgeRes?.message || "立即执行定时任务失败");
+          }
+          const runCid = normalizeCid(bridgeRes.cid || extractCidFromHref(bridgeRes.href || ""));
+          return {
+            ok: true,
+            slotId: String(activeRt.slotId || runtime.slotId || ""),
+            userId: String(userId || ""),
+            id: taskId,
+            cid: runCid,
+            href: runCid ? `/app/${runCid}` : "",
+            triggeredAt: new Date().toISOString(),
+          };
+        }
+
+        if (!envKind.hasOfficialTab) {
+          throw createWorkspaceError(503, "UPSTREAM_BUSY", "上游定时任务页面未就绪");
+        }
+
+        const topBefore = await page
+          .evaluate(() =>
+            Array.from(document.querySelectorAll('conversations-list a[href*="/app/"]'))
+              .slice(0, 8)
+              .map((a) => String(a.getAttribute("href") || "").trim())
+              .filter(Boolean)
+          )
+          .catch(() => []);
+        const topBeforeSet = new Set(topBefore);
+
+        const selected = await selectOfficialScheduledRow(page, taskId, { titleHint });
+        if (!selected) {
+          throw createWorkspaceError(404, "NOT_FOUND", "未找到指定的定时任务");
+        }
+        const prevRowCid = extractCidFromHref(selected.href);
+
+        await page.locator("scheduled-tasks-side-pane button.overflow-menu-button").first().click({ timeout: 4000 });
+        await new Promise((r) => setTimeout(r, 380));
+        const runItem = page
+          .locator(
+            'gem-menu.schedules-overflow-menu gem-menu-item[value="run-now"], gem-menu.schedules-overflow-menu gem-menu-item:has-text("Run now"), gem-menu.schedules-overflow-menu gem-menu-item:has-text("立即运行")'
+          )
+          .first();
+        if ((await runItem.count().catch(() => 0)) === 0) {
+          await page.keyboard?.press?.("Escape").catch(() => {});
+          throw createWorkspaceError(503, "UPSTREAM_BUSY", "未找到立即执行菜单项");
+        }
+        await runItem.click({ timeout: 4000 });
+
+        // Official Gemini navigates straight to /app/<runCid> when run-now executes!
+        let runCid = "";
+        const deadline = Date.now() + 16_000;
+        while (Date.now() < deadline && !signal?.aborted) {
+          await new Promise((r) => setTimeout(r, 400));
+          const curUrl = typeof page.url === "function" ? String(page.url() || "") : "";
+          const urlCid = extractCidFromHref(curUrl);
+          if (urlCid) {
+            runCid = urlCid;
+            break;
+          }
+          const probe = await page
+            .evaluate((prevHrefs) => {
+              const prev = new Set(prevHrefs);
+              const top = Array.from(document.querySelectorAll('conversations-list a[href*="/app/"]'))
+                .slice(0, 5)
+                .map((a) => String(a.getAttribute("href") || "").trim())
+                .filter(Boolean);
+              const added = top.find((h) => !prev.has(h)) || "";
+              return { added };
+            }, Array.from(topBeforeSet))
+            .catch(() => ({ added: "" }));
+          if (probe.added) {
+            const addedCid = extractCidFromHref(probe.added);
+            if (addedCid) {
+              runCid = addedCid;
+              break;
+            }
+          }
+        }
+
+        if (!runCid && prevRowCid) {
+          runCid = prevRowCid;
+        }
+        if (!runCid) {
+          throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "已触发定时任务，但尚未捕获到新对话编号，请稍后刷新查看");
+        }
+
+        return {
+          ok: true,
+          slotId: String(activeRt.slotId || runtime.slotId || ""),
+          userId: String(userId || ""),
+          id: selected.uuid || taskId,
+          cid: runCid,
+          href: `/app/${runCid}`,
+          triggeredAt: new Date().toISOString(),
+        };
+      } catch (err) {
+        throw classifyWorkspaceError(err, "立即执行定时任务失败，请重试");
+      }
+    },
+    { signal, mutatesPage: true }
+  );
+}
+
+export async function deleteScheduledTask(runtime, { userId = "", id, titleHint = "", signal = null } = {}) {
+  const taskId = String(id ?? "").trim();
+  if (!taskId) {
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少定时任务标识");
+  }
+  assertWorkspaceNavigationAllowed(runtime);
+
+  return runtime.enqueue(
+    async (execRuntime = runtime) => {
+      const activeRt = execRuntime || runtime;
+      try {
+        const page = await navigateFeaturePage(activeRt, GEMINI_FEATURE_URLS.scheduled, { signal });
+        await waitForScheduledTabReady(page, 10_000, { expectRows: true });
+
+        const envKind = await page.evaluate(() => ({
+          hasBridge: typeof globalThis.__geminiScheduledBridge?.remove === "function",
+          hasOfficialTab: Boolean(document.querySelector("scheduled-tasks-tab")),
+        }));
+
+        if (envKind.hasOfficialTab && !envKind.hasBridge) {
+          const selected = await selectOfficialScheduledRow(page, taskId, { titleHint });
+          if (!selected) {
+            throw createWorkspaceError(404, "NOT_FOUND", "未找到指定的定时任务");
+          }
+          const resolvedId = selected.uuid || taskId;
+          await page.locator("scheduled-tasks-side-pane button.overflow-menu-button").first().click({ timeout: 4000 });
+          await new Promise((r) => setTimeout(r, 380));
+          const delItem = page
+            .locator(
+              'gem-menu.schedules-overflow-menu gem-menu-item[value="delete"], gem-menu.schedules-overflow-menu gem-menu-item:has-text("Delete"), gem-menu.schedules-overflow-menu gem-menu-item:has-text("删除")'
+            )
+            .first();
+          if ((await delItem.count().catch(() => 0)) === 0) {
+            await page.keyboard?.press?.("Escape").catch(() => {});
+            throw createWorkspaceError(503, "UPSTREAM_BUSY", "未找到任务删除菜单项");
+          }
+          await delItem.click({ timeout: 4000 });
+          await new Promise((r) => setTimeout(r, 450));
+
+          // Click confirm dialog button if Google presents one (2026 Luminous deletes immediately without dialog)
+          const confirmBtn = page
+            .locator('.cdk-overlay-container [role="dialog"] button:has-text("Delete"), .cdk-overlay-container [role="dialog"] button:has-text("删除"), mat-dialog-container button:has-text("Delete")')
+            .first();
+          if ((await confirmBtn.count().catch(() => 0)) > 0) {
+            await confirmBtn.click({ timeout: 3000 }).catch(() => {});
+          }
+
+          let vanished = false;
+          const deadline = Date.now() + 6000;
+          while (Date.now() < deadline) {
+            const rowsNow = await readScheduledTasksFromPage(page);
+            if (!rowsNow.some((r) => r.id === resolvedId)) {
+              vanished = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 350));
+          }
+          if (!vanished) {
+            throw createWorkspaceError(503, "UPSTREAM_BUSY", "删除定时任务未生效，请重试");
+          }
+          return {
+            ok: true,
+            slotId: String(activeRt.slotId || runtime.slotId || ""),
+            userId: String(userId || ""),
+            id: resolvedId,
+            deleted: true,
+          };
+        }
+
+        // Legacy & mock-bridge path
         const result = await page.evaluate((targetId) => {
           if (typeof globalThis.__geminiScheduledBridge?.remove === "function") {
             return globalThis.__geminiScheduledBridge.remove(targetId);
@@ -3365,7 +4695,7 @@ export async function deleteScheduledTask(runtime, { userId = "", id, signal = n
 
         return {
           ok: true,
-          slotId: String(runtime.slotId || ""),
+          slotId: String(activeRt.slotId || runtime.slotId || ""),
           userId: String(userId || ""),
           id: taskId,
           deleted: true,

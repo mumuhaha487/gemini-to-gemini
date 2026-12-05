@@ -51,9 +51,13 @@ import {
   getImagesStudio,
   generateStudioImage,
   listScheduledTasks,
+  getScheduledTaskDetail,
   createScheduledTask,
   updateScheduledTask,
+  runScheduledTaskNow,
   deleteScheduledTask,
+  normalizeScheduledStatusFilter,
+  computeNextAutoDispatchAt,
   getDailyBrief,
   refreshDailyBrief,
   listGems,
@@ -771,8 +775,10 @@ export function createWorkspaceRouter({
     getImagesStudio: workspaceFeaturesMod?.getImagesStudio || getImagesStudio,
     generateStudioImage: workspaceFeaturesMod?.generateStudioImage || generateStudioImage,
     listScheduledTasks: workspaceFeaturesMod?.listScheduledTasks || listScheduledTasks,
+    getScheduledTaskDetail: workspaceFeaturesMod?.getScheduledTaskDetail || getScheduledTaskDetail,
     createScheduledTask: workspaceFeaturesMod?.createScheduledTask || createScheduledTask,
     updateScheduledTask: workspaceFeaturesMod?.updateScheduledTask || updateScheduledTask,
+    runScheduledTaskNow: workspaceFeaturesMod?.runScheduledTaskNow || runScheduledTaskNow,
     deleteScheduledTask: workspaceFeaturesMod?.deleteScheduledTask || deleteScheduledTask,
     getDailyBrief: workspaceFeaturesMod?.getDailyBrief || getDailyBrief,
     refreshDailyBrief: workspaceFeaturesMod?.refreshDailyBrief || refreshDailyBrief,
@@ -804,6 +810,48 @@ export function createWorkspaceRouter({
     typeof slotPool.getSlotContext === "function"
       ? slotPool.getSlotContext(sid)
       : slotPool.getSlotRuntime(sid, { allowDuringLogin: true });
+
+  const registerScheduledChipsFromTurns = (slotId, userId, cid, turns) => {
+    if (!slotId || !userId || !Array.isArray(turns) || typeof slotPool.registerScheduledTaskOwner !== "function") {
+      return;
+    }
+    const cleanCid = normalizeCid(cid);
+    for (const turn of turns) {
+      const cards = Array.isArray(turn?.interactiveCards) ? turn.interactiveCards : [];
+      for (const card of cards) {
+        if (!card || card.kind !== "scheduled_task") continue;
+        const tid = String(card.scheduledTaskId || "").trim();
+        if (!tid) continue;
+        const subText = String(card.subtitle || card.schedule || "").trim();
+        const statusText = String(card.statusText || subText).trim();
+        slotPool.registerScheduledTaskOwner(tid, {
+          slotId,
+          userId,
+          title: String(card.title || card.text || "").trim(),
+          scheduleText: subText,
+          status: /paused|已暂停/i.test(statusText) ? "paused" : "active",
+          threadCid: cleanCid,
+          lastRunCid: cleanCid,
+          ...(cleanCid ? { runEntry: { cid: cleanCid, source: "chat_created" } } : {}),
+        });
+      }
+    }
+  };
+
+  const assertOwnedScheduledTask = (ctx, rawId) => {
+    const tid = String(rawId ?? "").trim();
+    if (!tid) {
+      throw createSlotError(400, "UNSUPPORTED_FILE", "缺少定时任务标识");
+    }
+    if (slotPool.strictCidIsolation === false || typeof slotPool.getScheduledTaskOwner !== "function") {
+      return { taskId: tid, userId: ctx.userId, slotId: ctx.slotId, title: "", threadCid: "", status: "active" };
+    }
+    const owner = slotPool.getScheduledTaskOwner(tid, ctx.slotId);
+    if (!owner || owner.userId !== ctx.userId) {
+      throw createSlotError(403, "FORBIDDEN", "当前账号无权操作该定时任务");
+    }
+    return owner;
+  };
 
   // Auto-instantiate lock-free M01 media & upload relays when not explicitly supplied (unless disabled with false)
   const resolvedMediaRelay =
@@ -1271,6 +1319,9 @@ export function createWorkspaceRouter({
         items: filteredItems,
         ...(result?.pinnedItems !== undefined ? { pinnedItems: filteredPinned } : {}),
         ...(enforceCidFilter ? { ownedCids } : {}),
+        ...(typeof slotPool.countUserUnreadScheduledRuns === "function"
+          ? { unreadScheduledCount: slotPool.countUserUnreadScheduledRuns(userId, slotId) }
+          : {}),
         resolvedJobs,
       });
     } catch (err) {
@@ -1288,6 +1339,9 @@ export function createWorkspaceRouter({
         allowInternalSharedRead: true,
       });
       const cacheOwnerUserId = isSharedRead ? sharedOwnerUserId || userId : userId;
+      if (!isSharedRead && typeof slotPool.markScheduledTaskReadByCid === "function") {
+        slotPool.markScheduledTaskReadByCid(cid, { slotId, userId });
+      }
       const force = req.query?.force === "1" || req.query?.force === "true";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
       const activeJob = Array.from(streamJobs.values()).find(
@@ -1374,6 +1428,9 @@ export function createWorkspaceRouter({
                   bgConvRefreshBySlot.delete(slotId);
                 });
             }
+            if (!isSharedRead && Array.isArray(cachedConv.turns)) {
+              registerScheduledChipsFromTurns(slotId, userId, cid, cachedConv.turns);
+            }
             res.json({
               ok: true,
               ...cachedConv,
@@ -1433,6 +1490,9 @@ export function createWorkspaceRouter({
           mode: result.mode || "",
           mediaUrlMap: mediaUrls,
         });
+      }
+      if (!isSharedRead && Array.isArray(result?.turns)) {
+        registerScheduledChipsFromTurns(slotId, userId, cid, result.turns);
       }
       let effectiveActiveJob = activeJob;
       if (!effectiveActiveJob && !isSharedRead && result?.isUpstreamGenerating && !result?.isTemporary) {
@@ -1781,6 +1841,9 @@ export function createWorkspaceRouter({
           userId: ctx.userId,
           isTemp: isTemporary,
         });
+      }
+      if (!isTemporary && finalCid && result?.turn) {
+        registerScheduledChipsFromTurns(ctx.slotId, ctx.userId, finalCid, [result.turn]);
       }
       invalidateSlotListSwr(ctx.slotId);
       const hasTurnContent = Boolean(
@@ -2904,18 +2967,134 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 3. Scheduled Tasks CRUD ("定时任务")
+  // 3. Scheduled Tasks CRUD ("定时任务") — strictly isolated per user on shared Google slots!
+  geminiSubRouter.get("/scheduled/unread-count", (req, res) => {
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const unreadCount =
+        typeof slotPool.countUserUnreadScheduledRuns === "function"
+          ? slotPool.countUserUnreadScheduledRuns(ctx.userId, ctx.slotId)
+          : 0;
+      res.json({ ok: true, slotId: ctx.slotId, userId: ctx.userId, unreadCount });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
   geminiSubRouter.get("/scheduled", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
-      const status = String(req.query?.status ?? "all").trim() || "all";
+      const status = normalizeScheduledStatusFilter(String(req.query?.status ?? "all").trim() || "all");
+      const forceReload = req.query?.refresh === "1" || req.query?.force === "1";
+      const enforceIsolation =
+        slotPool.strictCidIsolation !== false && typeof slotPool.reconcileUpstreamScheduledTasks === "function";
+
+      const expectRows =
+        enforceIsolation &&
+        typeof slotPool.listUserScheduledTaskRecords === "function" &&
+        slotPool.listUserScheduledTaskRecords(ctx.userId, ctx.slotId).length > 0;
       const result = await featureApi.listScheduledTasks(ctx.runtime, {
         userId: ctx.userId,
-        status,
+        status: enforceIsolation ? "all" : status,
+        forceReload,
+        ...(expectRows ? { expectRows: true } : {}),
         signal: tracker.signal,
       });
-      res.json({ ok: true, ...result });
+
+      if (!enforceIsolation) {
+        res.json({ ok: true, ...result });
+        return;
+      }
+
+      const rawItems = Array.isArray(result?.items) ? result.items : [];
+      const { visibleTasks, unreadCount, newlyDelivered } = slotPool.reconcileUpstreamScheduledTasks(
+        ctx.slotId,
+        rawItems,
+        { currentUserId: ctx.userId }
+      );
+      if (newlyDelivered > 0) {
+        invalidateSlotListSwr(ctx.slotId);
+      }
+
+      const counts = {
+        all: visibleTasks.length,
+        active: visibleTasks.filter((t) => t.enabled !== false && t.status !== "paused").length,
+        paused: visibleTasks.filter((t) => t.enabled === false || t.status === "paused").length,
+      };
+      const items =
+        status === "all"
+          ? visibleTasks
+          : visibleTasks.filter((t) =>
+              status === "paused"
+                ? t.enabled === false || t.status === "paused"
+                : t.enabled !== false && t.status !== "paused"
+            );
+
+      res.json({
+        ok: true,
+        slotId: ctx.slotId,
+        userId: ctx.userId,
+        status,
+        counts,
+        unreadCount,
+        items,
+        total: items.length,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.get("/scheduled/:id", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const owner = assertOwnedScheduledTask(ctx, req.params.id);
+      const result = await featureApi.getScheduledTaskDetail(ctx.runtime, {
+        userId: ctx.userId,
+        id: owner.taskId,
+        titleHint: owner.title || "",
+        signal: tracker.signal,
+      });
+      const detail = result?.task || null;
+      if (detail?.id && typeof slotPool.registerScheduledTaskOwner === "function") {
+        const saved = slotPool.registerScheduledTaskOwner(detail.id, {
+          slotId: ctx.slotId,
+          userId: ctx.userId,
+          title: detail.title || owner.title,
+          prompt: detail.prompt && detail.prompt !== detail.title ? detail.prompt : owner.prompt || detail.prompt,
+          scheduleText: owner.scheduleText || detail.schedule,
+          repeatMode: owner.repeatMode || detail.repeatMode,
+          runTime: owner.runTime || detail.runTime,
+          runDays: owner.runDays?.length ? owner.runDays : detail.runDays,
+          runDate: owner.runDate || detail.runDate,
+          status: detail.enabled === false || detail.status === "paused" ? "paused" : "active",
+          threadCid: detail.cid || owner.threadCid,
+          lastRunSubtitle: detail.subtitle || owner.lastRunSubtitle,
+        });
+        if (saved) {
+          detail.schedule = saved.scheduleText || detail.schedule;
+          detail.cadence = saved.scheduleText || detail.cadence;
+          if (saved.repeatMode) detail.repeatMode = saved.repeatMode;
+          if (saved.runTime) detail.runTime = saved.runTime;
+          if (saved.runDays?.length) detail.runDays = saved.runDays;
+          if (saved.runDate) detail.runDate = saved.runDate;
+          if (saved.autoDispatchAt) {
+            detail.autoDispatchAt = saved.autoDispatchAt;
+            detail.exactMinute = true;
+            detail.nextRunAt = new Date(saved.autoDispatchAt).toISOString();
+          }
+          detail.cid = saved.lastRunCid || detail.cid || saved.threadCid || "";
+          detail.lastRunCid = detail.cid;
+          detail.hasUnreadRun = Boolean(saved.hasUnreadRun);
+          detail.runHistory = saved.runHistory || [];
+          detail.ownerUserId = saved.userId;
+        }
+      }
+      res.json({ ok: true, slotId: ctx.slotId, userId: ctx.userId, task: detail });
     } catch (err) {
       sendWorkspaceError(req, res, err);
     } finally {
@@ -2933,7 +3112,39 @@ export function createWorkspaceRouter({
         userId: ctx.userId,
         signal: tracker.signal,
       });
-      res.json({ ok: true, ...result });
+      const task = result?.task || null;
+      if (task?.id && typeof slotPool.registerScheduledTaskOwner === "function") {
+        const isPaused = task.enabled === false || task.status === "paused";
+        const saved = slotPool.registerScheduledTaskOwner(task.id, {
+          slotId: ctx.slotId,
+          userId: ctx.userId,
+          title: task.title || body.title || "",
+          prompt: task.prompt || body.prompt || "",
+          scheduleText: task.schedule || task.cadence || body.schedule || "",
+          repeatMode: task.repeatMode || body.repeatMode || "",
+          runTime: task.runTime || body.runTime || "",
+          runDays: task.runDays || body.runDays || [],
+          runDate: task.runDate || body.runDate || "",
+          timezone: task.timezone || body.timezone || "Asia/Shanghai",
+          status: isPaused ? "paused" : "active",
+          threadCid: task.cid || "",
+          lastRunCid: task.cid || "",
+          lastRunSubtitle: task.subtitle || "",
+          hasUnreadRun: false,
+          autoDispatchAt: isPaused ? null : task.autoDispatchAt ?? null,
+        });
+        if (saved) {
+          task.ownerUserId = saved.userId;
+          task.hasUnreadRun = false;
+          task.runHistory = saved.runHistory || [];
+          if (saved.autoDispatchAt) {
+            task.autoDispatchAt = saved.autoDispatchAt;
+            task.exactMinute = true;
+            task.nextRunAt = new Date(saved.autoDispatchAt).toISOString();
+          }
+        }
+      }
+      res.json({ ok: true, ...result, ...(task ? { task } : {}) });
     } catch (err) {
       sendWorkspaceError(req, res, err);
     } finally {
@@ -2945,13 +3156,78 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      const owner = assertOwnedScheduledTask(ctx, req.params.id);
+      const patch = req.body && typeof req.body === "object" ? req.body : {};
       const result = await featureApi.updateScheduledTask(ctx.runtime, {
         userId: ctx.userId,
-        id: req.params.id,
-        patch: req.body && typeof req.body === "object" ? req.body : {},
+        id: owner.taskId,
+        titleHint: owner.title || "",
+        patch,
         signal: tracker.signal,
       });
-      res.json({ ok: true, ...result });
+      const task = result?.task || null;
+      if (task && typeof slotPool.registerScheduledTaskOwner === "function") {
+        const nextStatus =
+          task.enabled === false || task.status === "paused"
+            ? "paused"
+            : task.enabled === true || task.status === "active"
+              ? "active"
+              : owner.status || "active";
+        const scheduleChanged =
+          patch.schedule !== undefined ||
+          patch.cadence !== undefined ||
+          patch.repeatMode !== undefined ||
+          patch.runTime !== undefined ||
+          patch.runDays !== undefined ||
+          patch.runDate !== undefined;
+        let nextAutoDispatchAt = undefined;
+        if (nextStatus === "paused") {
+          nextAutoDispatchAt = null;
+        } else if (task.autoDispatchAt !== undefined) {
+          nextAutoDispatchAt = task.autoDispatchAt;
+        } else if (scheduleChanged) {
+          nextAutoDispatchAt = null;
+        } else if (owner.status === "paused" && nextStatus === "active" && owner.runTime) {
+          const minutePart = Number(String(owner.runTime).split(":")[1] || 0);
+          if ((Number.isFinite(minutePart) && minutePart > 0) || owner.repeatMode === "once") {
+            nextAutoDispatchAt = computeNextAutoDispatchAt(owner, Date.now());
+          }
+        }
+        const saved = slotPool.registerScheduledTaskOwner(owner.taskId, {
+          slotId: ctx.slotId,
+          userId: ctx.userId,
+          title: patch.title !== undefined ? task.title || patch.title : undefined,
+          prompt: patch.prompt !== undefined ? task.prompt || patch.prompt : undefined,
+          scheduleText: scheduleChanged ? task.schedule || patch.schedule || "" : undefined,
+          repeatMode: scheduleChanged ? task.repeatMode || patch.repeatMode || "" : undefined,
+          runTime: scheduleChanged ? task.runTime || patch.runTime || "" : undefined,
+          runDays: scheduleChanged ? task.runDays || patch.runDays || [] : undefined,
+          runDate: scheduleChanged ? task.runDate || patch.runDate || "" : undefined,
+          timezone: patch.timezone !== undefined ? task.timezone || patch.timezone : undefined,
+          status: nextStatus,
+          ...(nextAutoDispatchAt !== undefined ? { autoDispatchAt: nextAutoDispatchAt } : {}),
+        });
+        if (saved) {
+          task.ownerUserId = saved.userId;
+          task.prompt = saved.prompt || task.prompt;
+          task.schedule = saved.scheduleText || task.schedule;
+          task.cadence = saved.scheduleText || task.cadence;
+          if (saved.repeatMode) task.repeatMode = saved.repeatMode;
+          if (saved.runTime) task.runTime = saved.runTime;
+          if (saved.runDays?.length) task.runDays = saved.runDays;
+          if (saved.runDate) task.runDate = saved.runDate;
+          task.cid = saved.lastRunCid || task.cid || saved.threadCid || "";
+          task.lastRunCid = task.cid;
+          task.hasUnreadRun = Boolean(saved.hasUnreadRun);
+          task.runHistory = saved.runHistory || [];
+          task.autoDispatchAt = saved.autoDispatchAt ?? null;
+          task.exactMinute = Boolean(saved.autoDispatchAt);
+          if (saved.autoDispatchAt) {
+            task.nextRunAt = new Date(saved.autoDispatchAt).toISOString();
+          }
+        }
+      }
+      res.json({ ok: true, ...result, ...(task ? { task } : {}) });
     } catch (err) {
       sendWorkspaceError(req, res, err);
     } finally {
@@ -2959,15 +3235,117 @@ export function createWorkspaceRouter({
     }
   });
 
+  geminiSubRouter.post("/scheduled/:id/run", async (req, res) => {
+    const tracker = createRequestAbortTracker(req, res);
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const owner = assertOwnedScheduledTask(ctx, req.params.id);
+      const runRes = await featureApi.runScheduledTaskNow(ctx.runtime, {
+        userId: ctx.userId,
+        id: owner.taskId,
+        titleHint: owner.title || "",
+        signal: tracker.signal,
+      });
+      const runCid = normalizeCid(runRes?.cid || "");
+      const runId = String(runRes?.id || owner.taskId).trim();
+      const triggeredMs = Date.now();
+      const triggeredAt = runRes?.triggeredAt || new Date(triggeredMs).toISOString();
+
+      let watchReqId = "";
+      if (runCid) {
+        if (typeof slotPool.registerConversationOwner === "function") {
+          slotPool.registerConversationOwner(runCid, {
+            slotId: ctx.slotId,
+            userId: ctx.userId,
+            isTemp: false,
+          });
+        }
+        if (slotPool.localTextCache?.enabled) {
+          try {
+            slotPool.localTextCache.invalidateConversationText?.(ctx.slotId, runCid);
+            const curList = slotPool.localTextCache.getConversationList(ctx.slotId) || { items: [], pinnedItems: [] };
+            const rest = (curList.items || []).filter((it) => normalizeCid(it?.cid || it?.id) !== runCid);
+            rest.unshift({
+              cid: runCid,
+              id: runCid,
+              title: owner.title || "定时任务结果",
+              pinned: false,
+              isGenerating: true,
+              updatedAt: triggeredMs,
+              url: `https://gemini.google.com/app/${runCid}`,
+              isTemp: false,
+            });
+            slotPool.localTextCache.saveConversationList(ctx.slotId, {
+              items: rest,
+              pinnedItems: curList.pinnedItems || [],
+            });
+          } catch {}
+        }
+        invalidateSlotListSwr(ctx.slotId);
+        watchReqId = startResumedTaskWatchJob({
+          userId: ctx.userId,
+          slotId: ctx.slotId,
+          cid: runCid,
+          runtime: ctx.runtime,
+        });
+      }
+
+      if (typeof slotPool.registerScheduledTaskOwner === "function") {
+        slotPool.registerScheduledTaskOwner(runId, {
+          slotId: ctx.slotId,
+          userId: ctx.userId,
+          threadCid: owner.threadCid || runCid,
+          lastRunCid: runCid || owner.lastRunCid,
+          lastRunAt: triggeredMs,
+          hasUnreadRun: false,
+          ...(runCid ? { runEntry: { cid: runCid, triggeredAt, source: "manual_run" } } : {}),
+        });
+      }
+
+      res.json({
+        ok: true,
+        slotId: ctx.slotId,
+        userId: ctx.userId,
+        id: runId,
+        cid: runCid,
+        href: runRes?.href || (runCid ? `/app/${runCid}` : ""),
+        requestId: watchReqId,
+        triggeredAt,
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    } finally {
+      tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.post("/scheduled/:id/read", (req, res) => {
+    try {
+      const ctx = resolveIsolatedSlotContext(req);
+      const owner = assertOwnedScheduledTask(ctx, req.params.id);
+      slotPool.markScheduledTaskRunRead?.(owner.taskId, { slotId: ctx.slotId, userId: ctx.userId });
+      const unreadCount =
+        typeof slotPool.countUserUnreadScheduledRuns === "function"
+          ? slotPool.countUserUnreadScheduledRuns(ctx.userId, ctx.slotId)
+          : 0;
+      res.json({ ok: true, id: owner.taskId, unreadCount });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
   geminiSubRouter.delete("/scheduled/:id", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      const owner = assertOwnedScheduledTask(ctx, req.params.id);
       const result = await featureApi.deleteScheduledTask(ctx.runtime, {
         userId: ctx.userId,
-        id: req.params.id,
+        id: owner.taskId,
+        titleHint: owner.title || "",
         signal: tracker.signal,
       });
+      slotPool.deleteScheduledTaskOwner?.(owner.taskId, ctx.slotId);
       res.json({ ok: true, ...result });
     } catch (err) {
       sendWorkspaceError(req, res, err);

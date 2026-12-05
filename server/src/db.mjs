@@ -73,6 +73,37 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_user_conversations_user_slot
     ON user_conversations(user_id, slot_id, updated_at DESC);
 
+  CREATE TABLE IF NOT EXISTS user_scheduled_tasks (
+    slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL DEFAULT '',
+    schedule_text TEXT NOT NULL DEFAULT '',
+    repeat_mode TEXT NOT NULL DEFAULT 'daily',
+    run_time TEXT NOT NULL DEFAULT '',
+    run_days TEXT NOT NULL DEFAULT '',
+    run_date TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    status TEXT NOT NULL DEFAULT 'active',
+    thread_cid TEXT NOT NULL DEFAULT '',
+    last_run_cid TEXT NOT NULL DEFAULT '',
+    last_run_subtitle TEXT NOT NULL DEFAULT '',
+    last_run_at INTEGER NULL,
+    has_unread_run INTEGER NOT NULL DEFAULT 0,
+    run_cids_json TEXT NOT NULL DEFAULT '[]',
+    auto_dispatch_at INTEGER NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (slot_id, task_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_scheduled_tasks_user_slot
+    ON user_scheduled_tasks(user_id, slot_id, updated_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_user_scheduled_tasks_dispatch
+    ON user_scheduled_tasks(slot_id, status, auto_dispatch_at);
+
   CREATE TABLE IF NOT EXISTS cluster_keys (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

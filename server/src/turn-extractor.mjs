@@ -1329,11 +1329,23 @@ function __createBrowserTurnExtractor() {
       const chipTitle = cleanTextNoIcons(cardEl.querySelector('[data-test-id="header-title"], .title'));
       const freq = cleanTextNoIcons(cardEl.querySelector('[data-test-id="frequency-badge"], .frequency-badge'));
       if (!chipTitle) return null;
+      let scheduledTaskId = "";
+      try {
+        const jslogEl = cardEl.querySelector("[jslog]") || cardEl;
+        const jslog = String(jslogEl.getAttribute("jslog") || "");
+        const bm = jslog.match(/BardVeMetadataKey:([A-Za-z0-9+/=_-]+)/);
+        if (bm && typeof atob === "function") {
+          const decoded = atob(bm[1].replace(/-/g, "+").replace(/_/g, "/"));
+          const um = decoded.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+          if (um) scheduledTaskId = um[0].toLowerCase();
+        }
+      } catch {}
       return {
         sourceTag: "remy-scheduled-task-chip",
         kind: "scheduled_task",
         status: "resolved",
         nonBlocking: true,
+        ...(scheduledTaskId ? { scheduledTaskId } : {}),
         title: chipTitle,
         body: freq,
         codeBlock: "",
@@ -4481,12 +4493,14 @@ function normalizeInteractiveCards(rawCards, turnSeed = "") {
       String(c.cardId || "").trim() ||
       `ic_${crypto.createHash("sha256").update(`${turnSeed}|${i}|${sig}`).digest("hex").slice(0, 16)}`;
     const iconUrl = extractSafeHttpUrl(String(c.iconUrl || ""));
+    const scheduledTaskId = String(c.scheduledTaskId || "").trim().slice(0, 80);
     out.push({
       cardId,
       sourceTag: String(c.sourceTag || "").trim().slice(0, 48),
       kind,
       status,
       nonBlocking,
+      ...(scheduledTaskId ? { scheduledTaskId } : {}),
       ...(c.dismissible ? { dismissible: true, dismissLabel: String(c.dismissLabel || "Close").trim().slice(0, 40) } : {}),
       ...(c.submitLabel ? { submitLabel: String(c.submitLabel).trim().slice(0, 40) } : {}),
       ...(c.selectedSummary ? { selectedSummary: String(c.selectedSummary).trim().slice(0, 400) } : {}),

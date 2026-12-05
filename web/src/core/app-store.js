@@ -324,6 +324,7 @@ export function createAppStore(options = {}) {
     user: initialUser,
     role: normalizeRole(initialUser),
     updateInfo: normalizeRole(initialUser) === "admin" && initial.updateInfo ? { ...initial.updateInfo } : null,
+    unreadScheduledCount: Math.max(0, Number(initial.unreadScheduledCount) || 0),
     slotStatus: initial.slotStatus ?? null,
     relay: initial.relay ?? { mode: "local-10808-stream", proxyReachable: null },
     themeMode: initialThemeMode,
@@ -499,6 +500,7 @@ export function createAppStore(options = {}) {
       patch.activeTurns = [];
       patch.cid = "";
       patch.updateInfo = null;
+      patch.unreadScheduledCount = 0;
     } else if (prevUserId && prevUserId !== nextUserId) {
       streamEpoch += 1;
       patch.activeStream = createIdleStream(streamEpoch);
@@ -506,6 +508,7 @@ export function createAppStore(options = {}) {
       patch.activeTurns = [];
       patch.cid = "";
       patch.updateInfo = null;
+      patch.unreadScheduledCount = 0;
     } else if (nextRole !== "admin") {
       patch.updateInfo = null;
     }
@@ -584,6 +587,13 @@ export function createAppStore(options = {}) {
     });
   }
 
+  function setUnreadScheduledCount(count) {
+    const next = Math.max(0, Math.floor(Number(count) || 0));
+    if (state.unreadScheduledCount !== next) {
+      commit({ unreadScheduledCount: next });
+    }
+  }
+
   function setRelayMeta(relay) {
     commit({ relay: relay && typeof relay === "object" ? { ...state.relay, ...relay } : state.relay });
   }
@@ -637,6 +647,7 @@ export function createAppStore(options = {}) {
       user: null,
       role: "guest",
       updateInfo: null,
+      unreadScheduledCount: 0,
       slotStatus: null,
       view: "chat",
       viewParams: {},
@@ -1149,6 +1160,7 @@ export function createAppStore(options = {}) {
     removeOwnedCid,
     setSlotStatus,
     setUpdateInfo,
+    setUnreadScheduledCount,
     setRelayMeta,
     clearSession,
     setThemeMode,

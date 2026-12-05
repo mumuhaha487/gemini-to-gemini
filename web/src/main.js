@@ -240,6 +240,7 @@ function createAppController() {
   // Workspace DOM refs
   let dom = null;
   let unsubscribeWorkspaceStore = null;
+  let scheduledUnreadPollTimer = null;
 
   // Chat streaming & conversation load state
   let activeChatStream = null; // { handle, requestId, cid, modelTurnIndex, prompt, lastPayload }
@@ -621,6 +622,10 @@ function createAppController() {
     try {
       sidebarCtrl?.destroy?.();
     } catch {}
+    if (scheduledUnreadPollTimer) {
+      clearInterval(scheduledUnreadPollTimer);
+      scheduledUnreadPollTimer = null;
+    }
     sidebarCtrl = null;
     turnRenderer = null;
     canvasDrawer = null;
@@ -2190,7 +2195,8 @@ function createAppController() {
       } else if (view === "images") {
         void secondaryViewsCtrl?.loadImagesStudio?.();
       } else if (view === "scheduled") {
-        void secondaryViewsCtrl?.loadScheduledTasks?.();
+        const hasUnread = Number(appStore.getState().unreadScheduledCount) > 0;
+        void secondaryViewsCtrl?.loadScheduledTasks?.({ force: hasUnread });
       } else if (view === "daily-brief") {
         void secondaryViewsCtrl?.loadDailyBrief?.();
       }
@@ -3510,6 +3516,30 @@ function createAppController() {
         autoLoad: false,
         onJumpToChat: (payload) => {
           const targetCid = typeof payload === "string" ? payload : payload?.cid;
+          void openConversation(targetCid).finally(() => {
+            if (Number(appStore.getState().unreadScheduledCount) > 0 && typeof api.getScheduledUnreadCount === "function") {
+              void api
+                .getScheduledUnreadCount()
+                .then((res) => {
+                  if (typeof res?.unreadCount === "number") {
+                    appStore.setUnreadScheduledCount?.(res.unreadCount);
+                  }
+                })
+                .catch(() => {});
+            }
+          });
+        },
+        onScheduledRunStarted: ({ cid, task }) => {
+          const targetCid = String(cid || "").trim();
+          if (!targetCid) return;
+          appStore.recordOwnedCid?.(targetCid);
+          upsertSidebarOptimisticItem({
+            cid: targetCid,
+            title: task?.title || "定时任务结果",
+            isGenerating: true,
+            moveToTop: true,
+          });
+          void sidebarCtrl?.loadConversations?.({ force: false });
           void openConversation(targetCid);
         },
         onSubmitToChat: (studioPayload) => handleStudioSubmitToChat(studioPayload),
@@ -3597,6 +3627,36 @@ function createAppController() {
           }
         }),
       ];
+      if (typeof api.getScheduledUnreadCount === "function") {
+        const pollScheduledUnread = () => {
+          if (!appStore.getState().user) return;
+          if (document.visibilityState === "hidden") return;
+          void api
+            .getScheduledUnreadCount()
+            .then((res) => {
+              if (!res || typeof res.unreadCount !== "number") return;
+              const prev = Number(appStore.getState().unreadScheduledCount) || 0;
+              const next = Math.max(0, Math.floor(res.unreadCount));
+              appStore.setUnreadScheduledCount?.(next);
+              if (next > prev) {
+                void sidebarCtrl?.loadConversations?.({ force: false });
+                if (appStore.getState().view === "scheduled") {
+                  void secondaryViewsCtrl?.loadScheduledTasks?.({ force: true, refresh: true });
+                }
+              }
+            })
+            .catch(() => {});
+        };
+        initTasks.push(
+          api.getScheduledUnreadCount().then((res) => {
+            if (typeof res?.unreadCount === "number") {
+              appStore.setUnreadScheduledCount?.(res.unreadCount);
+            }
+          }),
+        );
+        if (scheduledUnreadPollTimer) clearInterval(scheduledUnreadPollTimer);
+        scheduledUnreadPollTimer = setInterval(pollScheduledUnread, 25_000);
+      }
       if (appStore.getState().role === "admin" && typeof api.getAdminVersion === "function") {
         initTasks.push(
           api.getAdminVersion().then((vInfo) => {

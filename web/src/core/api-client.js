@@ -2103,14 +2103,27 @@ export function createApiClient({
     });
   };
 
-  const listScheduledTasks = ({ status = "" } = {}) =>
-    requestJson(`/api/gemini/scheduled${buildQuery({ status })}`);
+  const listScheduledTasks = ({ status = "", refresh = false } = {}) =>
+    requestJson(`/api/gemini/scheduled${buildQuery({ status, ...(refresh ? { refresh: "1" } : {}) })}`);
+  const getScheduledUnreadCount = () => requestJson("/api/gemini/scheduled/unread-count");
+  const getScheduledTaskDetail = (id) =>
+    requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}`);
   const createScheduledTask = (payload = {}) =>
     requestJson("/api/gemini/scheduled", { method: "POST", body: payload, context: "mutation" });
   const updateScheduledTask = (id, patch = {}) =>
     requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}`, {
       method: "PATCH",
       body: patch,
+      context: "mutation",
+    });
+  const runScheduledTaskNow = (id) =>
+    requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}/run`, {
+      method: "POST",
+      context: "mutation",
+    });
+  const markScheduledTaskRead = (id) =>
+    requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}/read`, {
+      method: "POST",
       context: "mutation",
     });
   const deleteScheduledTask = (id) =>
@@ -2432,8 +2445,12 @@ export function createApiClient({
     getImagesStudio,
     generateStudioImage,
     listScheduledTasks,
+    getScheduledUnreadCount,
+    getScheduledTaskDetail,
     createScheduledTask,
     updateScheduledTask,
+    runScheduledTaskNow,
+    markScheduledTaskRead,
     deleteScheduledTask,
     getDailyBrief,
     refreshDailyBrief,

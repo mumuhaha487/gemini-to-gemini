@@ -49,6 +49,13 @@ export const SIDEBAR_NAV_ITEMS = Object.freeze([
     adminOnly: false,
   }),
   Object.freeze({
+    key: "scheduled",
+    targetView: "scheduled",
+    label: UI_COPY.nav.scheduled,
+    icon: "scheduled",
+    adminOnly: false,
+  }),
+  Object.freeze({
     key: "notebooks",
     targetView: "notebooks",
     label: UI_COPY.nav.notebooks,
@@ -303,6 +310,7 @@ export function createSidebar(options = {}) {
       u,
       slot,
       updateSig,
+      Number(st.unreadScheduledCount) || 0,
       packList(st.pinnedConversations),
       packList(st.conversations),
     ].join("||");
@@ -566,6 +574,9 @@ export function createSidebar(options = {}) {
       if (Array.isArray(res?.ownedCids)) {
         store.syncOwnedCids?.(res.ownedCids);
       }
+      if (typeof res?.unreadScheduledCount === "number") {
+        store.setUnreadScheduledCount?.(res.unreadScheduledCount);
+      }
 
       const rawPinned = Array.isArray(res?.pinnedItems) ? [...res.pinnedItems] : [];
       const rawItems = Array.isArray(res?.items)
@@ -733,6 +744,9 @@ export function createSidebar(options = {}) {
 
       if (Array.isArray(res?.ownedCids)) {
         store.syncOwnedCids?.(res.ownedCids);
+      }
+      if (typeof res?.unreadScheduledCount === "number") {
+        store.setUnreadScheduledCount?.(res.unreadScheduledCount);
       }
 
       const livePinned = cloneList(store.getState().pinnedConversations);
@@ -2065,7 +2079,7 @@ export function createSidebar(options = {}) {
     navList.className = "gem-ws-nav-list";
     navList.setAttribute("aria-label", "工作区功能入口");
 
-    const PRIMARY_NAV_KEYS = new Set(["library", "images"]);
+    const PRIMARY_NAV_KEYS = new Set(["library", "images", "scheduled"]);
     const primaryNavItems = [];
     let notebookNavItem = null;
     let adminNavItem = null;
@@ -2074,9 +2088,10 @@ export function createSidebar(options = {}) {
       else if (item.key === "notebooks") notebookNavItem = item;
       else if (item.key === "admin") adminNavItem = item;
     }
-    const primaryOrder = ["library", "images"];
+    const primaryOrder = ["library", "images", "scheduled"];
     primaryNavItems.sort((a, b) => primaryOrder.indexOf(a.key) - primaryOrder.indexOf(b.key));
 
+    const unreadScheduled = Math.max(0, Number(state.unreadScheduledCount) || 0);
     const buildNavButton = (item, customLabel = "", customIcon = "") => {
       const btn = doc.createElement("button");
       btn.type = "button";
@@ -2084,7 +2099,11 @@ export function createSidebar(options = {}) {
       btn.className = isActive ? "gem-ws-nav-item is-active" : "gem-ws-nav-item";
       btn.setAttribute("data-nav-key", item.key);
       btn.setAttribute("data-target-view", item.targetView);
-      btn.setAttribute("title", item.label);
+      const showUnread = item.key === "scheduled" && unreadScheduled > 0;
+      btn.setAttribute(
+        "title",
+        showUnread ? `${item.label}（${unreadScheduled} 条新执行结果）` : item.label,
+      );
 
       const iconSpan = doc.createElement("span");
       iconSpan.className = "gem-ws-icon";
@@ -2095,6 +2114,14 @@ export function createSidebar(options = {}) {
 
       btn.appendChild(iconSpan);
       btn.appendChild(labelSpan);
+      if (showUnread) {
+        const dot = doc.createElement("span");
+        dot.className = "gem-ws-nav-unread-badge";
+        dot.setAttribute("data-scheduled-unread-badge", String(unreadScheduled));
+        dot.setAttribute("aria-label", `${unreadScheduled} 条未读定时任务结果`);
+        dot.textContent = unreadScheduled > 9 ? "9+" : String(unreadScheduled);
+        btn.appendChild(dot);
+      }
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
         void navigateToView(item.key);

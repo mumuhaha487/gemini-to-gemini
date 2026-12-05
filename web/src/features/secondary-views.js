@@ -300,6 +300,143 @@ export function buildStudioGeneratePayload(studioState = {}) {
   };
 }
 
+const SCHEDULED_REPEAT_OPTIONS = Object.freeze([
+  Object.freeze({ value: "daily", label: "每天" }),
+  Object.freeze({ value: "once", label: "一次性" }),
+  Object.freeze({ value: "hourly", label: "每小时" }),
+  Object.freeze({ value: "weekly", label: "每周" }),
+  Object.freeze({ value: "monthly", label: "每月" }),
+  Object.freeze({ value: "yearly", label: "每年" }),
+]);
+
+const SCHEDULED_WEEKDAY_OPTIONS = Object.freeze([
+  Object.freeze({ value: "Monday", label: "周一", short: "一" }),
+  Object.freeze({ value: "Tuesday", label: "周二", short: "二" }),
+  Object.freeze({ value: "Wednesday", label: "周三", short: "三" }),
+  Object.freeze({ value: "Thursday", label: "周四", short: "四" }),
+  Object.freeze({ value: "Friday", label: "周五", short: "五" }),
+  Object.freeze({ value: "Saturday", label: "周六", short: "六" }),
+  Object.freeze({ value: "Sunday", label: "周日", short: "日" }),
+]);
+
+function formatLocalDateYmd(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function formatShortTimestamp(value) {
+  if (!value) return "";
+  const ms = typeof value === "number" ? value : Date.parse(String(value));
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const dt = new Date(ms);
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  return `${m}-${d} ${hh}:${mm}`;
+}
+
+function buildScheduleDisplayText({ repeatMode = "daily", runTime = "08:30", runDays = [], runDate = "" } = {}) {
+  const mode = normalizeText(repeatMode).toLowerCase() || "daily";
+  const timeStr = /^\d{1,2}:\d{2}$/.test(normalizeText(runTime))
+    ? normalizeText(runTime)
+        .split(":")
+        .map((p) => p.padStart(2, "0"))
+        .join(":")
+    : "08:30";
+  if (mode === "hourly") return "每小时";
+  if (mode === "once") {
+    const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(normalizeText(runDate))
+      ? normalizeText(runDate)
+      : formatLocalDateYmd();
+    return `一次性 ${dateStr} ${timeStr}`;
+  }
+  if (mode === "weekly") {
+    const days = Array.isArray(runDays) && runDays.length > 0 ? runDays : ["Monday"];
+    const labels = days
+      .map((d) => SCHEDULED_WEEKDAY_OPTIONS.find((opt) => opt.value.toLowerCase() === String(d).toLowerCase())?.label)
+      .filter(Boolean);
+    const dayPart = labels.length > 0 ? labels.join("、") : "周一";
+    return `每${dayPart} ${timeStr}`;
+  }
+  if (mode === "monthly") return `每月 ${timeStr}`;
+  if (mode === "yearly") return `每年 ${timeStr}`;
+  return `每天 ${timeStr}`;
+}
+
+function inferScheduleFields(task = null) {
+  const today = formatLocalDateYmd();
+  if (!task || typeof task !== "object") {
+    return {
+      repeatMode: "daily",
+      runTime: "08:30",
+      runDays: ["Monday"],
+      runDate: today,
+      scheduleText: "每天 08:30",
+    };
+  }
+  const rawText = normalizeText(task.schedule || task.cadence || "");
+  let repeatMode = normalizeText(task.repeatMode).toLowerCase();
+  if (!["once", "hourly", "daily", "weekly", "monthly", "yearly"].includes(repeatMode)) {
+    if (/一次性|单次|\bonce\b|\d{4}-\d{2}-\d{2}/i.test(rawText)) repeatMode = "once";
+    else if (/每小时|hourly/i.test(rawText)) repeatMode = "hourly";
+    else if (/每周|星期|礼拜|周[一二三四五六日天]|weekly/i.test(rawText)) repeatMode = "weekly";
+    else if (/每月|monthly/i.test(rawText)) repeatMode = "monthly";
+    else if (/每年|yearly/i.test(rawText)) repeatMode = "yearly";
+    else repeatMode = "daily";
+  }
+
+  let runTime = normalizeText(task.runTime);
+  if (!/^\d{1,2}:\d{2}$/.test(runTime)) {
+    const m24 = rawText.match(/\b(\d{1,2}):(\d{2})\b/);
+    if (m24) {
+      runTime = `${m24[1].padStart(2, "0")}:${m24[2]}`;
+    } else {
+      runTime = "08:30";
+    }
+  } else {
+    runTime = runTime
+      .split(":")
+      .map((p) => p.padStart(2, "0"))
+      .join(":");
+  }
+
+  let runDays = Array.isArray(task.runDays)
+    ? task.runDays.map((d) => normalizeText(d)).filter(Boolean)
+    : [];
+  if (runDays.length === 0 && repeatMode === "weekly") {
+    const map = [
+      [/周一|星期一|礼拜一|\bmon/i, "Monday"],
+      [/周二|星期二|礼拜二|\btue/i, "Tuesday"],
+      [/周三|星期三|礼拜三|\bwed/i, "Wednesday"],
+      [/周四|星期四|礼拜四|\bthu/i, "Thursday"],
+      [/周五|星期五|礼拜五|\bfri/i, "Friday"],
+      [/周六|星期六|礼拜六|\bsat/i, "Saturday"],
+      [/周日|周天|星期日|星期天|礼拜日|礼拜天|\bsun/i, "Sunday"],
+    ];
+    for (const [re, en] of map) {
+      if (re.test(rawText)) runDays.push(en);
+    }
+  }
+  if (runDays.length === 0) runDays = ["Monday"];
+
+  let runDate = normalizeText(task.runDate);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
+    const dm = rawText.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+    runDate = dm ? dm[1] : today;
+  }
+
+  return {
+    repeatMode,
+    runTime,
+    runDays,
+    runDate,
+    scheduleText: rawText || buildScheduleDisplayText({ repeatMode, runTime, runDays, runDate }),
+  };
+}
+
 function normalizeScheduledTask(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = normalizeText(raw.id ?? raw.taskId);
@@ -312,6 +449,23 @@ function normalizeScheduledTask(raw) {
   const title = normalizeText(raw.title ?? raw.name) || "定时任务";
   const promptText = normalizeText(raw.prompt ?? raw.instruction ?? raw.description) || title;
   const schedule = normalizeText(raw.schedule ?? raw.cadence ?? raw.cron ?? raw.frequency);
+  const runDays = Array.isArray(raw.runDays)
+    ? raw.runDays.map((d) => normalizeText(d)).filter(Boolean)
+    : [];
+  const runHistory = Array.isArray(raw.runHistory)
+    ? raw.runHistory
+        .filter((h) => h && normalizeText(h.cid))
+        .map((h) => ({
+          cid: normalizeText(h.cid),
+          triggeredAt: h.triggeredAt || "",
+          source: normalizeText(h.source || "scheduled"),
+        }))
+    : [];
+  const lastRunCid = normalizeText(raw.lastRunCid || raw.cid || raw.threadCid);
+  const autoDispatchAt =
+    Number.isFinite(Number(raw.autoDispatchAt)) && Number(raw.autoDispatchAt) > 0
+      ? Number(raw.autoDispatchAt)
+      : null;
   return {
     ...raw,
     id,
@@ -319,7 +473,22 @@ function normalizeScheduledTask(raw) {
     prompt: promptText,
     schedule,
     cadence: normalizeText(raw.cadence ?? schedule),
+    subtitle: normalizeText(raw.subtitle),
+    completed: Boolean(raw.completed),
+    repeatMode: normalizeText(raw.repeatMode).toLowerCase(),
+    runTime: normalizeText(raw.runTime),
+    runDays,
+    runDate: normalizeText(raw.runDate),
     timezone: normalizeText(raw.timezone) || "Asia/Shanghai",
+    cid: lastRunCid,
+    threadCid: normalizeText(raw.threadCid || raw.cid),
+    lastRunCid,
+    lastRunAt: raw.lastRunAt || null,
+    nextRunAt: raw.nextRunAt || null,
+    autoDispatchAt,
+    exactMinute: Boolean(raw.exactMinute || autoDispatchAt),
+    hasUnreadRun: Boolean(raw.hasUnreadRun),
+    runHistory,
     status,
     enabled,
   };
@@ -424,6 +593,7 @@ export function createSecondaryViews(options = {}) {
     initialView = "library",
     autoLoad = true,
     onJumpToChat = null,
+    onScheduledRunStarted = null,
     onSubmitToChat = null,
     onOpenCanvas = null,
     onNewChat = null,
@@ -489,10 +659,14 @@ export function createSecondaryViews(options = {}) {
     pendingFilter: "",
     lastFailedFilter: "",
     items: [],
+    counts: null,
+    unreadCount: 0,
     loaded: false,
     loading: false,
     error: null,
   };
+  const runningScheduledIds = new Set();
+  let scheduledModalGen = 0;
 
   const dailyBriefState = {
     brief: null,
@@ -1463,14 +1637,41 @@ export function createSecondaryViews(options = {}) {
   }
 
   // ===== 3. 定时任务（scheduled） =====
-  async function loadScheduledTasks({ status, force = false } = {}) {
+  function syncScheduledUnreadCount(explicitCount = undefined) {
+    const next =
+      typeof explicitCount === "number" && Number.isFinite(explicitCount)
+        ? Math.max(0, Math.floor(explicitCount))
+        : scheduledState.items.filter((t) => t?.hasUnreadRun).length;
+    scheduledState.unreadCount = next;
+    store?.setUnreadScheduledCount?.(next);
+  }
+
+  function recomputeScheduledCounts(explicitCounts = null) {
+    if (explicitCounts && typeof explicitCounts === "object") {
+      scheduledState.counts = {
+        all: Math.max(0, Number(explicitCounts.all) || 0),
+        active: Math.max(0, Number(explicitCounts.active) || 0),
+        paused: Math.max(0, Number(explicitCounts.paused) || 0),
+      };
+      return;
+    }
+    if (scheduledState.filter === "all") {
+      scheduledState.counts = {
+        all: scheduledState.items.length,
+        active: scheduledState.items.filter((t) => t.enabled).length,
+        paused: scheduledState.items.filter((t) => !t.enabled).length,
+      };
+    }
+  }
+
+  async function loadScheduledTasks({ status, force = false, refresh = false } = {}) {
     if (destroyed) return { ok: false, items: [] };
     const prevFilter = scheduledState.filter;
     const nextFilter =
       status !== undefined ? normalizeScheduledFilter(status) : prevFilter;
     const filterChanged = nextFilter !== prevFilter;
 
-    if (scheduledState.loaded && !force && !filterChanged && !scheduledState.error) {
+    if (scheduledState.loaded && !force && !refresh && !filterChanged && !scheduledState.error) {
       return { ok: true, items: cloneList(scheduledState.items) };
     }
 
@@ -1481,7 +1682,10 @@ export function createSecondaryViews(options = {}) {
     render();
 
     try {
-      const res = await api.listScheduledTasks({ status: nextFilter });
+      const res = await api.listScheduledTasks({
+        status: nextFilter,
+        ...(refresh ? { refresh: true } : {}),
+      });
       if (destroyed || seq !== viewSeq.scheduled) {
         return { ok: false, stale: true, items: [] };
       }
@@ -1496,6 +1700,8 @@ export function createSecondaryViews(options = {}) {
       scheduledState.pendingFilter = "";
       scheduledState.lastFailedFilter = "";
       scheduledState.items = rawItems.map(normalizeScheduledTask).filter(Boolean);
+      recomputeScheduledCounts(res?.counts || null);
+      syncScheduledUnreadCount(typeof res?.unreadCount === "number" ? res.unreadCount : undefined);
       scheduledState.loaded = true;
       scheduledState.loading = false;
       scheduledState.error = null;
@@ -1525,11 +1731,19 @@ export function createSecondaryViews(options = {}) {
 
   function openScheduledModal(taskOrNull = null) {
     closeActiveModal();
-    const editing = taskOrNull && typeof taskOrNull === "object" ? taskOrNull : null;
+    const seed = taskOrNull && typeof taskOrNull === "object" ? taskOrNull : null;
+    const editing = seed && normalizeText(seed.id) ? seed : null;
+    const modalGen = ++scheduledModalGen;
     activeModalOverlayId = SCHEDULED_MODAL_OVERLAY_ID;
 
     let backdropEl = null;
     if (doc && typeof doc.createElement === "function") {
+      const initialFields = inferScheduleFields(seed);
+      let currentRepeat = initialFields.repeatMode;
+      let currentDays = [...initialFields.runDays];
+      let manualScheduleDirty = false;
+      let promptDirty = false;
+
       const backdrop = doc.createElement("div");
       backdrop.className = "gem-ws-modal-backdrop";
       backdrop.setAttribute("data-overlay-backdrop", SCHEDULED_MODAL_OVERLAY_ID);
@@ -1562,29 +1776,195 @@ export function createSecondaryViews(options = {}) {
       const form = doc.createElement("form");
       form.className = "gem-ws-modal-form";
 
+      const titleField = doc.createElement("div");
+      titleField.className = "gem-ws-sched-field";
+      const titleLabel = doc.createElement("label");
+      titleLabel.className = "gem-ws-sched-label";
+      titleLabel.textContent = "任务名称";
       const titleInput = doc.createElement("input");
       titleInput.type = "text";
       titleInput.name = "title";
       titleInput.className = "gem-ws-input";
-      titleInput.value = editing?.title || "";
-      titleInput.setAttribute("placeholder", "任务名称（例如：每日早间科技资讯整理）");
+      titleInput.value = seed?.title || "";
+      titleInput.setAttribute("placeholder", "例如：每日早间科技资讯整理");
       titleInput.setAttribute("data-scheduled-title-input", "true");
+      titleField.appendChild(titleLabel);
+      titleField.appendChild(titleInput);
 
+      const promptField = doc.createElement("div");
+      promptField.className = "gem-ws-sched-field";
+      const promptLabel = doc.createElement("label");
+      promptLabel.className = "gem-ws-sched-label";
+      promptLabel.textContent = "执行指令（Prompt）";
       const promptTextarea = doc.createElement("textarea");
       promptTextarea.name = "prompt";
       promptTextarea.className = "gem-ws-textarea";
-      promptTextarea.value = editing?.prompt || "";
+      promptTextarea.value = seed?.prompt || "";
       promptTextarea.setAttribute("rows", "4");
-      promptTextarea.setAttribute("placeholder", "定时触发时执行的详细指令");
+      promptTextarea.setAttribute("placeholder", "定时触发时自动发送给 Gemini 的详细指令");
       promptTextarea.setAttribute("data-scheduled-prompt-input", "true");
+      promptTextarea.addEventListener("input", () => {
+        promptDirty = true;
+      });
+      promptField.appendChild(promptLabel);
+      promptField.appendChild(promptTextarea);
 
+      // 结构化执行频率 / 日期 / 精确到分钟时间选择器
+      const grid = doc.createElement("div");
+      grid.className = "gem-ws-sched-grid";
+
+      const repeatField = doc.createElement("div");
+      repeatField.className = "gem-ws-sched-field";
+      const repeatLabel = doc.createElement("label");
+      repeatLabel.className = "gem-ws-sched-label";
+      repeatLabel.textContent = "重复频率";
+      const repeatSelect = doc.createElement("select");
+      repeatSelect.name = "repeatMode";
+      repeatSelect.className = "gem-ws-input";
+      repeatSelect.setAttribute("data-scheduled-repeat-select", "true");
+      for (const optDef of SCHEDULED_REPEAT_OPTIONS) {
+        const opt = doc.createElement("option");
+        opt.value = optDef.value;
+        opt.textContent = optDef.label;
+        if (optDef.value === currentRepeat) {
+          opt.selected = true;
+        }
+        repeatSelect.appendChild(opt);
+      }
+      repeatSelect.value = currentRepeat;
+      repeatField.appendChild(repeatLabel);
+      repeatField.appendChild(repeatSelect);
+
+      const dateField = doc.createElement("div");
+      dateField.className = "gem-ws-sched-field";
+      const dateLabel = doc.createElement("label");
+      dateLabel.className = "gem-ws-sched-label";
+      dateLabel.textContent = "执行日期";
+      const dateInput = doc.createElement("input");
+      dateInput.type = "date";
+      dateInput.name = "runDate";
+      dateInput.className = "gem-ws-input";
+      dateInput.value = initialFields.runDate;
+      dateInput.setAttribute("data-scheduled-date-input", "true");
+      dateField.appendChild(dateLabel);
+      dateField.appendChild(dateInput);
+
+      const timeField = doc.createElement("div");
+      timeField.className = "gem-ws-sched-field";
+      const timeLabel = doc.createElement("label");
+      timeLabel.className = "gem-ws-sched-label";
+      timeLabel.textContent = "执行时间（精确到分）";
+      const timeInput = doc.createElement("input");
+      timeInput.type = "time";
+      timeInput.name = "runTime";
+      timeInput.className = "gem-ws-input";
+      timeInput.value = initialFields.runTime;
+      timeInput.setAttribute("data-scheduled-time-input", "true");
+      timeField.appendChild(timeLabel);
+      timeField.appendChild(timeInput);
+
+      grid.appendChild(repeatField);
+      grid.appendChild(dateField);
+      grid.appendChild(timeField);
+
+      const weekdaysField = doc.createElement("div");
+      weekdaysField.className = "gem-ws-sched-field";
+      const weekdaysLabel = doc.createElement("label");
+      weekdaysLabel.className = "gem-ws-sched-label";
+      weekdaysLabel.textContent = "执行星期";
+      const weekdaysRow = doc.createElement("div");
+      weekdaysRow.className = "gem-ws-sched-weekdays";
+      const dayButtons = new Map();
+      for (const wd of SCHEDULED_WEEKDAY_OPTIONS) {
+        const dBtn = doc.createElement("button");
+        dBtn.type = "button";
+        const active = currentDays.includes(wd.value);
+        dBtn.className = active ? "gem-ws-sched-day-btn is-active" : "gem-ws-sched-day-btn";
+        dBtn.setAttribute("data-scheduled-weekday", wd.value);
+        dBtn.setAttribute("aria-pressed", active ? "true" : "false");
+        dBtn.textContent = wd.label;
+        dBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          if (currentDays.includes(wd.value)) {
+            if (currentDays.length > 1) {
+              currentDays = currentDays.filter((x) => x !== wd.value);
+            }
+          } else {
+            currentDays = SCHEDULED_WEEKDAY_OPTIONS.map((o) => o.value).filter(
+              (v) => currentDays.includes(v) || v === wd.value,
+            );
+          }
+          manualScheduleDirty = false;
+          syncPickerVisibilityAndText(true);
+        });
+        dayButtons.set(wd.value, dBtn);
+        weekdaysRow.appendChild(dBtn);
+      }
+      weekdaysField.appendChild(weekdaysLabel);
+      weekdaysField.appendChild(weekdaysRow);
+
+      const scheduleField = doc.createElement("div");
+      scheduleField.className = "gem-ws-sched-field";
+      const scheduleLabel = doc.createElement("label");
+      scheduleLabel.className = "gem-ws-sched-label";
+      scheduleLabel.textContent = "计划周期描述（也可直接输入，如“2分钟后”）";
       const scheduleInput = doc.createElement("input");
       scheduleInput.type = "text";
       scheduleInput.name = "schedule";
       scheduleInput.className = "gem-ws-input";
-      scheduleInput.value = editing?.schedule || "每天 08:30";
-      scheduleInput.setAttribute("placeholder", "执行周期（例如：每天 08:30 或 每周一 09:00）");
+      scheduleInput.value = initialFields.scheduleText;
+      scheduleInput.setAttribute("placeholder", "例如：每天 08:30、每周一 09:00 或 一次性 2026-12-05 19:00");
       scheduleInput.setAttribute("data-scheduled-cadence-input", "true");
+      scheduleInput.addEventListener("input", () => {
+        manualScheduleDirty = true;
+      });
+      scheduleField.appendChild(scheduleLabel);
+      scheduleField.appendChild(scheduleInput);
+
+      const hintP = doc.createElement("p");
+      hintP.className = "gem-ws-sched-hint";
+      hintP.textContent = "支持精确到分钟自动触发；执行结果将严格发送给当前创建账号，其他账号不可见。";
+
+      const setFieldVisible = (el, visible) => {
+        if (!el) return;
+        if (el.style) el.style.display = visible ? "" : "none";
+        if (visible) el.removeAttribute?.("hidden");
+        else el.setAttribute?.("hidden", "true");
+      };
+
+      const syncPickerVisibilityAndText = (updateText = false) => {
+        setFieldVisible(dateField, currentRepeat === "once");
+        setFieldVisible(timeField, currentRepeat !== "hourly");
+        setFieldVisible(weekdaysField, currentRepeat === "weekly");
+        for (const [val, btn] of dayButtons.entries()) {
+          const active = currentDays.includes(val);
+          btn.className = active ? "gem-ws-sched-day-btn is-active" : "gem-ws-sched-day-btn";
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+        }
+        if (updateText && !manualScheduleDirty) {
+          scheduleInput.value = buildScheduleDisplayText({
+            repeatMode: currentRepeat,
+            runTime: timeInput.value,
+            runDays: currentDays,
+            runDate: dateInput.value,
+          });
+        }
+      };
+
+      repeatSelect.addEventListener("change", () => {
+        currentRepeat = normalizeText(repeatSelect.value).toLowerCase() || "daily";
+        manualScheduleDirty = false;
+        syncPickerVisibilityAndText(true);
+      });
+      dateInput.addEventListener("change", () => {
+        manualScheduleDirty = false;
+        syncPickerVisibilityAndText(true);
+      });
+      timeInput.addEventListener("change", () => {
+        manualScheduleDirty = false;
+        syncPickerVisibilityAndText(true);
+      });
+      syncPickerVisibilityAndText(false);
 
       const footer = doc.createElement("div");
       footer.className = "gem-ws-modal-footer";
@@ -1601,26 +1981,63 @@ export function createSecondaryViews(options = {}) {
       const saveBtn = doc.createElement("button");
       saveBtn.type = "submit";
       saveBtn.className = "gem-ws-btn gem-ws-btn--primary";
+      saveBtn.setAttribute("data-scheduled-save", "true");
       saveBtn.textContent = UI_COPY.workspace.save;
 
       footer.appendChild(cancelBtn);
       footer.appendChild(saveBtn);
-      form.appendChild(titleInput);
-      form.appendChild(promptTextarea);
-      form.appendChild(scheduleInput);
+      form.appendChild(titleField);
+      form.appendChild(promptField);
+      form.appendChild(grid);
+      form.appendChild(weekdaysField);
+      form.appendChild(scheduleField);
+      form.appendChild(hintP);
       form.appendChild(footer);
+
+      const initialScheduleSig = JSON.stringify({
+        repeat: initialFields.repeatMode,
+        date: initialFields.runDate,
+        time: initialFields.runTime,
+        days: [...initialFields.runDays],
+        text: initialFields.scheduleText,
+      });
 
       form.addEventListener("submit", (ev) => {
         ev.preventDefault?.();
-        void submitScheduledTask(
-          {
-            title: titleInput.value,
-            prompt: promptTextarea.value,
-            schedule: scheduleInput.value,
-            enabled: editing ? editing.enabled : true,
-          },
-          { id: editing?.id || null },
-        );
+        const timezone =
+          (typeof Intl !== "undefined" && Intl.DateTimeFormat?.().resolvedOptions?.().timeZone) ||
+          editing?.timezone ||
+          "Asia/Shanghai";
+        const curScheduleSig = JSON.stringify({
+          repeat: currentRepeat,
+          date: dateInput.value,
+          time: timeInput.value,
+          days: [...currentDays],
+          text: normalizeText(scheduleInput.value),
+        });
+        const scheduleChanged = !editing || manualScheduleDirty || curScheduleSig !== initialScheduleSig;
+        const formPayload = {
+          title: titleInput.value,
+          prompt: promptTextarea.value,
+          schedule: scheduleInput.value,
+          scheduleChanged,
+          timezone,
+          enabled: editing ? editing.enabled : true,
+        };
+        if (scheduleChanged && !manualScheduleDirty) {
+          formPayload.repeatMode = currentRepeat;
+          if (currentRepeat !== "hourly") formPayload.runTime = timeInput.value;
+          if (currentRepeat === "weekly") formPayload.runDays = [...currentDays];
+          if (currentRepeat === "once") formPayload.runDate = dateInput.value;
+        }
+        saveBtn.disabled = true;
+        saveBtn.textContent = "保存中…";
+        void submitScheduledTask(formPayload, { id: editing?.id || null }).finally(() => {
+          if (modalGen === scheduledModalGen) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = UI_COPY.workspace.save;
+          }
+        });
       });
 
       card.appendChild(header);
@@ -1631,6 +2048,40 @@ export function createSecondaryViews(options = {}) {
       activeModalBackdropEl = backdrop;
       backdropEl = backdrop;
       titleInput.focus?.();
+
+      // 编辑已有任务时，若列表态尚未包含完整 Prompt，静默拉取官方侧边栏详情回填
+      if (
+        editing &&
+        typeof api.getScheduledTaskDetail === "function" &&
+        (!normalizeText(editing.prompt) || normalizeText(editing.prompt) === normalizeText(editing.title))
+      ) {
+        void api
+          .getScheduledTaskDetail(editing.id)
+          .then((res) => {
+            if (destroyed || modalGen !== scheduledModalGen || activeModalOverlayId !== SCHEDULED_MODAL_OVERLAY_ID) {
+              return;
+            }
+            const detail = res?.task || null;
+            if (!detail) return;
+            if (!promptDirty && normalizeText(detail.prompt)) {
+              promptTextarea.value = detail.prompt;
+            }
+            if (!manualScheduleDirty) {
+              const inferred = inferScheduleFields(detail);
+              currentRepeat = inferred.repeatMode;
+              currentDays = [...inferred.runDays];
+              repeatSelect.value = currentRepeat;
+              dateInput.value = inferred.runDate;
+              timeInput.value = inferred.runTime;
+              scheduleInput.value = inferred.scheduleText;
+              syncPickerVisibilityAndText(false);
+            }
+            scheduledState.items = scheduledState.items.map((t) =>
+              t.id === editing.id ? normalizeScheduledTask({ ...t, ...detail }) : t,
+            );
+          })
+          .catch(() => {});
+      }
     }
 
     overlays?.register?.({
@@ -1640,6 +2091,7 @@ export function createSecondaryViews(options = {}) {
       closeOnBackdrop: false,
       backdropEl,
       onClose: () => {
+        scheduledModalGen += 1;
         activeModalOverlayId = "";
         if (activeModalBackdropEl) {
           activeModalBackdropEl.remove?.();
@@ -1654,6 +2106,7 @@ export function createSecondaryViews(options = {}) {
     const promptText = normalizeText(formData.prompt ?? title);
     const schedule = normalizeText(formData.schedule ?? formData.cadence);
     if (!title || !promptText || !schedule) {
+      overlays?.toast?.("请填写任务名称、执行内容与计划周期", { type: "warning" });
       return { ok: false, error: { message: "请填写任务名称、执行内容与计划周期" } };
     }
 
@@ -1663,7 +2116,8 @@ export function createSecondaryViews(options = {}) {
 
     const enabled = formData.enabled === undefined ? true : Boolean(formData.enabled);
     const status = enabled ? "active" : "paused";
-    const payload = {
+    const includeSchedule = !targetId || formData.scheduleChanged !== false;
+    const optimisticPatch = {
       title,
       prompt: promptText,
       schedule,
@@ -1671,7 +2125,20 @@ export function createSecondaryViews(options = {}) {
       timezone: normalizeText(formData.timezone) || "Asia/Shanghai",
       enabled,
       status,
+      ...(formData.repeatMode ? { repeatMode: normalizeText(formData.repeatMode).toLowerCase() } : {}),
+      ...(formData.runTime ? { runTime: normalizeText(formData.runTime) } : {}),
+      ...(Array.isArray(formData.runDays) && formData.runDays.length > 0 ? { runDays: [...formData.runDays] } : {}),
+      ...(formData.runDate ? { runDate: normalizeText(formData.runDate) } : {}),
     };
+    const payload = includeSchedule
+      ? optimisticPatch
+      : {
+          title,
+          prompt: promptText,
+          timezone: normalizeText(formData.timezone) || "Asia/Shanghai",
+          enabled,
+          status,
+        };
 
     const prevIndex = targetId
       ? scheduledState.items.findIndex((t) => t.id === targetId)
@@ -1687,6 +2154,7 @@ export function createSecondaryViews(options = {}) {
     } else {
       scheduledState.items = [{ id: tempId, ...payload }, ...scheduledState.items];
     }
+    recomputeScheduledCounts(null);
     render();
 
     try {
@@ -1696,7 +2164,8 @@ export function createSecondaryViews(options = {}) {
       const raw = res?.task || res?.item || res;
       const saved = normalizeScheduledTask({
         id: raw?.id || targetId || generateLocalId("sched"),
-        ...payload,
+        ...(prevItem || {}),
+        ...optimisticPatch,
         ...(raw && typeof raw === "object" ? raw : {}),
       });
 
@@ -1711,6 +2180,7 @@ export function createSecondaryViews(options = {}) {
           ? scheduledState.items.map((t) => (t.id === tempId ? saved : t))
           : [saved, ...scheduledState.items];
       }
+      recomputeScheduledCounts(null);
       closeScheduledModal();
       overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
       render();
@@ -1728,13 +2198,19 @@ export function createSecondaryViews(options = {}) {
       } else {
         scheduledState.items = scheduledState.items.filter((t) => t.id !== tempId);
       }
+      recomputeScheduledCounts(null);
       const translated = translateLocalError(err, "mutation");
-      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      const toastMsg =
+        Number(err?.status) === 400 && normalizeText(err?.userMessage || translated?.message)
+          ? normalizeText(err?.userMessage || translated?.message)
+          : UI_COPY.feedback.actionRollback;
+      overlays?.toast?.(toastMsg, { type: "error" });
       render();
       emitStateChange();
       return { ok: false, rolledBack: true, error: translated };
     } finally {
       pendingScheduledIds.delete(lockKey);
+      render();
     }
   }
 
@@ -1755,6 +2231,7 @@ export function createSecondaryViews(options = {}) {
     scheduledState.items = scheduledState.items.map((t) =>
       t.id === targetId ? { ...t, enabled: nextEnabled, status: nextStatus } : t,
     );
+    recomputeScheduledCounts(null);
     render();
 
     try {
@@ -1767,13 +2244,15 @@ export function createSecondaryViews(options = {}) {
         raw && typeof raw.enabled === "boolean" ? raw.enabled : nextEnabled;
       scheduledState.items = scheduledState.items.map((t) =>
         t.id === targetId
-          ? {
+          ? normalizeScheduledTask({
               ...t,
+              ...(raw && typeof raw === "object" ? raw : {}),
               enabled: resolvedEnabled,
               status: resolvedEnabled ? "active" : "paused",
-            }
+            })
           : t,
       );
+      recomputeScheduledCounts(null);
       overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
       render();
       emitStateChange();
@@ -1783,6 +2262,7 @@ export function createSecondaryViews(options = {}) {
       scheduledState.items = scheduledState.items.map((t) =>
         t.id === targetId ? { ...t, enabled: prevEnabled, status: prevStatus } : t,
       );
+      recomputeScheduledCounts(null);
       const translated = translateLocalError(err, "mutation");
       overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
       render();
@@ -1790,7 +2270,100 @@ export function createSecondaryViews(options = {}) {
       return { ok: false, enabled: prevEnabled, rolledBack: true, error: translated };
     } finally {
       pendingScheduledIds.delete(targetId);
+      render();
     }
+  }
+
+  async function runScheduledTaskNow(id) {
+    const targetId = normalizeText(id);
+    if (!targetId || runningScheduledIds.has(targetId) || pendingScheduledIds.has(targetId)) {
+      return { ok: false, busy: true };
+    }
+    const existing = scheduledState.items.find((t) => t.id === targetId);
+    if (!existing) return { ok: false };
+    if (typeof api.runScheduledTaskNow !== "function") {
+      return { ok: false, error: { message: "当前版本暂不支持立即执行" } };
+    }
+
+    runningScheduledIds.add(targetId);
+    render();
+
+    try {
+      const res = await api.runScheduledTaskNow(targetId);
+      const runCid = normalizeText(res?.cid);
+      const triggeredAt = res?.triggeredAt || new Date().toISOString();
+      if (runCid) {
+        store?.recordOwnedCid?.(runCid);
+        scheduledState.items = scheduledState.items.map((t) => {
+          if (t.id !== targetId) return t;
+          const nextHistory = [
+            { cid: runCid, triggeredAt, source: "manual_run" },
+            ...(Array.isArray(t.runHistory) ? t.runHistory.filter((h) => h.cid !== runCid) : []),
+          ].slice(0, 20);
+          return {
+            ...t,
+            cid: runCid,
+            threadCid: t.threadCid || runCid,
+            lastRunCid: runCid,
+            lastRunAt: triggeredAt,
+            hasUnreadRun: false,
+            runHistory: nextHistory,
+          };
+        });
+        syncScheduledUnreadCount();
+      }
+      overlays?.toast?.("已触发定时任务执行，正在打开结果对话…", { type: "success" });
+      render();
+      emitStateChange();
+      if (runCid) {
+        if (typeof onScheduledRunStarted === "function") {
+          onScheduledRunStarted({
+            id: targetId,
+            cid: runCid,
+            requestId: normalizeText(res?.requestId),
+            task: existing,
+          });
+        } else {
+          onJumpToChat?.({ cid: runCid, source: "scheduled_run" });
+        }
+      }
+      return { ok: true, id: targetId, cid: runCid, requestId: normalizeText(res?.requestId) };
+    } catch (err) {
+      const translated = translateLocalError(err, "mutation");
+      overlays?.toast?.(translated?.message || "立即执行失败，请稍后重试", { type: "error" });
+      render();
+      emitStateChange();
+      return { ok: false, error: translated };
+    } finally {
+      runningScheduledIds.delete(targetId);
+      render();
+    }
+  }
+
+  function openScheduledTaskResult(task, explicitCid = "") {
+    if (!task || typeof task !== "object") return false;
+    const targetCid = normalizeText(explicitCid || task.lastRunCid || task.cid || task.threadCid);
+    if (!targetCid) return false;
+    if (task.hasUnreadRun) {
+      scheduledState.items = scheduledState.items.map((t) =>
+        t.id === task.id ? { ...t, hasUnreadRun: false } : t,
+      );
+      syncScheduledUnreadCount();
+      if (typeof api.markScheduledTaskRead === "function") {
+        void api
+          .markScheduledTaskRead(task.id)
+          .then((res) => {
+            if (typeof res?.unreadCount === "number") {
+              syncScheduledUnreadCount(res.unreadCount);
+            }
+          })
+          .catch(() => {});
+      }
+      render();
+    }
+    store?.recordOwnedCid?.(targetCid);
+    onJumpToChat?.({ cid: targetCid, source: "scheduled_result" });
+    return true;
   }
 
   async function deleteScheduledTask(id) {
@@ -1818,6 +2391,8 @@ export function createSecondaryViews(options = {}) {
     const prevIndex = scheduledState.items.findIndex((t) => t.id === targetId);
     const prevItem = prevIndex >= 0 ? { ...scheduledState.items[prevIndex] } : { ...existing };
     scheduledState.items = scheduledState.items.filter((t) => t.id !== targetId);
+    recomputeScheduledCounts(null);
+    syncScheduledUnreadCount();
     render();
 
     try {
@@ -1830,6 +2405,8 @@ export function createSecondaryViews(options = {}) {
       if (!scheduledState.items.some((t) => t.id === targetId)) {
         scheduledState.items = insertItemAt(scheduledState.items, prevItem, prevIndex);
       }
+      recomputeScheduledCounts(null);
+      syncScheduledUnreadCount();
       const translated = translateLocalError(err, "mutation");
       overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
       render();
@@ -1837,6 +2414,7 @@ export function createSecondaryViews(options = {}) {
       return { confirmed: true, ok: false, rolledBack: true, error: translated };
     } finally {
       pendingScheduledIds.delete(targetId);
+      render();
     }
   }
 
@@ -2964,6 +3542,14 @@ export function createSecondaryViews(options = {}) {
       }),
     );
 
+    const scopeNote = doc.createElement("p");
+    scopeNote.className = "gem-ws-scheduled-scope-note";
+    scopeNote.textContent = "仅展示当前账号创建的定时任务，执行结果将自动发送至您的对话列表。";
+    shell.appendChild(scopeNote);
+
+    const toolbar = doc.createElement("div");
+    toolbar.className = "gem-ws-scheduled-toolbar";
+
     const filterBar = doc.createElement("div");
     filterBar.className = "gem-ws-filter-bar";
     filterBar.setAttribute("role", "tablist");
@@ -2975,14 +3561,40 @@ export function createSecondaryViews(options = {}) {
       chip.setAttribute("role", "tab");
       chip.setAttribute("aria-selected", scheduledState.filter === status ? "true" : "false");
       chip.setAttribute("data-scheduled-filter", status);
-      chip.textContent = SCHEDULED_FILTER_LABELS[status];
+      const labelNode = doc.createElement("span");
+      labelNode.textContent = SCHEDULED_FILTER_LABELS[status];
+      chip.appendChild(labelNode);
+      const cnt = scheduledState.counts?.[status];
+      if (typeof cnt === "number" && scheduledState.loaded) {
+        const cntEl = doc.createElement("span");
+        cntEl.className = "gem-ws-chip-count";
+        cntEl.textContent = String(cnt);
+        chip.appendChild(cntEl);
+      }
       chip.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
         void setScheduledFilter(status);
       });
       filterBar.appendChild(chip);
     }
-    shell.appendChild(filterBar);
+
+    const toolbarActions = doc.createElement("div");
+    toolbarActions.className = "gem-ws-scheduled-toolbar-actions";
+    const refreshBtn = doc.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+    refreshBtn.setAttribute("data-scheduled-refresh", "true");
+    refreshBtn.disabled = Boolean(scheduledState.loading);
+    refreshBtn.textContent = scheduledState.loading ? "同步中…" : "刷新同步";
+    refreshBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      void loadScheduledTasks({ status: scheduledState.filter, force: true, refresh: true });
+    });
+    toolbarActions.appendChild(refreshBtn);
+
+    toolbar.appendChild(filterBar);
+    toolbar.appendChild(toolbarActions);
+    shell.appendChild(toolbar);
 
     const errStrip = createErrorStrip(
       scheduledState.error,
@@ -2990,6 +3602,7 @@ export function createSecondaryViews(options = {}) {
         void loadScheduledTasks({
           status: scheduledState.lastFailedFilter || scheduledState.filter,
           force: true,
+          refresh: true,
         }),
     );
     if (errStrip) shell.appendChild(errStrip);
@@ -2999,18 +3612,19 @@ export function createSecondaryViews(options = {}) {
         ? scheduledState.items
         : scheduledState.items.filter((t) => t.status === scheduledState.filter);
 
-    if (visibleTasks.length === 0 && !scheduledState.loading) {
-      const heroWrap = doc.createElement("div");
-      heroWrap.className = "gem-ws-official-hero";
-      const betaTag = doc.createElement("span");
-      betaTag.className = "gem-ws-beta-pill";
-      betaTag.textContent = "Beta";
-      const heroDesc = doc.createElement("p");
-      heroDesc.className = "gem-ws-hero-sub";
-      heroDesc.textContent = "将周期性调研、新闻简报与日常巡检交给 Gemini 按时自动完成。";
+    if (scheduledState.loading && visibleTasks.length === 0) {
+      const loadingCard = doc.createElement("div");
+      loadingCard.className = "gem-ws-card";
+      loadingCard.textContent = "正在同步当前账号的定时任务…";
+      shell.appendChild(loadingCard);
+      return;
+    }
 
+    const buildQuickCreateBar = (extraClass = "") => {
       const quickBar = doc.createElement("div");
-      quickBar.className = "gem-ws-quick-task-pill";
+      quickBar.className = extraClass
+        ? `gem-ws-quick-task-pill ${extraClass}`
+        : "gem-ws-quick-task-pill";
       const quickIco = doc.createElement("span");
       quickIco.className = "gem-ws-icon";
       setIconHtml(quickIco, Icons.scheduled);
@@ -3021,13 +3635,28 @@ export function createSecondaryViews(options = {}) {
       quickBtn.type = "button";
       quickBtn.className = "gem-ws-btn gem-ws-btn--primary";
       quickBtn.textContent = UI_COPY.workspace.newScheduledTask;
-      quickBtn.addEventListener("click", () => openScheduledModal(null));
+      quickBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        openScheduledModal(null);
+      });
       quickBar.appendChild(quickIco);
       quickBar.appendChild(quickText);
       quickBar.appendChild(quickBtn);
       quickBar.addEventListener("click", (ev) => {
         if (ev?.target !== quickBtn) openScheduledModal(null);
       });
+      return quickBar;
+    };
+
+    if (visibleTasks.length === 0 && !scheduledState.loading) {
+      const heroWrap = doc.createElement("div");
+      heroWrap.className = "gem-ws-official-hero";
+      const betaTag = doc.createElement("span");
+      betaTag.className = "gem-ws-beta-pill";
+      betaTag.textContent = "Scheduled";
+      const heroDesc = doc.createElement("p");
+      heroDesc.className = "gem-ws-hero-sub";
+      heroDesc.textContent = "将周期性调研、新闻简报与日常巡检交给 Gemini 按时自动完成，结果专属送达给您。";
 
       const sugTitle = doc.createElement("h4");
       sugTitle.className = "gem-ws-sug-heading";
@@ -3035,10 +3664,10 @@ export function createSecondaryViews(options = {}) {
       const sugGrid = doc.createElement("div");
       sugGrid.className = "gem-ws-sug-grid";
       const templates = [
-        { title: "每日早间科技简报", prompt: "每天早上汇总过去 24 小时 AI 与科技行业的关键进展与深度解读", schedule: "每天 08:30" },
-        { title: "整理订阅与账单提醒", prompt: "每周梳理近期重点待办事项、订阅续费节点与效率优化建议", schedule: "每周一 09:00" },
-        { title: "每周代码与学习复盘", prompt: "结合本周重点技术主题生成结构化复习提纲与实践清单", schedule: "每周五 18:00" },
-        { title: "追踪前沿研究与开源动态", prompt: "检索最新大模型论文与热门开源仓库更新并提炼核心亮点", schedule: "每天 20:00" },
+        { title: "每日早间科技简报", prompt: "每天早上汇总过去 24 小时 AI 与科技行业的关键进展与深度解读", schedule: "每天 08:30", repeatMode: "daily", runTime: "08:30" },
+        { title: "整理订阅与账单提醒", prompt: "每周梳理近期重点待办事项、订阅续费节点与效率优化建议", schedule: "每周一 09:00", repeatMode: "weekly", runDays: ["Monday"], runTime: "09:00" },
+        { title: "每周代码与学习复盘", prompt: "结合本周重点技术主题生成结构化复习提纲与实践清单", schedule: "每周五 18:00", repeatMode: "weekly", runDays: ["Friday"], runTime: "18:00" },
+        { title: "追踪前沿研究与开源动态", prompt: "检索最新大模型论文与热门开源仓库更新并提炼核心亮点", schedule: "每天 20:00", repeatMode: "daily", runTime: "20:00" },
       ];
       for (const tpl of templates) {
         const tCard = doc.createElement("button");
@@ -3056,13 +3685,13 @@ export function createSecondaryViews(options = {}) {
         tCard.appendChild(tHead);
         tCard.appendChild(tSub);
         tCard.appendChild(tMeta);
-        tCard.addEventListener("click", () => openScheduledModal({ title: tpl.title, prompt: tpl.prompt, schedule: tpl.schedule, enabled: true }));
+        tCard.addEventListener("click", () => openScheduledModal({ ...tpl, enabled: true }));
         sugGrid.appendChild(tCard);
       }
 
       heroWrap.appendChild(betaTag);
       heroWrap.appendChild(heroDesc);
-      heroWrap.appendChild(quickBar);
+      heroWrap.appendChild(buildQuickCreateBar());
       heroWrap.appendChild(sugTitle);
       heroWrap.appendChild(sugGrid);
       shell.appendChild(heroWrap);
@@ -3078,21 +3707,53 @@ export function createSecondaryViews(options = {}) {
       return;
     }
 
+    shell.appendChild(buildQuickCreateBar("gem-ws-scheduled-quick-top"));
+
     const list = doc.createElement("div");
     list.className = "gem-ws-scheduled-list";
     for (const task of visibleTasks) {
+      const isRunning = runningScheduledIds.has(task.id);
+      const isBusy = pendingScheduledIds.has(task.id) || isRunning;
+      const resultCid = normalizeText(task.lastRunCid || task.cid || task.threadCid);
+
+      const cardClasses = ["gem-ws-card", "gem-ws-scheduled-card"];
+      if (!task.enabled) cardClasses.push("is-paused");
+      if (task.hasUnreadRun) cardClasses.push("has-unread");
+
       const card = doc.createElement("article");
-      card.className = task.enabled
-        ? "gem-ws-card gem-ws-scheduled-card"
-        : "gem-ws-card gem-ws-scheduled-card is-paused";
+      card.className = cardClasses.join(" ");
       card.setAttribute("data-scheduled-id", task.id);
       card.setAttribute("data-scheduled-status", task.status);
+      if (task.hasUnreadRun) card.setAttribute("data-scheduled-unread", "true");
 
       const head = doc.createElement("div");
       head.className = "gem-ws-scheduled-head";
       const h4 = doc.createElement("h4");
       h4.className = "gem-ws-card-title";
       h4.textContent = task.title;
+
+      const badges = doc.createElement("div");
+      badges.className = "gem-ws-scheduled-badges";
+
+      if (task.hasUnreadRun) {
+        const unreadBadge = doc.createElement("span");
+        unreadBadge.className = "gem-ws-badge gem-ws-badge--unread";
+        unreadBadge.setAttribute("data-scheduled-unread-pill", task.id);
+        unreadBadge.textContent = "有新结果";
+        badges.appendChild(unreadBadge);
+      }
+      if (task.exactMinute && task.enabled && task.autoDispatchAt) {
+        const exactBadge = doc.createElement("span");
+        exactBadge.className = "gem-ws-badge gem-ws-badge--exact";
+        exactBadge.textContent = "精确到分";
+        badges.appendChild(exactBadge);
+      }
+      if (task.completed) {
+        const doneBadge = doc.createElement("span");
+        doneBadge.className = "gem-ws-badge gem-ws-badge--completed";
+        doneBadge.textContent = "已完成";
+        badges.appendChild(doneBadge);
+      }
       const badge = doc.createElement("span");
       badge.className = task.enabled
         ? "gem-ws-badge gem-ws-badge--active"
@@ -3100,19 +3761,78 @@ export function createSecondaryViews(options = {}) {
       badge.textContent = task.enabled
         ? SECONDARY_EXTENDED_COPY.statusActive
         : SECONDARY_EXTENDED_COPY.statusPaused;
-      head.appendChild(h4);
-      head.appendChild(badge);
+      badges.appendChild(badge);
 
-      const promptP = doc.createElement("p");
-      promptP.className = "gem-ws-card-desc";
-      promptP.textContent = task.prompt;
+      head.appendChild(h4);
+      head.appendChild(badges);
+
+      const promptText = normalizeText(task.prompt);
+      const showPromptLine = Boolean(promptText && promptText !== normalizeText(task.title));
+      const promptP = showPromptLine ? doc.createElement("p") : null;
+      if (promptP) {
+        promptP.className = "gem-ws-card-desc";
+        promptP.textContent = promptText;
+      }
+
+      const metaParts = [];
+      const primarySchedule = normalizeText(task.schedule || task.cadence);
+      const subtitleText = normalizeText(task.subtitle);
+      if (primarySchedule && subtitleText && subtitleText.toLowerCase().startsWith(primarySchedule.toLowerCase())) {
+        metaParts.push(subtitleText);
+      } else {
+        if (primarySchedule) metaParts.push(primarySchedule);
+        if (subtitleText && subtitleText !== primarySchedule) {
+          metaParts.push(subtitleText);
+        }
+      }
+      const nextStr = task.enabled && task.autoDispatchAt ? formatShortTimestamp(task.autoDispatchAt) : "";
+      if (nextStr) metaParts.push(`预计触发 ${nextStr}`);
+      const lastStr = formatShortTimestamp(task.lastRunAt);
+      if (lastStr) metaParts.push(`上次执行 ${lastStr}`);
 
       const scheduleMeta = doc.createElement("div");
-      scheduleMeta.className = "gem-ws-meta-sub";
-      scheduleMeta.textContent = task.schedule || task.cadence;
+      scheduleMeta.className = "gem-ws-scheduled-meta-row";
+      metaParts.forEach((part, idx) => {
+        if (idx > 0) {
+          const sep = doc.createElement("span");
+          sep.className = "gem-ws-scheduled-meta-sep";
+          sep.textContent = "·";
+          scheduleMeta.appendChild(sep);
+        }
+        const span = doc.createElement("span");
+        span.textContent = part;
+        scheduleMeta.appendChild(span);
+      });
 
       const actions = doc.createElement("div");
       actions.className = "gem-ws-card-actions";
+
+      const runBtn = doc.createElement("button");
+      runBtn.type = "button";
+      runBtn.className = "gem-ws-btn gem-ws-btn--tonal";
+      runBtn.setAttribute("data-scheduled-run", task.id);
+      runBtn.disabled = isBusy;
+      runBtn.textContent = isRunning ? "执行中…" : "立即执行";
+      runBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void runScheduledTaskNow(task.id);
+      });
+      actions.appendChild(runBtn);
+
+      if (resultCid) {
+        const openBtn = doc.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = task.hasUnreadRun
+          ? "gem-ws-btn gem-ws-btn--primary"
+          : "gem-ws-btn gem-ws-btn--ghost";
+        openBtn.setAttribute("data-scheduled-open-chat", resultCid);
+        openBtn.textContent = task.hasUnreadRun ? "查看新结果" : "查看结果";
+        openBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          openScheduledTaskResult(task, resultCid);
+        });
+        actions.appendChild(openBtn);
+      }
 
       const toggleBtn = doc.createElement("button");
       toggleBtn.type = "button";
@@ -3120,7 +3840,7 @@ export function createSecondaryViews(options = {}) {
       toggleBtn.setAttribute("role", "switch");
       toggleBtn.setAttribute("aria-checked", task.enabled ? "true" : "false");
       toggleBtn.setAttribute("data-scheduled-toggle", task.id);
-      toggleBtn.disabled = pendingScheduledIds.has(task.id);
+      toggleBtn.disabled = isBusy;
       toggleBtn.textContent = task.enabled ? UI_COPY.workspace.enabled : UI_COPY.workspace.disabled;
       toggleBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
@@ -3131,6 +3851,7 @@ export function createSecondaryViews(options = {}) {
       editBtn.type = "button";
       editBtn.className = "gem-ws-btn gem-ws-btn--ghost";
       editBtn.setAttribute("data-scheduled-edit", task.id);
+      editBtn.disabled = isBusy;
       editBtn.textContent = UI_COPY.workspace.edit;
       editBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
@@ -3142,6 +3863,7 @@ export function createSecondaryViews(options = {}) {
       delBtn.className = "gem-ws-btn gem-ws-btn--danger";
       delBtn.setAttribute("data-scheduled-delete", task.id);
       delBtn.setAttribute("aria-label", `删除 ${task.title}`);
+      delBtn.disabled = isBusy;
       setIconHtml(delBtn, Icons.trash);
       delBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
@@ -3153,8 +3875,32 @@ export function createSecondaryViews(options = {}) {
       actions.appendChild(delBtn);
 
       card.appendChild(head);
-      card.appendChild(promptP);
-      if (scheduleMeta.textContent) card.appendChild(scheduleMeta);
+      if (promptP) card.appendChild(promptP);
+      if (metaParts.length > 0) card.appendChild(scheduleMeta);
+
+      if (Array.isArray(task.runHistory) && task.runHistory.length > 1) {
+        const histRow = doc.createElement("div");
+        histRow.className = "gem-ws-scheduled-history";
+        const hLabel = doc.createElement("span");
+        hLabel.className = "gem-ws-scheduled-history-label";
+        hLabel.textContent = "历史送达：";
+        histRow.appendChild(hLabel);
+        for (const entry of task.runHistory.slice(0, 3)) {
+          const hBtn = doc.createElement("button");
+          hBtn.type = "button";
+          hBtn.className = "gem-ws-scheduled-history-link";
+          hBtn.setAttribute("data-scheduled-history-cid", entry.cid);
+          const tag = formatShortTimestamp(entry.triggeredAt) || entry.cid.slice(0, 8);
+          hBtn.textContent = tag;
+          hBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation?.();
+            openScheduledTaskResult(task, entry.cid);
+          });
+          histRow.appendChild(hBtn);
+        }
+        card.appendChild(histRow);
+      }
+
       card.appendChild(actions);
       list.appendChild(card);
     }
@@ -3576,6 +4322,8 @@ export function createSecondaryViews(options = {}) {
     closeScheduledModal,
     submitScheduledTask,
     toggleScheduledTask,
+    runScheduledTaskNow,
+    openScheduledTaskResult,
     deleteScheduledTask,
     loadDailyBrief,
     refreshDailyBrief,

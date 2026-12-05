@@ -759,15 +759,25 @@ test("M12-3: 个性化定制正确跳转 saved-info、管理员入口按 role �
   assert.equal(denied.allowed, false);
   assert.notEqual(h.store.getState().view, "admin");
 
-  // 侧边栏已按官方纯净结构移除红框项（定时任务/每日简报/Gems/扩展/个性化），但路由解析兼容仍保持正确跳转
+  // 侧边栏保留官方一级入口（我的内容 / 图像创作 / 定时任务 / 笔记本），其余非一级项仍支持路由解析兼容跳转
+  assert.ok(
+    h.container.querySelector('[data-nav-key="scheduled"]'),
+    "侧边栏应展示“定时任务”一级入口",
+  );
+  assert.equal(resolveNavTargetView("scheduled"), "scheduled");
   assert.equal(resolveNavTargetView("personalization"), "saved-info");
-  for (const removedKey of ["scheduled", "daily-brief", "gems", "extensions", "personalization"]) {
+  for (const removedKey of ["daily-brief", "gems", "extensions", "personalization"]) {
     assert.equal(
       h.container.querySelector(`[data-nav-key="${removedKey}"]`),
       null,
       `侧边栏严禁展示已移除红框项 ${removedKey}`,
     );
   }
+  h.store.setUnreadScheduledCount(2);
+  const schedBadge = h.container.querySelector('[data-scheduled-unread-badge="2"]');
+  assert.ok(schedBadge, "存在未读定时任务送达结果时侧边栏应展示未读角标");
+  h.store.setUnreadScheduledCount(0);
+  assert.equal(h.container.querySelector('[data-scheduled-unread-badge]'), null);
   const persNav = await sidebar.navigateToView("personalization");
   assert.equal(persNav.allowed, true);
   assert.equal(h.store.getState().view, "saved-info");
@@ -1339,13 +1349,15 @@ test("M12-5: 我的内容、图像创作台（参考图流式上传/取消/重�
     h.overlays.getActiveToasts().some((t) => t.message === UI_COPY.streaming.stoppedRetained),
   );
 
-  // 3) 定时任务：筛选 + 模态框托管 + 启停写失败原子回滚
+  // 3) 定时任务：筛选 + 结构化模态框托管 + 启停写失败原子回滚 + 立即执行与未读结果跳转
   assert.deepEqual(SCHEDULED_FILTERS, ["all", "active", "paused"]);
   assert.equal(normalizeScheduledFilter("bad"), "all");
   await secondary.setView("scheduled");
   assert.equal(secondary.getState().scheduled.items.length, 1);
   secondary.openScheduledModal(null);
   assert.equal(h.overlays.has(SCHEDULED_MODAL_OVERLAY_ID), true);
+  assert.ok(h.doc.body.querySelector('[data-scheduled-repeat-select="true"]'), "应渲染重复频率选择器");
+  assert.ok(h.doc.body.querySelector('[data-scheduled-time-input="true"]'), "应渲染精确到分时间选择器");
   await h.overlays.handleKeydown({ key: "Escape" });
   assert.equal(h.overlays.has(SCHEDULED_MODAL_OVERLAY_ID), false);
 
@@ -1599,10 +1611,10 @@ test("M12-7: 全部 12 类空态完整覆盖 UI_COPY.emptyStates 与直接行动
     }
   }
 
-  assert.equal(SIDEBAR_NAV_ITEMS.length, 4);
+  assert.equal(SIDEBAR_NAV_ITEMS.length, 5);
   assert.deepEqual(
     SIDEBAR_NAV_ITEMS.map((i) => i.key),
-    ["library", "images", "notebooks", "admin"],
+    ["library", "images", "scheduled", "notebooks", "admin"],
   );
   assert.equal(resolveNavTargetView("personalization"), "saved-info");
 });
@@ -2554,4 +2566,81 @@ test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 V
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("M12-16: 定时任务立即执行（Run now）、未读新结果标记清除与历史送达跳转", async () => {
+  const h = createHarness();
+  const jumped = [];
+  const startedRuns = [];
+  const readMarked = [];
+  const api = {
+    async listScheduledTasks() {
+      return {
+        counts: { all: 1, active: 1, paused: 0 },
+        unreadCount: 1,
+        items: [
+          {
+            id: "uuid-sched-a",
+            title: "每日 AI 早报",
+            prompt: "汇总过去 24 小时 AI 头条",
+            schedule: "每天 08:30",
+            repeatMode: "daily",
+            runTime: "08:30",
+            autoDispatchAt: Date.now() + 3600_000,
+            exactMinute: true,
+            status: "active",
+            enabled: true,
+            cid: "cid_prev_1",
+            lastRunCid: "cid_prev_1",
+            hasUnreadRun: true,
+            runHistory: [
+              { cid: "cid_prev_1", triggeredAt: new Date().toISOString(), source: "auto_schedule" },
+              { cid: "cid_prev_0", triggeredAt: new Date(Date.now() - 86400_000).toISOString(), source: "manual_run" },
+            ],
+          },
+        ],
+      };
+    },
+    async runScheduledTaskNow(id) {
+      return { ok: true, id, cid: "cid_run_now_2", requestId: "watch_2", triggeredAt: new Date().toISOString() };
+    },
+    async markScheduledTaskRead(id) {
+      readMarked.push(id);
+      return { ok: true, id, unreadCount: 0 };
+    },
+  };
+
+  const secondary = createSecondaryViews({
+    container: h.container,
+    store: h.store,
+    drafts: h.drafts,
+    overlays: h.overlays,
+    api,
+    doc: h.doc,
+    win: h.win,
+    initialView: "scheduled",
+    autoLoad: true,
+    onJumpToChat: (payload) => jumped.push(payload),
+    onScheduledRunStarted: (payload) => startedRuns.push(payload),
+  });
+  await secondary.mount(h.container);
+  await secondary.loadScheduledTasks({ force: true });
+
+  assert.equal(h.store.getState().unreadScheduledCount, 1);
+  assert.ok(h.container.querySelector('[data-scheduled-unread-pill="uuid-sched-a"]'), "应展示有新结果徽章");
+  assert.ok(h.container.querySelector('[data-scheduled-run="uuid-sched-a"]'), "应展示立即执行按钮");
+  assert.ok(h.container.querySelector('[data-scheduled-open-chat="cid_prev_1"]'), "应展示查看新结果按钮");
+
+  const opened = secondary.openScheduledTaskResult(secondary.getState().scheduled.items[0]);
+  assert.equal(opened, true);
+  assert.equal(h.store.getState().unreadScheduledCount, 0);
+  assert.deepEqual(readMarked, ["uuid-sched-a"]);
+  assert.equal(jumped[0]?.cid, "cid_prev_1");
+
+  const runRes = await secondary.runScheduledTaskNow("uuid-sched-a");
+  assert.equal(runRes.ok, true);
+  assert.equal(runRes.cid, "cid_run_now_2");
+  assert.equal(startedRuns[0]?.cid, "cid_run_now_2");
+  assert.equal(secondary.getState().scheduled.items[0].lastRunCid, "cid_run_now_2");
+  secondary.destroy();
 });

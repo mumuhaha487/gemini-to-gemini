@@ -2782,12 +2782,31 @@ html.dark .gem-elicit-answered-note {
   background: var(--surface-container, #f0f4f9);
   border: 1px solid rgba(0, 0, 0, 0.06);
   color: var(--on-surface, #1f1f1f);
+  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+}
+
+.gem-scheduled-task-chip.is-clickable {
+  cursor: pointer;
+}
+
+.gem-scheduled-task-chip.is-clickable:hover {
+  background: #e4ebf5;
+  border-color: rgba(26, 115, 232, 0.28);
+}
+
+.gem-scheduled-task-chip.is-clickable:active {
+  transform: scale(0.99);
 }
 
 html.dark .gem-scheduled-task-chip {
   background: #282a2c;
   border-color: rgba(255, 255, 255, 0.1);
   color: #e3e3e3;
+}
+
+html.dark .gem-scheduled-task-chip.is-clickable:hover {
+  background: #33363a;
+  border-color: rgba(138, 180, 248, 0.35);
 }
 
 .gem-scheduled-task-left {
