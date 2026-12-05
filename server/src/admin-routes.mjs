@@ -971,6 +971,14 @@ export function createAdminRouter({
       if (!enabled || hasPasswordPatch) {
         dbHandle.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(id);
       }
+      if (!enabled && bridgeStore) {
+        try {
+          const rev = bridgeStore.revokeAllForUser(id, { deleteHosts: false });
+          for (const hid of rev.hostIds || []) {
+            bridgeGateway?.disconnectHost?.(hid, "owner_disabled");
+          }
+        } catch {}
+      }
 
       const remoteNodeMap = buildRemoteNodeMap();
       const updated = dbHandle
@@ -1004,6 +1012,14 @@ export function createAdminRouter({
         throw createRouteError(404, "NOT_FOUND", "用户不存在");
       }
       dbHandle.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(id);
+      if (bridgeStore) {
+        try {
+          const rev = bridgeStore.revokeAllForUser(id, { deleteHosts: true });
+          for (const hid of rev.hostIds || []) {
+            bridgeGateway?.disconnectHost?.(hid, "owner_deleted");
+          }
+        } catch {}
+      }
       dbHandle.prepare("DELETE FROM users WHERE id = ?").run(id);
       res.json({ ok: true, id, deleted: true });
     } catch (err) {

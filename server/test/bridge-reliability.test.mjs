@@ -221,6 +221,7 @@ test("strict assistant-only interception prevents fs_read recursion, ignores pro
 
     // 5. Circuit breaker trips after 2 consecutive failures on same action (read_only denies shell_exec twice!)
     let followUpCalls = 0;
+    let sawCircuitTrippedExplain = false;
     const cycle = await executeBridgeInterceptCycle({
       assistantText: `<local_bridge_call>{"call_id":"fail_1","session":"s1","token":"${tok.plaintextToken}","action":"shell_exec","args":{"command":"dir"}}</local_bridge_call>`,
       role: "assistant",
@@ -228,8 +229,12 @@ test("strict assistant-only interception prevents fs_read recursion, ignores pro
       localConvId: "conv_cb",
       bridgeStore: store,
       bridgeGateway: gateway,
-      continueWithPromptFn: async () => {
+      continueWithPromptFn: async (_msg, meta) => {
         followUpCalls += 1;
+        if (meta?.circuitTripped) {
+          sawCircuitTrippedExplain = true;
+          return { assistantMarkdown: "当前为只读模式，已停止重试并告知用户。" };
+        }
         return {
           assistantMarkdown: `<local_bridge_call>{"call_id":"fail_2","session":"s1","token":"${tok.plaintextToken}","action":"shell_exec","args":{"command":"dir"}}</local_bridge_call>`,
         };
@@ -238,7 +243,9 @@ test("strict assistant-only interception prevents fs_read recursion, ignores pro
     assert.equal(cycle.intercepted, true);
     assert.equal(cycle.steps.length, 2);
     assert.equal(cycle.circuitTripped, true);
-    assert.equal(followUpCalls, 1);
+    assert.equal(sawCircuitTrippedExplain, true);
+    assert.equal(followUpCalls, 2);
+    assert.ok(cycle.finalAssistantText.includes("只读模式"));
 
     const cb = new BridgeCircuitBreaker(2);
     assert.equal(cb.recordResult("fs_write", false).tripped, false);
@@ -325,4 +332,92 @@ test("16KB UTF-8 truncation, 35s offline host detection, and real OS child+grand
 
   assert.equal(isPidAlive(pids.childPid), false, "child process must be dead after tree kill");
   assert.equal(isPidAlive(pids.grandPid), false, "grandchild process must be dead after tree kill");
+});
+
+test("hardening: Windows path silent control-char repair (\\t/\\n), concurrent step_001 dispatch_id isolation, numeric timestamp, and token revoke cancels in-flight", async () => {
+  // 1. JSON.parse silently parses D:\temp\new.txt into tab/newline control chars -> MUST detect & repair!
+  const silentCorrupt = `{ "call_id": "win_ctrl_1", "action": "fs_read", "args": { "path": "D:\\temp\\new.txt" } }`;
+  const repaired = parseBridgeCallJsonSafe(silentCorrupt);
+  assert.equal(repaired.ok, true);
+  assert.equal(repaired.repaired, true);
+  assert.equal(repaired.data.args.path, "D:\\temp\\new.txt");
+
+  // 2. Concurrent identical call_id ("step_001") across two conversations MUST NOT collide thanks to unique dispatch_id!
+  const db = createTestDb();
+  const store = createBridgeStore(db);
+  const gateway = createBridgeGateway({ bridgeStore: store, nodeType: "master" });
+  try {
+    const bound = store.registerOrBindHost({ ownerUserId: "u1", deviceName: "WIN-CONC", permissionMode: "full_unrestricted" });
+    store.touchHostHeartbeat(bound.host.hostId);
+    const tok = store.createAccessToken({ hostId: bound.host.hostId, ownerUserId: "u1", tokenType: "perm" });
+
+    const p1 = gateway.dispatchCall({
+      hostId: bound.host.hostId,
+      tokenId: tok.token.tokenId,
+      callerUserId: "u1",
+      localConvId: "conv_a",
+      callId: "step_001",
+      action: "ping",
+      args: { tag: "a" },
+      permissionMode: "full_unrestricted",
+      timeoutMs: 3000,
+    });
+    const p2 = gateway.dispatchCall({
+      hostId: bound.host.hostId,
+      tokenId: tok.token.tokenId,
+      callerUserId: "u1",
+      localConvId: "conv_b",
+      callId: "step_001",
+      action: "ping",
+      args: { tag: "b" },
+      permissionMode: "full_unrestricted",
+      timeoutMs: 3000,
+    });
+
+    const polled = await gateway.pollCommandsForHost(bound.host.hostId, { holdMs: 500, max: 4 });
+    assert.equal(polled.calls.length, 2);
+    assert.equal(typeof polled.calls[0].timestamp, "number");
+    assert.ok(polled.calls[0].dispatch_id);
+    assert.notEqual(polled.calls[0].dispatch_id, polled.calls[1].dispatch_id);
+
+    // Resolve out-of-order using dispatch_id -> each promise receives its exact matched output!
+    gateway.submitHostResult(bound.host.hostId, {
+      dispatch_id: polled.calls[1].dispatch_id,
+      call_id: "step_001",
+      status: "ok",
+      exit_code: 0,
+      output: "result_b",
+    });
+    gateway.submitHostResult(bound.host.hostId, {
+      dispatch_id: polled.calls[0].dispatch_id,
+      call_id: "step_001",
+      status: "ok",
+      exit_code: 0,
+      output: "result_a",
+    });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.output, "result_a");
+    assert.equal(r2.output, "result_b");
+
+    // 3. Revoking a token cancels queued/in-flight calls immediately!
+    const doomedP = gateway.dispatchCall({
+      hostId: bound.host.hostId,
+      tokenId: tok.token.tokenId,
+      callerUserId: "u1",
+      localConvId: "conv_rev",
+      callId: "step_revoke",
+      action: "ping",
+      args: {},
+      permissionMode: "full_unrestricted",
+      timeoutMs: 5000,
+    });
+    store.revokeToken(tok.token.tokenId, "u1");
+    gateway.cancelCallsForToken(tok.token.tokenId, "token_revoked");
+    const doomedRes = await doomedP;
+    assert.equal(doomedRes.status, "denied");
+    assert.equal(doomedRes.reason, "token_revoked");
+  } finally {
+    gateway.dispose();
+  }
 });

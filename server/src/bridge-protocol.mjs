@@ -103,6 +103,22 @@ export function repairWindowsJsonBackslashes(rawText) {
   return out;
 }
 
+function hasCorruptedWindowsPathControlChars(val) {
+  if (typeof val === "string") {
+    // Detects e.g. "D:\temp\new.txt" parsed by JSON.parse as "D:<TAB>emp<LF>ew.txt"
+    const looksLikeWinStart = /^[A-Za-z]:[\x08\x09\x0a\x0c\x0d\\]/.test(val) || /^\\[\x08\x09\x0a\x0c\x0d\\]/.test(val);
+    if (looksLikeWinStart && /[\x08\x09\x0a\x0c\x0d]/.test(val)) {
+      return true;
+    }
+    return false;
+  }
+  if (Array.isArray(val)) return val.some(hasCorruptedWindowsPathControlChars);
+  if (val && typeof val === "object") {
+    return Object.values(val).some(hasCorruptedWindowsPathControlChars);
+  }
+  return false;
+}
+
 export function parseBridgeCallJsonSafe(rawJsonText) {
   const cleaned = String(rawJsonText ?? "").trim();
   if (!cleaned) {
@@ -111,6 +127,17 @@ export function parseBridgeCallJsonSafe(rawJsonText) {
   try {
     const parsed = JSON.parse(cleaned);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      // Even if JSON.parse succeeded, paths like "D:\temp\new.txt" contain valid JSON escapes (\t, \n)
+      // that silently corrupt Windows paths into control chars! Repair and re-parse cleanly.
+      if (hasCorruptedWindowsPathControlChars(parsed)) {
+        try {
+          const repairedText = repairWindowsJsonBackslashes(cleaned);
+          const reparsed = JSON.parse(repairedText);
+          if (reparsed && typeof reparsed === "object" && !Array.isArray(reparsed)) {
+            return { ok: true, data: reparsed, repaired: true };
+          }
+        } catch {}
+      }
       return { ok: true, data: parsed, repaired: false };
     }
     return { ok: false, error: "invalid_json", detail: "JSON root must be an object" };
@@ -583,6 +610,16 @@ export async function executeBridgeInterceptCycle({
 
     if (breakerState.tripped) {
       circuitTripped = true;
+      if (typeof continueWithPromptFn === "function") {
+        try {
+          const finalExplain = await continueWithPromptFn(resultMessage, {
+            step: step + 1,
+            lastResult: resultPayload,
+            circuitTripped: true,
+          });
+          currentText = String(finalExplain?.assistantMarkdown ?? finalExplain?.turn?.markdown ?? finalExplain ?? "");
+        } catch {}
+      }
       break;
     }
 

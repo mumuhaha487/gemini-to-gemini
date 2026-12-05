@@ -415,3 +415,25 @@ test("in-flight bridge drain lock waits for active bridge call before executing 
     bridgeGateway.dispose();
   }
 });
+
+test("hardening: 25KB oversized latestUserMessage still strictly respects <=20KB flat packer hard cap", () => {
+  const db = createTestDbWithSlots();
+  const mgr = createConversationMigrationManager({ dbHandle: db });
+
+  mgr.ensureLogicalConversation({
+    localConvId: "huge_msg_1",
+    ownerUserId: "u1",
+    activeSlotId: "slot_a",
+    upstreamConvId: "huge_msg_1",
+  });
+  mgr.appendCleanTurn("huge_msg_1", { role: "user", markdown: "前文目标" });
+  mgr.appendCleanTurn("huge_msg_1", { role: "assistant", markdown: "前文回答" });
+
+  const hugePrompt = "超长用户消息测试".repeat(1400); // ~33.6KB UTF-8
+  const packed = mgr.packFlatMigrationContext("huge_msg_1", hugePrompt);
+  assert.ok(
+    packed.bytes <= MAX_MIGRATION_CONTEXT_BYTES,
+    `expected hard cap <= ${MAX_MIGRATION_CONTEXT_BYTES}, got ${packed.bytes}`
+  );
+  assert.ok(Buffer.byteLength(packed.text, "utf8") <= MAX_MIGRATION_CONTEXT_BYTES);
+});

@@ -11,16 +11,14 @@ pub fn derive_mac_key(salt: &str, host_secret: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Canonical JSON serialization with lexicographically sorted object keys,
-/// 100% wire-compatible with Node `bridge-store.mjs` `canonicalizeArgs`.
-pub fn canonicalize_json(val: &Value) -> String {
+fn canonicalize_value(val: &Value) -> String {
     match val {
-        Value::Null => "{}".to_string(),
+        Value::Null => "null".to_string(),
         Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
         Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(canonicalize_json).collect();
+            let items: Vec<String> = arr.iter().map(canonicalize_value).collect();
             format!("[{}]", items.join(","))
         }
         Value::Object(map) => {
@@ -30,15 +28,22 @@ pub fn canonicalize_json(val: &Value) -> String {
                 .into_iter()
                 .map(|k| {
                     let k_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
-                    let v_json = match &map[k] {
-                        Value::Null => "null".to_string(),
-                        other => canonicalize_json(other),
-                    };
+                    let v_json = canonicalize_value(&map[k]);
                     format!("{k_json}:{v_json}")
                 })
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
+    }
+}
+
+/// Canonical JSON serialization with lexicographically sorted object keys,
+/// 100% wire-compatible with Node `bridge-store.mjs` `canonicalizeArgs`:
+/// top-level `null` serializes as `"{}"`, while nested `null` inside objects or arrays serializes as `"null"`.
+pub fn canonicalize_json(val: &Value) -> String {
+    match val {
+        Value::Null => "{}".to_string(),
+        other => canonicalize_value(other),
     }
 }
 
@@ -87,6 +92,17 @@ mod tests {
         let b = json!({ "a": 1, "b": 2 });
         assert_eq!(canonicalize_json(&a), "{\"a\":1,\"b\":2}");
         assert_eq!(canonicalize_json(&a), canonicalize_json(&b));
+
+        // Top-level null -> "{}", nested null in object & array -> "null" (100% Node parity)
+        assert_eq!(canonicalize_json(&Value::Null), "{}");
+        assert_eq!(
+            canonicalize_json(&json!({ "status": "timeout", "exit_code": null })),
+            "{\"exit_code\":null,\"status\":\"timeout\"}"
+        );
+        assert_eq!(
+            canonicalize_json(&json!([null, { "a": null, "b": [null, 1] }])),
+            "[null,{\"a\":null,\"b\":[null,1]}]"
+        );
 
         let key = derive_mac_key("salt123", "secret456");
         assert_eq!(key.len(), 64);

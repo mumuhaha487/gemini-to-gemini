@@ -17,7 +17,7 @@
 > On first launch without custom environment overrides, the platform initializes the administrator account as **`user` / `password`**. **Sign in and immediately navigate to Admin Console → Users to change both the admin username and set a strong password** (or override them before first launch via `-e ADMIN_INIT_USER=... -e ADMIN_INIT_PASSWORD=...`). Never expose default credentials on a public network!
 
 > **A self-hosted multi-user proxy & distributed multi-node account platform that recreates the official Google Gemini Web experience 1:1.**  
-> Powered by real browser automation (**one-command Docker deployment**, **Master/Slave distributed clustering**, **Linux native desktop Google Chrome + X11 genuine input & clipboard paste**, and **Windows / Linux Playwright Chromium**), featuring multi-slot account pooling, per-conversation multi-tab concurrency, direct sandboxed cloud Chrome (Computer Use) takeover, strict cross-user isolation, silent admin version update notifications, visual remote Google sign-in, zero-disk streaming media relay, optional local plain-text cache acceleration, and a lightweight native Android client with direct system sharing.
+> Powered by real browser automation (**one-command Docker deployment**, **Master/Slave distributed clustering**, **Linux native desktop Google Chrome + X11 genuine input & clipboard paste**, and **Windows / Linux Playwright Chromium**), featuring multi-slot account pooling, **multi-slot seamless lazy conversation migration**, per-conversation multi-tab concurrency, direct sandboxed cloud Chrome (Computer Use) takeover, **native Windows Desktop EXE (`desktop/`) with DPAPI-encrypted Local Bridge & dual-mode access tokens**, strict cross-user isolation, silent admin version update notifications, visual remote Google sign-in, zero-disk streaming media relay, optional local plain-text cache acceleration, and a lightweight native Android client with direct system sharing.
 
 <p align="center">
   <img src="./docs/assets/preview-home.jpg" alt="Gemini-to-Gemini Interface Preview" width="100%" />
@@ -35,13 +35,14 @@
 6. [Windows Source Deployment Guide](#6-windows-source-deployment-guide)
 7. [Linux (Ubuntu / Debian) Source Deployment Guide](#7-linux-ubuntu--debian-source-deployment-guide)
 8. [Android Client & Direct System Share Guide](#8-android-client--direct-system-share-guide)
-9. [First Launch & Web Admin Console Walkthrough](#9-first-launch--web-admin-console-walkthrough)
-10. [Environment Variables Reference](#10-environment-variables-reference)
-11. [Reverse Proxy & Tunnel Configuration](#11-reverse-proxy--tunnel-configuration)
-12. [Automated Tests & Local Development](#12-automated-tests--local-development)
-13. [Troubleshooting (FAQ)](#13-troubleshooting-faq)
-14. [Security, Privacy & Compliance](#14-security-privacy--compliance)
-15. [Community Links](#15-community-links)
+9. [Windows Desktop Client, Local Bridge & Multi-Slot Seamless Migration](#9-windows-desktop-client-local-bridge--multi-slot-seamless-migration)
+10. [First Launch & Web Admin Console Walkthrough](#10-first-launch--web-admin-console-walkthrough)
+11. [Environment Variables Reference](#11-environment-variables-reference)
+12. [Reverse Proxy & Tunnel Configuration](#12-reverse-proxy--tunnel-configuration)
+13. [Automated Tests & Local Development](#13-automated-tests--local-development)
+14. [Troubleshooting (FAQ)](#14-troubleshooting-faq)
+15. [Security, Privacy & Compliance](#15-security-privacy--compliance)
+16. [Community Links](#16-community-links)
 
 ---
 
@@ -160,14 +161,18 @@ gemini-to-gemini/
 ├── docs/
 │   └── assets/                   # README screenshots
 ├── android/                      # Lightweight native Android client (direct system Share to Gemini)
+├── desktop/                      # Native Tauri 2 Windows Desktop client & DPAPI Local Bridge agent (.exe + NSIS/ZIP)
+│   ├── src-tauri/                # Rust core (DPAPI, HMAC-SHA256, PowerShell UTF-8 executor, tray daemon)
+│   ├── ui/                       # Local shell UI (Gemini Luminous monochrome topbar & settings drawer)
+│   └── scripts/                  # Windows release packaging scripts (NSIS setup .exe + portable .zip)
 ├── server/
 │   ├── package.json              # Backend dependencies (Express / Playwright / Proxy Agents / Undici)
-│   ├── src/                      # Backend core (SlotPool, TaskBrowser, VersionChecker, ClusterManager, X11 input, etc.)
-│   └── test/                     # Backend unit tests (node:test, 110+ tests)
+│   ├── src/                      # Backend core (SlotPool, BridgeStore/Gateway/Protocol, ConversationMigration, ClusterManager, etc.)
+│   └── test/                     # Backend unit tests (node:test, 134+ tests)
 └── web/
     ├── package.json              # Frontend dependencies (Vite / Marked / KaTeX / Highlight.js / DOMPurify)
-    ├── src/                      # 1:1 Gemini Web UI, Admin Console, and Cluster UI
-    └── test/                     # Frontend unit tests (node:test, 87+ tests)
+    ├── src/                      # 1:1 Gemini Web UI, Bridge & Token Manager (#/bridge), Admin Console, Cluster UI
+    └── test/                     # Frontend unit tests (node:test, 89+ tests)
 ```
 
 ---
@@ -575,7 +580,55 @@ The [`android/`](./android) directory contains a lightweight native Android clie
 
 ---
 
-## 9. First Launch & Web Admin Console Walkthrough
+## 9. Windows Desktop Client, Local Bridge & Multi-Slot Seamless Migration
+
+### 9.1 Windows Desktop Client (`desktop/`) — Installer & Portable Editions
+
+The [`desktop/`](./desktop) directory provides a native **Tauri 2 (Rust + Microsoft Edge WebView2)** Windows x64 desktop application available in **two distribution formats**:
+
+| Format | Artifact Name | Highlights |
+| :--- | :--- | :--- |
+| **Windows Installer** | `Gemini-Desktop-1.5.0-x64-setup.exe` | Bilingual (Simplified Chinese / English) NSIS wizard installing per-user into `%LOCALAPPDATA%\GeminiDesktop` (zero UAC friction), with Start Menu & Desktop shortcuts, clean Windows Uninstaller, and safe upgrade termination. |
+| **Portable Archive** | `Gemini-Desktop-1.5.0-x64-portable.zip` | Extract anywhere and double-click `gemini-desktop.exe` directly—no installation required. |
+
+**Key Desktop Capabilities**:
+- **Custom Server URL**: Enter any self-hosted domain or LAN IP (`https://gemini.example.com`, `192.168.x.x:18848`) on first launch; switch servers anytime without rebuilding.
+- **Windows DPAPI Encryption**: `HOST_SECRET` is encrypted via Windows native `CryptProtectData` (`CRYPTPROTECT_UI_FORBIDDEN`) and atomically written to `%APPDATA%\GeminiDesktop\config.json`—zero plaintext secrets on disk.
+- **System Tray Daemon & Single-Instance Guard**: Closing the window minimizes to the Windows system tray so the Local Bridge keeps running continuously in the background; launching a second copy cleanly focuses the existing window.
+- **Hardened Local Execution Engine**: PowerShell UTF-8 via `-EncodedCommand` (UTF-16LE Base64, preserving quotes/Chinese/newlines), bounded pipe readers, `taskkill /T /F` full process-tree cleanup on timeout, 16KB UTF-8 output truncation, native Win32 `ShellExecuteW` for `open_app` (zero `cmd.exe` injection), binary file NUL guard on `fs_read`, strict workspace path sandbox (`workspace_standard`), and 100-entry `dispatch_id` idempotency cache.
+
+**Build Both Installer & Portable ZIP Locally (Windows x64)**:
+
+```powershell
+# Requires Rust toolchain (x86_64-pc-windows-gnu or msvc) + NSIS (makensis.exe)
+powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -OutDir .\desktop\release
+```
+
+### 9.2 Local Bridge & Dual-Mode Access Tokens (`#/bridge`)
+
+Open **Settings → Local Bridge & Tokens (`#/bridge`)** in the Web UI (always served by the **Master** node; Slave nodes reject `/api/bridge/*` with `400`):
+
+1. **Bind Host**: Click **+ Bind Local PC**, enter a device name and default workspace directory, then copy the one-time **Host Binding JSON** (which includes `serverUrl`, `hostId`, `hostSecret`, `hostSecretSalt`, and `workspaceDir`) into the Windows Desktop EXE and click **Parse & Fill → Save**.
+2. **Two-Layer Key Separation**:
+   - **Host Root Key (`HOST_SECRET`)**: Authenticates the Windows Desktop EXE ↔ Master (HTTP Long-Polling + 15s heartbeat + optional WSS with auto-fallback) and derives the bidirectional **HMAC-SHA256** signing key (with ±30s timestamp window & anti-replay nonces).
+   - **Dual-Mode Access Tokens**:
+     - **Temporary Tokens (`g2g_tmp_...`)**: Configurable presets (`2h` / `24h` / `7d` / `30d`, hard-capped at 30 days) + **One-Click Copy Init Prompt** (`[LOCAL_BRIDGE_INIT]`).
+     - **Permanent Tokens (`g2g_perm_...`)**: Displayed **once** in a non-dismissible modal (both "Copy Token" and "Copy Full Init Prompt"); only a salted SHA-256 hash is stored in SQLite, and lists show masked prefixes only.
+3. **Flexible Permission & Scope Controls**: Switch live between `read_only`, `workspace_standard`, and **`full_unrestricted` (zero-prompt full access)** as well as `owner_only` vs **`any_caller` (cross-account token access)**—paired with clear risk callouts, **One-Click Pause** (web + Windows tray), and instant token revocation that immediately cancels queued/in-flight calls.
+4. **Safe Assistant-Only Protocol Interceptor**: Only intercepts closed `<local_bridge_call>...</local_bridge_call>` blocks emitted by the `assistant` carrying a genuine verified token (ignoring user messages, `[LOCAL_BRIDGE_RESULT]` echoes, and tutorial examples), auto-repairs unescaped Windows paths (`D:\temp\new.txt`), executes at most 1 block per turn, and trips a 2-consecutive-failure circuit breaker with a clean final explanation turn.
+
+### 9.3 Multi-Slot Seamless Lazy Migration
+
+When an administrator reassigns a user from **Slot A** to **Slot B** (or across multiple hops `Slot A → Slot B → Slot C → Slot A`), existing conversations continue seamlessly without manual re-explanation:
+
+- **Decoupled Identity**: Each conversation keeps a stable `local_conv_id` while dynamically updating `(active_slot_id, upstream_conv_id)` on the first new user message (**lazy migration**).
+- **Clean Timeline & 20KB Flat Context Packer**: `conversation_turns` stores only clean user/assistant turns (never leaking `[SLOT_MIGRATION_CONTEXT]` on page reload). On migration, the Master packs a strict `<= 20KB` 3-section context (single-layer early summary + cloud attachment placeholders + recent 4–6 clean turns + active bridge session anchor if bound).
+- **Concurrency & Atomic Safety**: Guarded by a per-conversation mutex, an in-flight bridge drain lock, and two-phase atomic commit/rollback so failed migrations never corrupt history or create duplicate upstream threads.
+- **Top-Bar Route Badge**: Every active chat shows its current slot and latest upstream Gemini conversation ID (e.g., `Slot B · ID: 11 (Continued 1×)`). Clicking opens the **Migration Chain Popover** showing all hops (`Slot A:#1 → Slot B:#11`) with one-click copy buttons.
+
+---
+
+## 10. First Launch & Web Admin Console Walkthrough
 
 1. **Initial Admin Sign-In**: Open `http://<SERVER_IP>:18848`, sign in with the initialized admin account (`user` / `password` unless overridden), and **immediately change both username and password under Admin Console → Users**.
 2. **Optional Proxy Setup**: Defaults to `direct`. If needed, open **Admin Console → Proxy & Relay**, pick `HTTP` / `HTTPS` / `SOCKS5h`, enter host/port/optional auth, test connectivity, and save (takes effect immediately without restart).
@@ -584,7 +637,7 @@ The [`android/`](./android) directory contains a lightweight native Android clie
 
 ---
 
-## 10. Environment Variables Reference
+## 11. Environment Variables Reference
 
 All variables are **optional**; see [`.env.example`](./.env.example) for a clean template.
 
@@ -616,7 +669,7 @@ All variables are **optional**; see [`.env.example`](./.env.example) for a clean
 
 ---
 
-## 11. Reverse Proxy & Tunnel Configuration
+## 12. Reverse Proxy & Tunnel Configuration
 
 When serving HTTPS via **Nginx / Caddy / Cloudflare Tunnel / FRP**, make sure to:
 
@@ -657,9 +710,9 @@ server {
 
 ---
 
-## 12. Automated Tests & Local Development
+## 13. Automated Tests & Local Development
 
-Includes **195+ automated unit & integration tests** across backend (110+ tests covering multi-tab concurrency, cluster proxying, version checks, and isolation) and frontend (87+ tests), all using isolated temporary directories:
+Includes **230+ automated unit & integration tests** across backend (134+ tests covering multi-tab concurrency, Local Bridge tokens/HMAC/protocol/reliability, multi-slot lazy migration, cluster proxying, version checks, and isolation), frontend (89+ tests), and Windows Desktop Rust core (9 tests covering DPAPI, cross-language HMAC canonicalization, path sandbox, binary guard, PowerShell UTF-8 `-EncodedCommand`, and process-tree timeout cleanup):
 
 ```bash
 # Frontend tests
@@ -670,6 +723,9 @@ DATA_DIR=$(mktemp -d) npm run test:server
 
 # Backend tests (Windows PowerShell)
 $env:DATA_DIR = "$env:TEMP\gemini-test-data"; npm run test:server
+
+# Windows Desktop Rust core tests
+cargo test --manifest-path desktop/src-tauri/Cargo.toml
 ```
 
 Frontend Vite dev server with hot module reload:
@@ -680,7 +736,7 @@ npm run dev:web
 
 ---
 
-## 13. Troubleshooting (FAQ)
+## 14. Troubleshooting (FAQ)
 
 ### Q1: `Cannot find package 'node:sqlite'` on startup?
 - Upgrade to **Node.js >= 22.12.0** (`node -v`).
@@ -699,7 +755,7 @@ npm run dev:web
 
 ---
 
-## 14. Security, Privacy & Compliance
+## 15. Security, Privacy & Compliance
 
 1. **Never commit runtime state**: `data/` (containing `control.db` and browser `profile/` cookies) and `.env` are git-ignored—never force-commit them to any public repository.
 2. **Always use HTTPS in production**: Terminate TLS at your reverse proxy or tunnel and replace the default admin credentials immediately.
@@ -707,6 +763,6 @@ npm run dev:web
 
 ---
 
-## 15. Community Links
+## 16. Community Links
 
 - **[LINUX DO](https://linux.do/)** — A sincere, friendly, and professional developer & tech community

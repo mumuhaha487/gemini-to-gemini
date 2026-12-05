@@ -139,10 +139,36 @@ export function createBridgeRouter({
   sub.post("/host/pause", requireHostSecret, (req, res) => {
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
+      const nextPaused = Boolean(body.paused);
       const host = bridgeStore.updateHostConfig(
         req.bridgeHostId,
         req.bridgeHost.ownerUserId,
-        { paused: Boolean(body.paused) },
+        { paused: nextPaused },
+        { fromHostSecret: true }
+      );
+      if (nextPaused) {
+        bridgeGateway.cancelPendingForHost?.(req.bridgeHostId, "host_paused");
+      }
+      res.json({ ok: true, host });
+    } catch (err) {
+      sendBridgeError(res, err, 400, "FORBIDDEN");
+    }
+  });
+
+  // 5. Host Desktop Config Sync (syncs permissionMode / workspaceDir / deviceName edited in Windows EXE)
+  sub.post("/host/sync-config", requireHostSecret, (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const host = bridgeStore.updateHostConfig(
+        req.bridgeHostId,
+        req.bridgeHost.ownerUserId,
+        {
+          deviceName: body.deviceName ?? body.device_name,
+          osVersion: body.osVersion ?? body.os_version,
+          workspaceDir: body.workspaceDir ?? body.workspace_dir,
+          permissionMode: body.permissionMode ?? body.permission_mode,
+          transportMode: body.transportMode ?? body.transport_mode,
+        },
         { fromHostSecret: true }
       );
       res.json({ ok: true, host });
@@ -214,6 +240,9 @@ export function createBridgeRouter({
         },
         { isAdmin: req.user.role === "admin" }
       );
+      if (body.paused === true) {
+        bridgeGateway.cancelPendingForHost?.(req.params.hostId, "host_paused");
+      }
       res.json({ ok: true, host });
     } catch (err) {
       sendBridgeError(res, err, 400, "FORBIDDEN");
@@ -225,6 +254,8 @@ export function createBridgeRouter({
       const rotated = bridgeStore.rotateHostSecret(req.params.hostId, req.user.id, {
         isAdmin: req.user.role === "admin",
       });
+      // Immediately terminate active WS/pollers & fail stale commands signed with the old key!
+      bridgeGateway.disconnectHost?.(req.params.hostId, "host_secret_rotated");
       res.json({
         ok: true,
         host: rotated.host,
@@ -241,6 +272,7 @@ export function createBridgeRouter({
       const out = bridgeStore.deleteHost(req.params.hostId, req.user.id, {
         isAdmin: req.user.role === "admin",
       });
+      bridgeGateway.disconnectHost?.(req.params.hostId, "host_deleted");
       res.json(out);
     } catch (err) {
       sendBridgeError(res, err, 400, "FORBIDDEN");
@@ -258,17 +290,26 @@ export function createBridgeRouter({
     }
   });
 
+  function resolveRequestedTtlMs(body = {}) {
+    if (body.ttlMs !== undefined && body.ttlMs !== null && String(body.ttlMs).trim() !== "") {
+      return Number(body.ttlMs);
+    }
+    const ttlHours = body.ttlHours ?? body.ttl_hours;
+    if (ttlHours !== undefined && ttlHours !== null && String(ttlHours).trim() !== "") {
+      return Number(ttlHours) * 3600 * 1000;
+    }
+    const ttlSeconds = body.ttlSeconds ?? body.ttl_seconds;
+    if (ttlSeconds !== undefined && ttlSeconds !== null && String(ttlSeconds).trim() !== "") {
+      return Number(ttlSeconds) * 1000;
+    }
+    return DEFAULT_TMP_TOKEN_TTL_MS;
+  }
+
   sub.post("/hosts/:hostId/tokens", requireAuth, (req, res) => {
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const tokenType = String(body.tokenType ?? body.token_type ?? "tmp").trim().toLowerCase();
-      const ttlSeconds = body.ttlSeconds ?? body.ttl_seconds;
-      const ttlMs =
-        body.ttlMs !== undefined
-          ? Number(body.ttlMs)
-          : ttlSeconds !== undefined
-            ? Number(ttlSeconds) * 1000
-            : DEFAULT_TMP_TOKEN_TTL_MS;
+      const ttlMs = resolveRequestedTtlMs(body);
       const created = bridgeStore.createAccessToken({
         hostId: req.params.hostId,
         ownerUserId: req.user.id,
@@ -314,7 +355,7 @@ export function createBridgeRouter({
   sub.post("/hosts/:hostId/quick-prompt", requireAuth, (req, res) => {
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
-      const ttlMs = body.ttlMs !== undefined ? Number(body.ttlMs) : DEFAULT_TMP_TOKEN_TTL_MS;
+      const ttlMs = resolveRequestedTtlMs(body);
       const created = bridgeStore.createAccessToken({
         hostId: req.params.hostId,
         ownerUserId: req.user.id,
@@ -355,6 +396,7 @@ export function createBridgeRouter({
         isAdmin: req.user.role === "admin",
         hardDelete,
       });
+      bridgeGateway.cancelCallsForToken?.(req.params.tokenId, "token_revoked");
       res.json(out);
     } catch (err) {
       sendBridgeError(res, err, 400, "FORBIDDEN");
@@ -380,16 +422,41 @@ export function createBridgeRouter({
       if (!host) {
         return res.status(404).json({ ok: false, code: "NOT_FOUND", error: "桥接主机不存在" });
       }
-      if (req.user.role !== "admin" && host.ownerUserId !== req.user.id && host.accessScope !== "any_caller") {
-        return res.status(403).json({ ok: false, code: "FORBIDDEN", error: "当前账号无权操作该主机" });
+      const isOwnerOrAdmin = req.user.role === "admin" || host.ownerUserId === req.user.id;
+      let tokenId = "";
+      let effectivePermissionMode = host.permissionMode;
+
+      if (!isOwnerOrAdmin) {
+        // Cross-account callers MUST present a verified active g2g_tmp_ / g2g_perm_ token!
+        const presentedToken = String(body.token || req.headers["x-bridge-token"] || "").trim();
+        if (!presentedToken) {
+          return res.status(403).json({
+            ok: false,
+            code: "FORBIDDEN",
+            error: "跨账号调用本机桥接必须提供有效的访问令牌（g2g_tmp_ / g2g_perm_）",
+          });
+        }
+        const auth = bridgeStore.verifyAccessToken(presentedToken, { callerUserId: req.user.id });
+        if (!auth.ok || auth.host?.hostId !== host.hostId) {
+          return res.status(403).json({
+            ok: false,
+            code: "FORBIDDEN",
+            error: `访问令牌校验失败: ${auth.reason || "host_mismatch"}`,
+          });
+        }
+        tokenId = auth.token.tokenId;
+        effectivePermissionMode = auth.effectivePermissionMode;
       }
+
       const result = await bridgeGateway.dispatchCall({
         hostId: host.hostId,
+        tokenId,
         callerUserId: req.user.id,
         localConvId: String(body.localConvId || ""),
         callId: String(body.callId || ""),
         action: String(body.action || "ping"),
         args: body.args && typeof body.args === "object" ? body.args : {},
+        permissionMode: effectivePermissionMode,
         timeoutMs: body.timeoutMs ? Number(body.timeoutMs) : undefined,
       });
       res.json({ ok: true, result });

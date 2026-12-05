@@ -17,7 +17,7 @@
 > 首次启动未自定义环境变量时，系统默认初始化管理员为 **`user` / `password`**。**请务必在首次登录后立即进入「管理控制台 → 用户管理」修改管理员用户名与强密码**（或在启动前通过 `-e ADMIN_INIT_USER=... -e ADMIN_INIT_PASSWORD=...` 覆盖），严禁在公网保留默认账密！
 
 > **1:1 复刻 Google Gemini 官方网页版体验的自托管多用户代理与多机集群账号管理平台**  
-> 基于真实浏览器自动化操控（支持 **Docker 一键部署**、**Master/Slave 主从多机分布式集群**、**Linux 原生桌面 Google Chrome + X11 真实输入与剪贴板上传**、**Windows / Linux Playwright Chromium**），内置多槽位账号池、单槽位多标签页并发隔离、原生云端浏览器（Computer Use）安全直连与接管、跨用户会话强隔离、管理员版本更新提示、后台可视化远程登录、零媒体落盘流式中转、可选本地纯文本缓存加速，以及支持微信/相册直接分享的原生 Android 客户端。
+> 基于真实浏览器自动化操控（支持 **Docker 一键部署**、**Master/Slave 主从多机分布式集群**、**Linux 原生桌面 Google Chrome + X11 真实输入与剪贴板上传**、**Windows / Linux Playwright Chromium**），内置多槽位账号池、**多槽位对话无感懒迁移**、单槽位多标签页并发隔离、原生云端浏览器（Computer Use）安全直连与接管、**原生 Windows 桌面客户端（`desktop/`，支持 DPAPI 加密本机桥接与双模式访问令牌）**、跨用户会话强隔离、管理员版本更新提示、后台可视化远程登录、零媒体落盘流式中转、可选本地纯文本缓存加速，以及支持微信/相册直接分享的原生 Android 客户端。
 
 <p align="center">
   <img src="./docs/assets/preview-home.jpg" alt="Gemini-to-Gemini 界面预览" width="100%" />
@@ -35,13 +35,14 @@
 6. [Windows 源码部署与使用指南（完整命令）](#6-windows-源码部署与使用指南完整命令)
 7. [Linux（Ubuntu / Debian）源码部署与使用指南（完整命令）](#7-linuxubuntu--debian源码部署与使用指南完整命令)
 8. [Android 客户端与系统直接分享指南](#8-android-客户端与系统直接分享指南)
-9. [首次启动与 Web 管理后台使用说明](#9-首次启动与-web-管理后台使用说明)
-10. [环境变量完整参考](#10-环境变量完整参考)
-11. [反向代理与内网穿透建议](#11-反向代理与内网穿透建议)
-12. [自动化测试与本地开发](#12-自动化测试与本地开发)
-13. [常见问题排查（FAQ）](#13-常见问题排查faq)
-14. [安全、隐私与合规声明](#14-安全隐私与合规声明)
-15. [友情链接](#15-友情链接)
+9. [Windows 桌面端、本机桥接与多槽位无感迁移指南](#9-windows-桌面端本机桥接与多槽位无感迁移指南)
+10. [首次启动与 Web 管理后台使用说明](#10-首次启动与-web-管理后台使用说明)
+11. [环境变量完整参考](#11-环境变量完整参考)
+12. [反向代理与内网穿透建议](#12-反向代理与内网穿透建议)
+13. [自动化测试与本地开发](#13-自动化测试与本地开发)
+14. [常见问题排查（FAQ）](#14-常见问题排查faq)
+15. [安全、隐私与合规声明](#15-安全隐私与合规声明)
+16. [友情链接](#16-友情链接)
 
 ---
 
@@ -160,14 +161,18 @@ gemini-to-gemini/
 ├── docs/
 │   └── assets/                   # README 展示截图资源
 ├── android/                      # 原生 Android 客户端源码（支持微信/相册直接分享到 Gemini）
+├── desktop/                      # 原生 Tauri 2 Windows 桌面客户端与 DPAPI 本机桥接守护（安装包 + 免安装 ZIP）
+│   ├── src-tauri/                # Rust 核心（Windows DPAPI、HMAC-SHA256、PowerShell UTF-8 执行器、托盘守护）
+│   ├── ui/                       # 桌面端外壳界面（遵循 Gemini Luminous 黑白灰单色体系）
+│   └── scripts/                  # Windows 发布打包脚本（NSIS 安装包 .exe + 免安装压缩包 .zip）
 ├── server/
 │   ├── package.json              # 后端依赖（Express / Playwright / Proxy Agents / Undici）
-│   ├── src/                      # 后端核心源码（SlotPool、TaskBrowser、VersionChecker、ClusterManager、X11 输入等）
-│   └── test/                     # 后端单元测试（node:test，110+ 项用例）
+│   ├── src/                      # 后端核心源码（SlotPool、BridgeStore/Gateway/Protocol、ConversationMigration、ClusterManager 等）
+│   └── test/                     # 后端单元测试（node:test，134+ 项用例）
 └── web/
     ├── package.json              # 前端依赖（Vite / Marked / KaTeX / Highlight.js / DOMPurify）
-    ├── src/                      # 前端 1:1 官网 UI、管理控制台与主从集群管理界面源码
-    └── test/                     # 前端单元测试（node:test，87+ 项用例）
+    ├── src/                      # 前端 1:1 官网 UI、本地桥接管理（#/bridge）、管理控制台与主从集群界面源码
+    └── test/                     # 前端单元测试（node:test，89+ 项用例）
 ```
 
 ---
@@ -501,7 +506,7 @@ node --max-http-header-size=131072 server/src/server.mjs
    [Server] Gemini Native Relay Platform listening on http://[::]:18848 ...
    ```
 2. 打开浏览器访问：`http://localhost:18848`，使用默认账号 `user` / 密码 `password` 登录。
-3. **请务必第一时间进入左侧「管理控制台 → 用户管理」修改管理员用户名和密码**，然后再完成 Google 槽位远程登录（详见 [第 9 节](#9-首次启动与-web-管理后台使用说明)）。
+3. **请务必第一时间进入左侧「管理控制台 → 用户管理」修改管理员用户名和密码**，然后再完成 Google 槽位远程登录（详见 [第 10 节](#10-首次启动与-web-管理后台使用说明)）。
 
 > **Windows 后台常驻运行建议**：可使用 [PM2](https://pm2.keymetrics.io/)（`npm i -g pm2 && pm2 start server/src/server.mjs --name gemini-to-gemini --node-args="--max-http-header-size=131072"`）或使用 NSSM 注册为 Windows 服务。
 
@@ -662,7 +667,55 @@ sudo systemctl restart gemini-platform.service
 
 ---
 
-## 9. 首次启动与 Web 管理后台使用说明
+## 9. Windows 桌面端、本机桥接与多槽位无感迁移指南
+
+### 9.1 Windows 桌面客户端（`desktop/`）— 安装包与免安装版
+
+[`desktop/`](./desktop) 目录提供了基于 **Tauri 2（Rust + Microsoft Edge WebView2）** 构建的原生 Windows x64 桌面端，同时支持 **安装包版** 与 **免安装压缩包版**：
+
+| 发行形态 | 文件名 | 特点说明 |
+| :--- | :--- | :--- |
+| **Windows 安装包版** | `Gemini-Desktop-1.5.0-x64-setup.exe` | 中英文向导式 NSIS 安装器，默认安装到当前用户目录 `%LOCALAPPDATA%\GeminiDesktop`（无需管理员 UAC 弹窗），自动创建桌面与开始菜单快捷方式及系统卸载入口，覆盖升级时自动安全关闭旧进程。 |
+| **免安装压缩包版** | `Gemini-Desktop-1.5.0-x64-portable.zip` | 解压到任意目录后直接双击 `gemini-desktop.exe` 即可运行，绿色便携。 |
+
+**核心特性**：
+- **动态公网服务器地址**：首次启动输入您自托管部署的域名或内网 IP（如 `https://gemini.example.com` 或 `192.168.x.x:18848`，自动剥离多余路径/哈希），后续可随时一键切换。
+- **Windows DPAPI 原生加密落盘**：主机根密钥（`HOST_SECRET`）严格调用 Windows `CryptProtectData`（`CRYPTPROTECT_UI_FORBIDDEN`）加密后通过原子临时文件替换写入 `%APPDATA%\GeminiDesktop\config.json`，硬盘绝不明文存储任何密钥。
+- **系统托盘后台守护与单实例防重复**：关闭窗口自动最小化至 Windows 系统托盘持续保持本机桥接在线（托盘右键支持一键暂停/恢复/退出）；重复双击图标自动唤起已有窗口，避免启动多个重复轮询实例。
+- **高可靠本地执行引擎**：PowerShell 通过 UTF-16LE Base64 `-EncodedCommand` 强制 UTF-8 执行（彻底避免引号/换行/中文乱码）、管道有界读取防内存膨胀、超时自动 `taskkill /T /F` 清理整棵子进程树、16KB UTF-8 截断、使用 Win32 `ShellExecuteW` 安全实现 `open_app`（杜绝 `cmd.exe` 命令注入）、`fs_read` 自动识别二进制 NUL 字节保护、`workspace_standard` 严格沙箱路径归一化以及 100 条 `dispatch_id` 幂等缓存。
+
+**本地自行编译安装包与免安装 ZIP（Windows x64）**：
+
+```powershell
+# 需提前安装 Rust 工具链（x86_64-pc-windows-gnu 或 msvc）与 NSIS（makensis.exe）
+powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -OutDir .\desktop\release
+```
+
+### 9.2 本地桥接与双模式访问令牌（`#/bridge`）
+
+在网页端进入 **「设置 → 本地桥接与令牌（`#/bridge`）」**（集群模式下所有 `/api/bridge/*` 桥接网关统一收口至 **Master 主节点**，Slave 从节点直接拒绝返回 `400`）：
+
+1. **绑定 Windows 主机**：点击 **「+ 绑定本机」**，填写设备名称与默认授权工作目录，随后在一次性根密钥弹窗中点击 **「复制完整绑定配置 JSON」**（含 `serverUrl`、`hostId`、`hostSecret`、`hostSecretSalt`、`workspaceDir`），粘贴至 Windows 桌面端点击 **「解析填充 → 保存并加密应用」** 即可上线。
+2. **双层密钥分离设计**：
+   - **主机根密钥（`HOST_SECRET`）**：仅用于桌面端 EXE 与 Master 节点间身份认证（HTTP 长轮询 + 15 秒心跳 + WSS 失败自动回退）及派生双向 **HMAC-SHA256** 验签密钥（配合 ±30 秒时间窗与防重放 Nonce）。
+   - **双模式访问令牌**：
+     - **临时令牌（`g2g_tmp_...`）**：支持 `2 小时` / `24 小时` / `7 天` / `30 天` 预设与自定义小时数（硬上限 30 天），支持 **「一键复制连接提示词」** 自动生成并复制 `[LOCAL_BRIDGE_INIT]` 握手提示词。
+     - **永久令牌（`g2g_perm_...`）**：**仅在创建瞬间于不可误触关闭的一次性弹窗中展示明文**（同时提供「复制永久令牌」与「复制含此永久令牌的完整连接提示词」），数据库仅存加盐 SHA-256 哈希，列表仅显示脱敏掩码。
+3. **实用优先的权限与范围一键开关**：支持在线即时切换 `read_only`（仅只读）、`workspace_standard`（工作区标准）与 **`full_unrestricted`（全权限免审批）**，以及 `owner_only`（仅限本人）与 **`any_caller`（允许跨账号/任意机器凭令牌访问）**；配合醒目风险提示、网页端与 Windows 托盘 **「一键暂停接入」**，以及吊销令牌/禁用用户即刻取消在途与排队指令。
+4. **严格防误触协议拦截**：仅拦截 `assistant` 回复中闭合且携带有效已验证令牌的 `<local_bridge_call>...</local_bridge_call>` 块（用户输入、`[LOCAL_BRIDGE_RESULT]` 回传内容与教程示例绝不触发）；自动修复 Windows 单反斜杠路径（含 `\t`/`\n` 静默转义损坏，如 `D:\temp\new.txt`）；单轮严格限执行 1 块，同类动作连续失败 2 次自动触发熔断并引导模型清晰说明原因。
+
+### 9.3 多槽位对话无感懒迁移
+
+当管理员在后台将用户绑定的 Google 槽位从 **槽位 A** 切换至 **槽位 B**（甚至连续多跳 `槽位 A → 槽位 B → 槽位 C → 槽位 A`）时，已有历史对话无需重开或手工复述：
+
+- **逻辑 ID 与底层槽位解耦**：前端始终持有稳定的 `local_conv_id`，后端动态维护 `(active_slot_id, upstream_conv_id)`，在用户发送下一条消息时按需触发 **懒迁移**。
+- **纯净时间线与 ≤20KB 三段式打包**：`conversation_turns` 仅存纯净问答记录（刷新历史页面绝不泄露 `[SLOT_MIGRATION_CONTEXT]` 包装文本）；迁移时自动将历史压缩打包在 20KB 以内（早期单层摘要 + 跨槽位云端附件占位提示 + 最近 4~6 轮原文 + 当前活跃本机桥接锚点）。
+- **并发互斥与原子回滚**：内置单会话并发互斥锁（防双击产生重复上游会话）、在途桥接排空锁，以及两阶段原子提交/失败零污染回滚与管理员容灾切换。
+- **顶栏槽位路由徽标**：对话顶栏实时展示当前承载槽位与最新官网会话 ID（例如 `槽位 B · 官网 ID: 11（已接续 1 次）`），点击展开 **迁移链路浮层** 查看完整跳数（`槽位 A:#1 → 槽位 B:#11`）并支持一键复制。
+
+---
+
+## 10. 首次启动与 Web 管理后台使用说明
 
 ### 9.1 管理员首次登录
 
@@ -690,7 +743,7 @@ sudo systemctl restart gemini-platform.service
 
 ---
 
-## 10. 环境变量完整参考
+## 11. 环境变量完整参考
 
 所有环境变量均为**可选配置**，完整模板见 [`.env.example`](./.env.example)。
 
@@ -722,7 +775,7 @@ sudo systemctl restart gemini-platform.service
 
 ---
 
-## 11. 反向代理与内网穿透建议
+## 12. 反向代理与内网穿透建议
 
 若通过 **Nginx / Caddy / Cloudflare Tunnel / FRP** 等反代或内网穿透工具对外提供 HTTPS 访问，请特别注意以下配置以保证 SSE 流式输出、远程登录画面和大文件传输稳定不中断：
 
@@ -763,9 +816,9 @@ server {
 
 ---
 
-## 12. 自动化测试与本地开发
+## 13. 自动化测试与本地开发
 
-项目自带 **195+ 项前后端单元测试**（后端 110+ 项，含多机主从集群、多标签页并发隔离与管理员版本检查全链路测试 + 前端 87+ 项），使用隔离临时目录，不触碰生产数据：
+项目自带 **230+ 项前后端与桌面端自动化测试**（后端 134+ 项，覆盖本地桥接双模式令牌/HMAC/协议可靠性、多槽位无感迁移、多机主从集群、多标签页并发隔离与管理员版本检查；前端 89+ 项；Windows 桌面端 Rust 核心 9 项，覆盖 DPAPI 加密、跨语言规范化 HMAC、沙箱防穿越、二进制保护、PowerShell UTF-8 与进程树超时清理），全部使用隔离临时目录，不触碰生产数据：
 
 ```bash
 # 运行前端单元测试
@@ -777,6 +830,9 @@ DATA_DIR=$(mktemp -d) npm run test:server
 
 # Windows PowerShell:
 $env:DATA_DIR = "$env:TEMP\gemini-test-data"; npm run test:server
+
+# 运行 Windows 桌面端 Rust 核心单元测试
+cargo test --manifest-path desktop/src-tauri/Cargo.toml
 ```
 
 前端开发热更新（Vite 开发服务器，默认代理 API 至本地后端）：
@@ -787,7 +843,7 @@ npm run dev:web
 
 ---
 
-## 13. 常见问题排查（FAQ）
+## 14. 常见问题排查（FAQ）
 
 ### Q1：启动时报错 `Cannot find package 'node:sqlite'`？
 - **原因**：当前 Node.js 版本过低。
@@ -811,7 +867,7 @@ npm run dev:web
 
 ---
 
-## 14. 安全、隐私与合规声明
+## 15. 安全、隐私与合规声明
 
 1. **严禁提交运行期敏感目录**：`data/`（含 `control.db` 与各槽位浏览器登录态 `profile/`）、`.env` 等文件均已列入 `.gitignore`，请勿手动强制提交到任何公开代码仓库。
 2. **公网暴露务必启用 HTTPS**：如果在公网部署，请务必在反代层或隧道层启用 HTTPS，并及时修改初始管理员密码。
@@ -819,6 +875,6 @@ npm run dev:web
 
 ---
 
-## 15. 友情链接
+## 16. 友情链接
 
 - **[LINUX DO](https://linux.do/)** — 真诚、友善、团结、专业的开发者与技术交流社区

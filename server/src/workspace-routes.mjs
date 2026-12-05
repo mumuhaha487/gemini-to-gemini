@@ -190,6 +190,7 @@ export function createSseSession(
   {
     userId = "",
     cid = "",
+    pinCid = false,
     requestId = "",
     heartbeatIntervalMs = DEFAULT_SSE_HEARTBEAT_MS,
     onCidResolved = null,
@@ -245,15 +246,17 @@ export function createSseSession(
       return writeComment(": keep-alive\n\n");
     }
     const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
-    const nextCid = normalizeCid(payloadObj.cid || currentCid);
-    if (nextCid) {
+    const rawPayloadCid = normalizeCid(payloadObj.cid);
+    const nextCid = pinCid && currentCid ? currentCid : normalizeCid(payloadObj.cid || currentCid);
+    if (!pinCid && nextCid) {
       currentCid = nextCid;
-      if (nextCid !== lastNotifiedCid && typeof onCidResolved === "function") {
-        lastNotifiedCid = nextCid;
-        try {
-          onCidResolved(nextCid);
-        } catch {}
-      }
+    }
+    const notifyCid = rawPayloadCid || nextCid;
+    if (notifyCid && notifyCid !== lastNotifiedCid && typeof onCidResolved === "function") {
+      lastNotifiedCid = notifyCid;
+      try {
+        onCidResolved(notifyCid);
+      } catch {}
     }
     const enriched = {
       ...payloadObj,
@@ -992,6 +995,37 @@ export function createWorkspaceRouter({
     };
   }
 
+  const resolveUpstreamCid = (ctx) => normalizeCid(ctx?.logicalConv?.upstreamConvId || ctx?.cid || "");
+
+  const hasMigratedAlias = (ctx) =>
+    Boolean(
+      ctx?.logicalConv?.upstreamConvId &&
+        normalizeCid(ctx.logicalConv.upstreamConvId) !== normalizeCid(ctx.cid)
+    );
+
+  const isPendingLazyMigration = (ctx) =>
+    Boolean(ctx?.logicalConv?.activeSlotId && ctx.logicalConv.activeSlotId !== ctx.slotId);
+
+  const formatCleanTimelineTurns = (cid) => {
+    if (!migrationManager) return [];
+    const rawTurns = migrationManager.getCleanTimeline(cid);
+    const out = [];
+    for (const t of rawTurns) {
+      if (!t || t.isMigrationInjection || t.role === "bridge_result") continue;
+      out.push({
+        ...(t.extra && typeof t.extra === "object" ? t.extra : {}),
+        turnIndex: out.length,
+        role: t.role === "assistant" ? "model" : t.role,
+        markdown: t.markdown || "",
+        ...(t.thinking && Object.keys(t.thinking).length > 0 ? { thinking: t.thinking } : {}),
+        ...(Array.isArray(t.attachmentsMeta) && t.attachmentsMeta.length > 0
+          ? { attachmentsMeta: t.attachmentsMeta }
+          : {}),
+      });
+    }
+    return out;
+  };
+
   function syncUserSlotBindingMiddleware(req, res, next) {
     try {
       const userId = String(req.user?.id ?? "").trim();
@@ -1347,7 +1381,8 @@ export function createWorkspaceRouter({
           const out = [];
           for (const it of list) {
             const rawCid = normalizeCid(it?.cid || it?.id);
-            const lc = byLocalId.get(rawCid) || byUpstreamOnActiveSlot.get(rawCid) || null;
+            // Prefer active-slot upstream match first so A -> B -> A migrations dedupe onto the latest generation
+            const lc = byUpstreamOnActiveSlot.get(rawCid) || byLocalId.get(rawCid) || null;
             if (lc) {
               if (seenLogicalIds.has(lc.localConvId)) continue;
               seenLogicalIds.add(lc.localConvId);
@@ -1453,34 +1488,45 @@ export function createWorkspaceRouter({
         allowInternalSharedRead: true,
       });
       const routeMeta = migrationManager ? migrationManager.getRouteMeta(cid) : null;
-      if (logicalConv && logicalConv.activeSlotId && logicalConv.activeSlotId !== slotId && migrationManager) {
-        const cleanTurns = migrationManager.getCleanTimeline(cid).map((t) => ({
-          ...(t.extra && typeof t.extra === "object" ? t.extra : {}),
-          turnIndex: t.turnIndex,
-          role: t.role === "assistant" ? "model" : t.role,
-          markdown: t.markdown || "",
-          ...(t.thinking && Object.keys(t.thinking).length > 0 ? { thinking: t.thinking } : {}),
-          ...(Array.isArray(t.attachmentsMeta) && t.attachmentsMeta.length > 0
-            ? { attachmentsMeta: t.attachmentsMeta }
-            : {}),
-        }));
-        res.json({
-          ok: true,
-          cid: logicalConv.localConvId,
-          id: logicalConv.localConvId,
-          localConvId: logicalConv.localConvId,
-          title: logicalConv.title || "新对话",
-          pinned: Boolean(logicalConv.pinned),
-          mode: logicalConv.mode || "chat",
-          model: logicalConv.model || "",
-          turns: cleanTurns,
-          isTemporary: false,
-          isUpstreamGenerating: false,
-          pendingLazyMigration: true,
-          ...(routeMeta ? { routeMeta } : {}),
-          ...(isSharedRead ? { readOnlyShared: true } : {}),
-        });
-        return;
+      const pendingLazyMigration = Boolean(
+        logicalConv && logicalConv.activeSlotId && logicalConv.activeSlotId !== slotId
+      );
+      if (
+        logicalConv &&
+        migrationManager &&
+        (pendingLazyMigration || Number(logicalConv.migrationGen || 0) > 0)
+      ) {
+        const cleanTurns = formatCleanTimelineTurns(cid);
+        if (pendingLazyMigration || cleanTurns.length > 0) {
+          const activeMigJob =
+            Array.from(streamJobs.values()).find(
+              (j) =>
+                !j.done &&
+                !j.stopping &&
+                j.userId === userId &&
+                j.slotId === slotId &&
+                (normalizeCid(j.cid) === cid ||
+                  normalizeCid(j.cid) === normalizeCid(logicalConv.upstreamConvId))
+            ) || null;
+          res.json({
+            ok: true,
+            cid: logicalConv.localConvId,
+            id: logicalConv.localConvId,
+            localConvId: logicalConv.localConvId,
+            title: logicalConv.title || "新对话",
+            pinned: Boolean(logicalConv.pinned),
+            mode: logicalConv.mode || "chat",
+            model: logicalConv.model || "",
+            turns: cleanTurns,
+            isTemporary: false,
+            isUpstreamGenerating: Boolean(activeMigJob),
+            ...(activeMigJob ? { activeRequestId: activeMigJob.requestId } : {}),
+            pendingLazyMigration,
+            ...(routeMeta ? { routeMeta } : {}),
+            ...(isSharedRead ? { readOnlyShared: true } : {}),
+          });
+          return;
+        }
       }
 
       const upstreamCid = logicalConv?.upstreamConvId || cid;
@@ -1854,23 +1900,25 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const rawCid = String(req.body?.cid ?? "").trim();
-      const { userId, cid, runtime, isSharedRead } = resolveIsolatedSlotContext(req, {
+      const ctx = resolveIsolatedSlotContext(req, {
         cid: rawCid,
         allowInternalSharedRead: true,
       });
+      const { userId, runtime, isSharedRead } = ctx;
+      const upstreamCid = resolveUpstreamCid(ctx);
       const mediaIds = Array.isArray(req.body?.mediaIds) ? req.body.mediaIds : [];
       const result = await convApi.refreshMediaTokens(runtime, {
         userId,
-        cid,
+        cid: upstreamCid,
         mediaIds,
         actorUserId: userId,
         signal: tracker.signal,
         allowInternalSharedRead: Boolean(isSharedRead),
       });
       if (slotPool?.localTextCache?.enabled && result?.items?.length > 0) {
-        const freshUrls = getConversationMediaUrls(runtime, cid);
+        const freshUrls = getConversationMediaUrls(runtime, upstreamCid);
         if (freshUrls && freshUrls.size > 0) {
-          slotPool.localTextCache.updateCachedMediaUrls?.(runtime.slotId || req.user?.slotId, cid, freshUrls);
+          slotPool.localTextCache.updateCachedMediaUrls?.(runtime.slotId || req.user?.slotId, upstreamCid, freshUrls);
         }
       }
       res.json({
@@ -1895,6 +1943,17 @@ export function createWorkspaceRouter({
         req,
         res,
         createSlotError(400, "UNSUPPORTED_FILE", "已废除 inlineFiles 内联传输，请改用流式上传通道")
+      );
+      return;
+    }
+
+    const rawPromptText = String(body.prompt ?? "");
+    const hasUploadRefs = Array.isArray(body.uploads) && body.uploads.length > 0;
+    if (!rawPromptText.trim() && !hasUploadRefs) {
+      sendWorkspaceError(
+        req,
+        res,
+        createSlotError(400, "UNSUPPORTED_FILE", "消息内容不能为空")
       );
       return;
     }
@@ -2019,6 +2078,9 @@ export function createWorkspaceRouter({
     // Attach initial HTTP POST response as subscriber #1 (CDN socket drops detach without killing generation!)
     attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
 
+    let activeSlotIdAfterSend = ctx.slotId;
+    let activeRuntimeAfterSend = ctx.runtime;
+
     try {
       const stagedFiles = [];
       if (
@@ -2074,15 +2136,14 @@ export function createWorkspaceRouter({
       );
 
       let result = null;
-      let activeSlotIdAfterSend = ctx.slotId;
-      let activeRuntimeAfterSend = ctx.runtime;
       let activeUpstreamCid = normalizeCid(logicalConv?.upstreamConvId || ctx.cid);
       let resolvedLocalCid = normalizeCid(logicalConv?.localConvId || ctx.cid);
       let latestRouteMeta = null;
 
       if (needsLazyMigration) {
+        // Only allow cross-slot failover for admins (prevents multi-tenant cross-slot leaks for normal users)
         let fallbackSlots = [];
-        if (dbHandle) {
+        if (dbHandle && isAdminUser(req.user)) {
           try {
             fallbackSlots = dbHandle
               .prepare("SELECT id, name FROM gemini_slots WHERE enabled = 1 AND id != ? AND id != ?")
@@ -2103,6 +2164,9 @@ export function createWorkspaceRouter({
               sendSlotId === ctx.slotId
                 ? ctx.runtime
                 : slotPool.getSlotRuntime(sendSlotId, { createIfMissing: true });
+            if (sendRuntime !== ctx.runtime) {
+              sendRuntime.registerAbort?.(requestId, jobController);
+            }
             const r = await chatApi.streamChatMessage(
               sendRuntime,
               {
@@ -2142,62 +2206,76 @@ export function createWorkspaceRouter({
             : slotPool.getSlotRuntime(activeSlotIdAfterSend, { createIfMissing: true });
         activeUpstreamCid = normalizeCid(migOutcome.upstreamConvId || result?.cid || "");
         latestRouteMeta = migOutcome.routeMeta || migrationManager.getRouteMeta(resolvedLocalCid);
-      } else {
-        const sendUpstreamCid = !isTemporary && logicalConv?.upstreamConvId ? logicalConv.upstreamConvId : ctx.cid;
-        result = await chatApi.streamChatMessage(
-          ctx.runtime,
-          {
-            userId: ctx.userId,
-            cid: sendUpstreamCid,
-            requestId,
-            prompt: body.prompt,
-            mode: body.mode,
-            model: body.model,
-            thinkingLevel: body.thinkingLevel,
-            tools: body.tools,
-            uploads: body.uploads,
-            stagedFiles,
-            gemId: body.gemId,
-            temporary: isTemporary,
-            imageAspectRatio: body.imageAspectRatio,
-            imageFormat: body.imageFormat,
-            signal: jobController.signal,
-            heartbeatIntervalMs: sseHeartbeatIntervalMs,
-          },
-          createStreamEmitter(resolvedLocalCid)
-        );
-
-        activeUpstreamCid = normalizeCid(result?.cid || sendUpstreamCid || job.cid);
-        if (!resolvedLocalCid) resolvedLocalCid = activeUpstreamCid;
-
-        if (!isTemporary && migrationManager && resolvedLocalCid) {
+        // If failover landed on a different healthy slot, persist user binding so the next turn doesn't ping-pong migrate!
+        if (activeSlotIdAfterSend && activeSlotIdAfterSend !== ctx.slotId && dbHandle) {
           try {
-            migrationManager.ensureLogicalConversation({
-              localConvId: resolvedLocalCid,
-              ownerUserId: ctx.userId,
-              title: provisionalTitle || "新对话",
-              activeSlotId: ctx.slotId,
-              upstreamConvId: activeUpstreamCid || resolvedLocalCid,
-              mode: body.mode || "chat",
-              model: body.model || "",
-            });
-            migrationManager.appendCleanTurn(resolvedLocalCid, {
-              role: "user",
-              markdown: String(body.prompt || ""),
-              sourceSlotId: ctx.slotId,
-              sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
-            });
-            if (result?.turn && typeof result.turn.markdown === "string") {
+            dbHandle.prepare("UPDATE users SET slot_id = ? WHERE id = ?").run(activeSlotIdAfterSend, ctx.userId);
+          } catch {}
+        }
+      } else {
+        const executeDirectSend = async () => {
+          const sendUpstreamCid = !isTemporary && logicalConv?.upstreamConvId ? logicalConv.upstreamConvId : ctx.cid;
+          result = await chatApi.streamChatMessage(
+            ctx.runtime,
+            {
+              userId: ctx.userId,
+              cid: sendUpstreamCid,
+              requestId,
+              prompt: body.prompt,
+              mode: body.mode,
+              model: body.model,
+              thinkingLevel: body.thinkingLevel,
+              tools: body.tools,
+              uploads: body.uploads,
+              stagedFiles,
+              gemId: body.gemId,
+              temporary: isTemporary,
+              imageAspectRatio: body.imageAspectRatio,
+              imageFormat: body.imageFormat,
+              signal: jobController.signal,
+              heartbeatIntervalMs: sseHeartbeatIntervalMs,
+            },
+            createStreamEmitter(resolvedLocalCid)
+          );
+
+          activeUpstreamCid = normalizeCid(result?.cid || sendUpstreamCid || job.cid);
+          if (!resolvedLocalCid) resolvedLocalCid = activeUpstreamCid;
+
+          if (!isTemporary && migrationManager && resolvedLocalCid) {
+            try {
+              migrationManager.ensureLogicalConversation({
+                localConvId: resolvedLocalCid,
+                ownerUserId: ctx.userId,
+                title: provisionalTitle || "新对话",
+                activeSlotId: ctx.slotId,
+                upstreamConvId: activeUpstreamCid || resolvedLocalCid,
+                mode: body.mode || "chat",
+                model: body.model || "",
+              });
               migrationManager.appendCleanTurn(resolvedLocalCid, {
-                role: "assistant",
-                markdown: result.turn.markdown,
-                thinking: result.turn.thinking || {},
+                role: "user",
+                markdown: String(body.prompt || ""),
                 sourceSlotId: ctx.slotId,
                 sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
               });
-            }
-            latestRouteMeta = migrationManager.getRouteMeta(resolvedLocalCid);
-          } catch {}
+              if (result?.turn && typeof result.turn.markdown === "string") {
+                migrationManager.appendCleanTurn(resolvedLocalCid, {
+                  role: "assistant",
+                  markdown: result.turn.markdown,
+                  thinking: result.turn.thinking || {},
+                  sourceSlotId: ctx.slotId,
+                  sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
+                });
+              }
+              latestRouteMeta = migrationManager.getRouteMeta(resolvedLocalCid);
+            } catch {}
+          }
+        };
+
+        if (!isTemporary && migrationManager && resolvedLocalCid) {
+          await migrationManager.withMigrationLock(resolvedLocalCid, executeDirectSend);
+        } else {
+          await executeDirectSend();
         }
       }
 
@@ -2218,6 +2296,12 @@ export function createWorkspaceRouter({
             }),
           signal: jobController.signal,
           continueWithPromptFn: async (resultMsg) => {
+            // Reset streamed bubble before follow-up reply so Turn 2 doesn't glue onto Turn 1's raw <local_bridge_call> XML
+            broadcastEvent("delta", {
+              delta: "",
+              reset: true,
+              cid: resolvedLocalCid || activeUpstreamCid,
+            });
             const followUp = await chatApi.streamChatMessage(
               activeRuntimeAfterSend,
               {
@@ -2339,6 +2423,9 @@ export function createWorkspaceRouter({
         slotPool.clearRequestOwner(requestId);
       }
       ctx.runtime?.clearAbort?.(requestId);
+      if (activeRuntimeAfterSend && activeRuntimeAfterSend !== ctx.runtime) {
+        activeRuntimeAfterSend.clearAbort?.(requestId);
+      }
     }
   });
 
@@ -2418,14 +2505,16 @@ export function createWorkspaceRouter({
       if (requestId && streamJobs.has(requestId)) {
         matchedJobs.push(streamJobs.get(requestId));
       }
-      if (ctx.cid) {
+      const upstreamCid = resolveUpstreamCid(ctx);
+      if (ctx.cid || upstreamCid) {
         const targetCid = normalizeCid(ctx.cid);
         for (const j of streamJobs.values()) {
+          const jCid = normalizeCid(j.cid);
           if (
             !j.done &&
             j.slotId === ctx.slotId &&
             (j.userId === ctx.userId || isAdminUser(req.user)) &&
-            normalizeCid(j.cid) === targetCid &&
+            ((targetCid && jCid === targetCid) || (upstreamCid && jCid === upstreamCid)) &&
             !matchedJobs.includes(j)
           ) {
             matchedJobs.push(j);
@@ -2449,10 +2538,10 @@ export function createWorkspaceRouter({
 
       const result = await chatApi.stopGeneration(ctx.runtime, {
         requestId,
-        cid: ctx.cid,
+        cid: upstreamCid,
       });
 
-      const resolvedCid = normalizeCid(result?.cid || ctx.cid);
+      const resolvedCid = normalizeCid(result?.cid || upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
       if (resolvedCid && slotPool?.localTextCache?.enabled) {
         slotPool.localTextCache.markConversationStopped?.(ctx.slotId, resolvedCid);
@@ -2475,6 +2564,13 @@ export function createWorkspaceRouter({
     try {
       ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       turnIndex = parseTurnIndexParam(req.params.turnIndex);
+      if (isPendingLazyMigration(ctx)) {
+        throw createSlotError(
+          409,
+          "SLOT_MIGRATION_REQUIRED",
+          "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再编辑历史轮次"
+        );
+      }
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -2488,6 +2584,7 @@ export function createWorkspaceRouter({
     const sse = createSseSession(req, res, {
       userId: ctx.userId,
       cid: ctx.cid,
+      pinCid: hasMigratedAlias(ctx),
       requestId,
       heartbeatIntervalMs: sseHeartbeatIntervalMs,
       onCidResolved: (resolvedCid) => {
@@ -2546,6 +2643,13 @@ export function createWorkspaceRouter({
     try {
       ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       turnIndex = parseTurnIndexParam(req.params.turnIndex);
+      if (isPendingLazyMigration(ctx)) {
+        throw createSlotError(
+          409,
+          "SLOT_MIGRATION_REQUIRED",
+          "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再重新生成回复"
+        );
+      }
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -2559,6 +2663,7 @@ export function createWorkspaceRouter({
     const sse = createSseSession(req, res, {
       userId: ctx.userId,
       cid: ctx.cid,
+      pinCid: hasMigratedAlias(ctx),
       requestId,
       heartbeatIntervalMs: sseHeartbeatIntervalMs,
       onCidResolved: (resolvedCid) => {
@@ -2610,16 +2715,17 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const turnIndex = parseTurnIndexParam(req.params.turnIndex);
       const draftIndex = Number(req.body?.draftIndex ?? 0);
       const result = await chatApi.switchDraft(ctx.runtime, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
         turnIndex,
         draftIndex,
         signal: tracker.signal,
       });
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       res.json({
         ok: true,
         ...result,
@@ -2640,6 +2746,13 @@ export function createWorkspaceRouter({
       ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       turnIndex = parseTurnIndexParam(req.params.turnIndex);
       validStyle = validateModifyStyle(body.style);
+      if (isPendingLazyMigration(ctx)) {
+        throw createSlotError(
+          409,
+          "SLOT_MIGRATION_REQUIRED",
+          "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再调整回复风格"
+        );
+      }
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -2653,6 +2766,7 @@ export function createWorkspaceRouter({
     const sse = createSseSession(req, res, {
       userId: ctx.userId,
       cid: ctx.cid,
+      pinCid: hasMigratedAlias(ctx),
       requestId,
       heartbeatIntervalMs: sseHeartbeatIntervalMs,
       onCidResolved: (resolvedCid) => {
@@ -2666,12 +2780,13 @@ export function createWorkspaceRouter({
       },
     });
 
+    const upstreamCid = resolveUpstreamCid(ctx);
     try {
       await chatApi.modifyResponse(
         ctx.runtime,
         {
           userId: ctx.userId,
-          cid: ctx.cid,
+          cid: upstreamCid,
           requestId,
           turnIndex,
           style: validStyle,
@@ -2680,11 +2795,11 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -2694,11 +2809,12 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const turnIndex = parseTurnIndexParam(req.params.turnIndex);
       const rating = validateFeedbackRating(req.body?.rating);
       const result = await chatApi.submitFeedback(ctx.runtime, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
         turnIndex,
         rating,
         signal: tracker.signal,
@@ -2718,6 +2834,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid, allowInternalSharedRead: true });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const rawTurnIdx = req.query?.turnIndex;
       const turnIndex = rawTurnIdx !== undefined && rawTurnIdx !== "" ? Number.parseInt(String(rawTurnIdx), 10) : -1;
       const rawFileIdx = req.query?.fileIndex;
@@ -2730,7 +2847,7 @@ export function createWorkspaceRouter({
 
       await chatApi.downloadGeneratedFile(ctx.runtime, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
         turnIndex: Number.isInteger(turnIndex) ? turnIndex : -1,
         fileIndex: Number.isInteger(fileIndex) && fileIndex >= 0 ? fileIndex : 0,
         filename,
@@ -2770,11 +2887,12 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const mode = validateShareMode(req.body?.mode || "internal_link");
       const baseUrl = String(req.body?.baseUrl || "").trim() || buildRequestBaseUrl(req);
       const result = await chatApi.createShareLink(ctx.runtime, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: mode === "internal_link" ? ctx.cid : upstreamCid,
         mode,
         baseUrl,
         signal: tracker.signal,
@@ -2813,6 +2931,7 @@ export function createWorkspaceRouter({
     const sse = createSseSession(req, res, {
       userId: ctx.userId,
       cid: ctx.cid,
+      pinCid: hasMigratedAlias(ctx),
       requestId,
       heartbeatIntervalMs: sseHeartbeatIntervalMs,
       onCidResolved: (resolvedCid) => {
@@ -2826,12 +2945,13 @@ export function createWorkspaceRouter({
       },
     });
 
+    const upstreamCid = resolveUpstreamCid(ctx);
     try {
       await chatApi.approveDeepResearch(
         ctx.runtime,
         {
           userId: ctx.userId,
-          cid: ctx.cid,
+          cid: upstreamCid,
           requestId,
           action,
           editedPlan: body.editedPlan,
@@ -2840,12 +2960,12 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
@@ -2874,6 +2994,7 @@ export function createWorkspaceRouter({
     const sse = createSseSession(req, res, {
       userId: ctx.userId,
       cid: ctx.cid,
+      pinCid: hasMigratedAlias(ctx),
       requestId,
       heartbeatIntervalMs: sseHeartbeatIntervalMs,
       onCidResolved: (resolvedCid) => {
@@ -2887,12 +3008,13 @@ export function createWorkspaceRouter({
       },
     });
 
+    const upstreamCid = resolveUpstreamCid(ctx);
     try {
       await chatApi.confirmTurnAction(
         ctx.runtime,
         {
           userId: ctx.userId,
-          cid: ctx.cid,
+          cid: upstreamCid,
           requestId,
           turnIndex,
           decision,
@@ -2901,12 +3023,12 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
@@ -2968,6 +3090,8 @@ export function createWorkspaceRouter({
     streamJobs.set(requestId, job);
     ctx.runtime?.registerAbort?.(requestId, jobController);
 
+    const upstreamCid = resolveUpstreamCid(ctx);
+    const pinLocalCid = hasMigratedAlias(ctx) ? normalizeCid(ctx.cid) : "";
     const broadcastEvent = (eventName, data = {}) => {
       const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
       if (safeEvent === "heartbeat") {
@@ -2977,16 +3101,18 @@ export function createWorkspaceRouter({
         return true;
       }
       const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
-      const nextCid = normalizeCid(payloadObj.cid || job.cid);
+      const rawPayloadCid = normalizeCid(payloadObj.cid);
+      const nextCid = pinLocalCid || normalizeCid(payloadObj.cid || job.cid);
       if (nextCid) {
         job.cid = nextCid;
-        if (typeof slotPool.registerConversationOwner === "function") {
-          slotPool.registerConversationOwner(nextCid, {
-            slotId: ctx.slotId,
-            userId: ctx.userId,
-            isTemp: false,
-          });
-        }
+      }
+      const ownerCid = rawPayloadCid || upstreamCid || nextCid;
+      if (ownerCid && typeof slotPool.registerConversationOwner === "function") {
+        slotPool.registerConversationOwner(ownerCid, {
+          slotId: ctx.slotId,
+          userId: ctx.userId,
+          isTemp: false,
+        });
       }
       job.seq += 1;
       const enriched = {
@@ -3026,7 +3152,7 @@ export function createWorkspaceRouter({
         ctx.runtime,
         {
           userId: ctx.userId,
-          cid: ctx.cid,
+          cid: upstreamCid,
           requestId,
           turnIndex,
           cardId: String(body.cardId || "").trim(),
@@ -3042,7 +3168,7 @@ export function createWorkspaceRouter({
         },
         broadcastEvent
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       if (!job.terminalEmitted) {
@@ -3064,7 +3190,7 @@ export function createWorkspaceRouter({
       for (const sub of Array.from(job.subscribers)) {
         sub.close();
       }
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       ctx.runtime?.clearAbort?.(requestId);
@@ -3077,10 +3203,11 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const result = await chatApi.openCanvas(ctx.runtime, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
         canvasId: body.canvasId,
         turnIndex: body.turnIndex,
         blockIndex: body.blockIndex,
@@ -3118,6 +3245,7 @@ export function createWorkspaceRouter({
     const sse = createSseSession(req, res, {
       userId: ctx.userId,
       cid: ctx.cid,
+      pinCid: hasMigratedAlias(ctx),
       requestId,
       heartbeatIntervalMs: sseHeartbeatIntervalMs,
       onCidResolved: (resolvedCid) => {
@@ -3131,12 +3259,13 @@ export function createWorkspaceRouter({
       },
     });
 
+    const upstreamCid = resolveUpstreamCid(ctx);
     try {
       await chatApi.syncCanvasEdit(
         ctx.runtime,
         {
           userId: ctx.userId,
-          cid: ctx.cid,
+          cid: upstreamCid,
           requestId,
           canvasId: body.canvasId,
           title: body.title,
@@ -3151,11 +3280,11 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
     } catch (err) {
       sse.emitErrorOnce(err);
     } finally {
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, ctx.cid);
+      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       slotPool.clearRequestOwner?.(requestId);
       sse.close();
     }
@@ -3165,10 +3294,11 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const result = await chatApi.exportCanvas(ctx.runtime, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
         canvasId: body.canvasId,
         title: body.title,
         language: body.language,
@@ -4389,16 +4519,17 @@ export function createWorkspaceRouter({
   geminiSubRouter.post("/conversations/:cid/watch", async (req, res) => {
     try {
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const page =
-        (typeof ctx.runtime.findOpenPageForCid === "function" ? ctx.runtime.findOpenPageForCid(ctx.cid) : null) ||
-        (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(ctx.cid) : null) ||
+        (typeof ctx.runtime.findOpenPageForCid === "function" ? ctx.runtime.findOpenPageForCid(upstreamCid) : null) ||
+        (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(upstreamCid) : null) ||
         ctx.runtime.page;
       const surface = page ? await inspectRemoteBrowserSurface(page) : null;
       if (!surface?.activitySig) {
         res.json({ ok: true, cid: ctx.cid, watchRequestId: "", isUpstreamGenerating: false });
         return;
       }
-      const watchRequestId = startResumedTaskWatchJob(ctx, { initialSurface: surface });
+      const watchRequestId = startResumedTaskWatchJob({ ...ctx, cid: upstreamCid }, { initialSurface: surface });
       res.json({
         ok: true,
         cid: ctx.cid,
@@ -4414,9 +4545,10 @@ export function createWorkspaceRouter({
     try {
       const rawCid = String(req.query?.cid ?? "").trim();
       const ctx = resolveIsolatedSlotContext(req, { cid: rawCid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       await taskApi.attachTaskStream(ctx.runtime, req, res, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
         heartbeatIntervalMs: sseHeartbeatIntervalMs,
         onConversationActivity: async ({ runtime, page, userId, cid }) =>
           syncLiveConversationSnapshot(runtime, page, {
@@ -4434,9 +4566,10 @@ export function createWorkspaceRouter({
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const result = await taskApi.takeoverTask(ctx.runtime, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
         ttlMs: body.ttlMs,
       });
       res.json({ ok: true, ...result });
@@ -4454,16 +4587,17 @@ export function createWorkspaceRouter({
       }
       const reason = String(body.reason || "user").trim().slice(0, 80) || "user";
       const ctx = resolveIsolatedSlotContext(req, { cid: body.cid, allowDuringLogin: true });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const result = await taskApi.releaseTask(ctx.runtime, {
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
         force: isAdminUser(req.user) && Boolean(body.force),
         reason,
       });
 
       let watchRequestId = "";
       let isUpstreamGenerating = false;
-      const targetCid = normalizeCid(result?.cid || ctx.cid);
+      const targetCid = normalizeCid(result?.cid || upstreamCid);
       if (targetCid && reason !== "conversation_changed" && reason !== "slot_suspended") {
         const page =
           (typeof ctx.runtime.findOpenPageForCid === "function" ? ctx.runtime.findOpenPageForCid(targetCid) : null) ||
@@ -4493,10 +4627,11 @@ export function createWorkspaceRouter({
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
+      const upstreamCid = resolveUpstreamCid(ctx);
       const result = await taskApi.forwardTaskInput(ctx.runtime, {
         ...body,
         userId: ctx.userId,
-        cid: ctx.cid,
+        cid: upstreamCid,
       });
       res.json({ ok: true, ...result });
     } catch (err) {

@@ -1,16 +1,16 @@
 use crate::config::{detect_os_version, DesktopConfig, PermissionMode};
-use crate::crypto::{compute_bridge_hmac, constant_time_eq, derive_mac_key};
+use crate::crypto::{canonicalize_json, compute_bridge_hmac, constant_time_eq, derive_mac_key};
 use crate::executor::{
     execute_bridge_action, BridgeExecutionResult, CallIdempotencyCache, IDEMPOTENCY_CACHE_CAPACITY,
 };
 use chrono::Utc;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 const POLL_HOLD_MS: u64 = 25_000;
@@ -50,8 +50,22 @@ struct PollResponse {
     host: Option<Value>,
 }
 
+fn deserialize_flexible_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Number(n) => Ok(n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0)),
+        Value::String(s) => Ok(s.trim().parse::<i64>().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct IncomingBridgeCall {
+    #[serde(default)]
+    dispatch_id: String,
     call_id: String,
     action: String,
     #[serde(default)]
@@ -60,7 +74,7 @@ struct IncomingBridgeCall {
     permission_mode: String,
     #[serde(default)]
     workspace_dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_i64")]
     timestamp: i64,
     #[serde(default)]
     nonce: String,
@@ -137,6 +151,34 @@ pub fn build_http_client() -> Client {
         .expect("Failed to build reqwest client")
 }
 
+/// Syncs desktop UI config changes (device name / workspace / permission / transport) directly to Master.
+pub async fn sync_config_to_server(cfg: &DesktopConfig) -> Result<(), String> {
+    if !cfg.has_server_url() || !cfg.has_host_credentials() {
+        return Ok(());
+    }
+    let secret = cfg.decrypt_host_secret()?;
+    let client = build_http_client();
+    let url = format!("{}/api/bridge/host/sync-config", cfg.server_url.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .header("X-Bridge-Host-Id", cfg.host_id.trim())
+        .header("X-Bridge-Host-Secret", secret.trim())
+        .json(&json!({
+            "deviceName": cfg.device_name,
+            "workspaceDir": cfg.workspace_dir,
+            "permissionMode": cfg.permission_mode.as_str(),
+            "transportMode": cfg.transport_mode,
+            "osVersion": detect_os_version(),
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("同步主机配置失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("同步主机配置返回 HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
+}
+
 /// Syncs one-click tray/UI pause toggle directly to Master `/api/bridge/host/pause`.
 pub async fn sync_pause_to_server(cfg: &DesktopConfig, paused: bool) -> Result<(), String> {
     if !cfg.has_server_url() || !cfg.has_host_credentials() {
@@ -196,27 +238,9 @@ async fn post_result_to_master(
     host_id: &str,
     host_secret: &str,
     mac_key: &str,
+    dispatch_id: &str,
     result: &BridgeExecutionResult,
 ) -> Result<(), String> {
-    let ts = now_ms();
-    let nonce = Uuid::new_v4().simple().to_string();
-    let sign_args = json!({
-        "status": result.status,
-        "exit_code": result.exit_code,
-    });
-    let sig = if !mac_key.is_empty() {
-        Some(compute_bridge_hmac(
-            mac_key,
-            &result.call_id,
-            &ts.to_string(),
-            &nonce,
-            "result",
-            &sign_args,
-        ))
-    } else {
-        None
-    };
-
     let mut body = json!({
         "call_id": result.call_id,
         "status": result.status,
@@ -226,11 +250,30 @@ async fn post_result_to_master(
         "output": result.output,
         "stderr": result.stderr,
         "reason": result.reason,
-        "timestamp": ts,
-        "nonce": nonce,
     });
-    if let Some(s) = sig {
-        body["signature"] = json!(s);
+    if !dispatch_id.is_empty() {
+        body["dispatch_id"] = json!(dispatch_id);
+    }
+
+    // ONLY attach HMAC fields when mac_key is configured so missing Secret Salt never triggers 401 missing_hmac_fields
+    if !mac_key.is_empty() {
+        let ts = now_ms();
+        let nonce = Uuid::new_v4().simple().to_string();
+        let sign_args = json!({
+            "status": result.status,
+            "exit_code": result.exit_code,
+        });
+        let sig = compute_bridge_hmac(
+            mac_key,
+            &result.call_id,
+            &ts.to_string(),
+            &nonce,
+            "result",
+            &sign_args,
+        );
+        body["timestamp"] = json!(ts);
+        body["nonce"] = json!(nonce);
+        body["signature"] = json!(sig);
     }
 
     let url = format!("{}/api/bridge/result", server_url.trim_end_matches('/'));
@@ -244,7 +287,9 @@ async fn post_result_to_master(
         .map_err(|e| format!("回传结果网络失败: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("回传结果返回 HTTP {}", resp.status().as_u16()));
+        let st = resp.status().as_u16();
+        let err_txt = resp.text().await.unwrap_or_default();
+        return Err(format!("回传结果返回 HTTP {st}: {}", err_txt.chars().take(120).collect::<String>()));
     }
     Ok(())
 }
@@ -254,16 +299,21 @@ async fn post_result_to_master(
 pub fn spawn_bridge_worker(
     config_arc: Arc<Mutex<DesktopConfig>>,
     worker_arc: Arc<Mutex<BridgeWorkerState>>,
+    reload_notify: Arc<Notify>,
     on_status_change: Arc<dyn Fn() + Send + Sync>,
 ) {
     // 1. Background 15s heartbeat loop (guarantees online status within 35s threshold even during long execs)
     let cfg_hb = Arc::clone(&config_arc);
     let wk_hb = Arc::clone(&worker_arc);
+    let reload_hb = Arc::clone(&reload_notify);
     let notify_hb = Arc::clone(&on_status_change);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SEC));
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = reload_hb.notified() => {}
+            }
             let cfg = cfg_hb.lock().await.clone();
             if !cfg.has_server_url() || !cfg.has_host_credentials() {
                 continue;
@@ -301,14 +351,20 @@ pub fn spawn_bridge_worker(
                     let mut w = worker_arc.lock().await;
                     w.connected = false;
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = reload_notify.notified() => {}
+                }
                 continue;
             }
 
             let host_secret = match cfg.decrypt_host_secret() {
                 Ok(s) if !s.trim().is_empty() => s,
                 Ok(_) => {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = reload_notify.notified() => {}
+                    }
                     continue;
                 }
                 Err(err) => {
@@ -317,7 +373,10 @@ pub fn spawn_bridge_worker(
                     w.last_error = format!("DPAPI 解密根密钥失败: {err}");
                     drop(w);
                     on_status_change();
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = reload_notify.notified() => {}
+                    }
                     continue;
                 }
             };
@@ -328,35 +387,43 @@ pub fn spawn_bridge_worker(
                 String::new()
             };
 
-            // If user selected WSS mode, automatically note fallback to HTTP long-poll for CDN/proxy resilience
             let poll_url = format!(
                 "{}/api/bridge/poll?hold_ms={POLL_HOLD_MS}&max=4",
                 cfg.server_url.trim_end_matches('/')
             );
 
-            let resp_res = client
+            let poll_fut = client
                 .get(&poll_url)
                 .header("X-Bridge-Host-Id", cfg.host_id.trim())
                 .header("X-Bridge-Host-Secret", host_secret.trim())
-                .send()
-                .await;
+                .send();
+
+            let resp_res = tokio::select! {
+                _ = reload_notify.notified() => {
+                    backoff_ms = 1000;
+                    continue;
+                }
+                res = poll_fut => res,
+            };
 
             match resp_res {
                 Ok(resp) if resp.status().is_success() => {
                     backoff_ms = 1000;
-                    if let Ok(parsed) = resp.json::<PollResponse>().await {
-                        if parsed.ok {
-                            // Sync server-side permission_mode / paused / workspace_dir if updated on Web UI
+                    match resp.json::<PollResponse>().await {
+                        Ok(parsed) if parsed.ok => {
+                            // Only sync server-side fields if the user hasn't switched host/server while poll was parked!
                             if let Some(host_val) = parsed.host {
                                 let mut cg = config_arc.lock().await;
-                                if let Some(p) = host_val.get("paused").and_then(|v| v.as_bool()) {
-                                    cg.paused = p;
-                                }
-                                if let Some(pm) = host_val.get("permissionMode").and_then(|v| v.as_str()) {
-                                    cg.permission_mode = PermissionMode::from_wire(pm);
-                                }
-                                if let Some(sc) = host_val.get("accessScope").and_then(|v| v.as_str()) {
-                                    cg.access_scope = sc.to_string();
+                                if cg.host_id == cfg.host_id && cg.server_url == cfg.server_url {
+                                    if let Some(p) = host_val.get("paused").and_then(|v| v.as_bool()) {
+                                        cg.paused = p;
+                                    }
+                                    if let Some(pm) = host_val.get("permissionMode").and_then(|v| v.as_str()) {
+                                        cg.permission_mode = PermissionMode::from_wire(pm);
+                                    }
+                                    if let Some(sc) = host_val.get("accessScope").and_then(|v| v.as_str()) {
+                                        cg.access_scope = sc.to_string();
+                                    }
                                 }
                             }
                             {
@@ -370,22 +437,40 @@ pub fn spawn_bridge_worker(
 
                             for call in parsed.calls {
                                 let live_cfg = config_arc.lock().await.clone();
+                                if live_cfg.host_id != cfg.host_id || live_cfg.server_url != cfg.server_url {
+                                    break;
+                                }
 
-                                // 1. Idempotency check (100-entry call_id cache)
+                                // Idempotency key prefers unique server dispatch_id so sequential chats reusing "step_001" NEVER collide!
+                                let idem_key = if !call.dispatch_id.is_empty() {
+                                    call.dispatch_id.clone()
+                                } else {
+                                    format!("{}:{}:{}", call.call_id, call.action, canonicalize_json(&call.args))
+                                };
+
+                                // 1. Idempotency check (100-entry cache)
                                 let cached_opt = {
                                     let w = worker_arc.lock().await;
-                                    w.cache.get(&call.call_id)
+                                    w.cache.get(&idem_key)
                                 };
                                 if let Some(cached_res) = cached_opt {
-                                    let _ = post_result_to_master(
+                                    if let Err(err) = post_result_to_master(
                                         &client,
                                         &live_cfg.server_url,
                                         live_cfg.host_id.trim(),
                                         host_secret.trim(),
                                         &mac_key,
+                                        &call.dispatch_id,
                                         &cached_res,
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        let mut w = worker_arc.lock().await;
+                                        w.last_error = err.clone();
+                                        w.push_log(&call.call_id, &call.action, "error", &err, 0);
+                                        drop(w);
+                                        on_status_change();
+                                    }
                                     continue;
                                 }
 
@@ -415,32 +500,40 @@ pub fn spawn_bridge_worker(
                                             let mut w = worker_arc.lock().await;
                                             w.push_log(&call.call_id, &call.action, "denied", "HMAC 验签失败", 0);
                                         }
-                                        let _ = post_result_to_master(
+                                        if let Err(err) = post_result_to_master(
                                             &client,
                                             &live_cfg.server_url,
                                             live_cfg.host_id.trim(),
                                             host_secret.trim(),
                                             &mac_key,
+                                            &call.dispatch_id,
                                             &denied,
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            let mut w = worker_arc.lock().await;
+                                            w.last_error = err;
+                                        }
                                         on_status_change();
                                         continue;
                                     }
                                 }
 
-                                // 3. Check local pause switch
-                                let result = if live_cfg.paused {
-                                    BridgeExecutionResult {
-                                        call_id: call.call_id.clone(),
-                                        status: "denied".to_string(),
-                                        exit_code: None,
-                                        duration_ms: 0,
-                                        truncated: false,
-                                        output: String::new(),
-                                        stderr: "本机已开启一键暂停接入".to_string(),
-                                        reason: "host_paused".to_string(),
-                                    }
+                                // 3. Check local pause switch (transient denial — NEVER cached in idempotency cache)
+                                let (result, cacheable) = if live_cfg.paused {
+                                    (
+                                        BridgeExecutionResult {
+                                            call_id: call.call_id.clone(),
+                                            status: "denied".to_string(),
+                                            exit_code: None,
+                                            duration_ms: 0,
+                                            truncated: false,
+                                            output: String::new(),
+                                            stderr: "本机已开启一键暂停接入".to_string(),
+                                            reason: "host_paused".to_string(),
+                                        },
+                                        false,
+                                    )
                                 } else {
                                     let eff_perm = if !call.permission_mode.is_empty() {
                                         PermissionMode::from_wire(&call.permission_mode)
@@ -452,21 +545,26 @@ pub fn spawn_bridge_worker(
                                     } else {
                                         call.workspace_dir.clone()
                                     };
-                                    execute_bridge_action(
-                                        &call.call_id,
-                                        &call.action,
-                                        &call.args,
-                                        &eff_perm,
-                                        &eff_ws,
-                                        &live_cfg.device_name,
+                                    (
+                                        execute_bridge_action(
+                                            &call.call_id,
+                                            &call.action,
+                                            &call.args,
+                                            &eff_perm,
+                                            &eff_ws,
+                                            &live_cfg.device_name,
+                                        )
+                                        .await,
+                                        true,
                                     )
-                                    .await
                                 };
 
                                 {
                                     let mut w = worker_arc.lock().await;
                                     w.executed_count += 1;
-                                    w.cache.insert(call.call_id.clone(), result.clone());
+                                    if cacheable {
+                                        w.cache.insert(idem_key, result.clone());
+                                    }
                                     let summary = if result.status == "ok" {
                                         format!("{} 成功", call.action)
                                     } else {
@@ -476,16 +574,34 @@ pub fn spawn_bridge_worker(
                                 }
                                 on_status_change();
 
-                                let _ = post_result_to_master(
+                                if let Err(err) = post_result_to_master(
                                     &client,
                                     &live_cfg.server_url,
                                     live_cfg.host_id.trim(),
                                     host_secret.trim(),
                                     &mac_key,
+                                    &call.dispatch_id,
                                     &result,
                                 )
-                                .await;
+                                .await
+                                {
+                                    let mut w = worker_arc.lock().await;
+                                    w.last_error = err.clone();
+                                    w.push_log(&call.call_id, &call.action, "error", &err, 0);
+                                    drop(w);
+                                    on_status_change();
+                                }
                             }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let msg = format!("解析轮询指令响应失败: {e}");
+                            {
+                                let mut w = worker_arc.lock().await;
+                                w.last_error = msg.clone();
+                                w.push_log("poll", "poll", "error", &msg, 0);
+                            }
+                            on_status_change();
                         }
                     }
                 }
@@ -498,7 +614,10 @@ pub fn spawn_bridge_worker(
                         w.last_error = format!("轮询返回 HTTP {st}: {}", body.chars().take(120).collect::<String>());
                     }
                     on_status_change();
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        _ = reload_notify.notified() => { backoff_ms = 1000; continue; }
+                    }
                     backoff_ms = (backoff_ms * 2).min(15_000);
                 }
                 Err(err) => {
@@ -508,10 +627,54 @@ pub fn spawn_bridge_worker(
                         w.last_error = format!("网络中断（自动重连）: {err}");
                     }
                     on_status_change();
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        _ = reload_notify.notified() => { backoff_ms = 1000; continue; }
+                    }
                     backoff_ms = (backoff_ms * 2).min(15_000);
                 }
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_response_deserializes_numeric_and_string_timestamps_and_dispatch_id() {
+        let numeric_json = r#"{
+            "ok": true,
+            "calls": [{
+                "dispatch_id": "dsp_abc123",
+                "call_id": "step_001",
+                "action": "ping",
+                "args": {},
+                "timestamp": 1733456789000,
+                "nonce": "n1",
+                "signature": "sig1"
+            }]
+        }"#;
+        let p1: PollResponse = serde_json::from_str(numeric_json).unwrap();
+        assert_eq!(p1.calls.len(), 1);
+        assert_eq!(p1.calls[0].dispatch_id, "dsp_abc123");
+        assert_eq!(p1.calls[0].timestamp, 1733456789000);
+
+        let string_json = r#"{
+            "ok": true,
+            "calls": [{
+                "call_id": "step_002",
+                "action": "fs_list",
+                "args": {"path": "."},
+                "timestamp": "1733456789999",
+                "nonce": "n2",
+                "signature": "sig2"
+            }]
+        }"#;
+        let p2: PollResponse = serde_json::from_str(string_json).unwrap();
+        assert_eq!(p2.calls.len(), 1);
+        assert_eq!(p2.calls[0].timestamp, 1733456789999);
+        assert!(p2.calls[0].dispatch_id.is_empty());
+    }
 }

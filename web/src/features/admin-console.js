@@ -1560,6 +1560,17 @@ export function createAdminConsole({
       const savedUser = normalizeUserItem(res?.user ?? null);
       closeUserModal();
       overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "info" });
+      if (isEdit && targetId === String(store?.getState?.()?.user?.id || "")) {
+        try {
+          const meRes = typeof api.getMe === "function" ? await api.getMe() : null;
+          if (meRes?.user && typeof store?.setUser === "function") {
+            store.setUser(meRes.user);
+          } else if (savedUser && typeof store?.setUser === "function") {
+            const cur = store.getState()?.user || {};
+            store.setUser({ ...cur, ...savedUser });
+          }
+        } catch {}
+      }
       await Promise.all([loadUsers(), loadOverview()]);
       return { ok: true, user: savedUser };
     } catch (err) {

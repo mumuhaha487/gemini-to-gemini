@@ -5,12 +5,12 @@ pub mod dpapi;
 pub mod executor;
 
 use bridge_worker::{
-    send_heartbeat_once, spawn_bridge_worker, sync_pause_to_server, BridgeWorkerState,
-    WorkerStatusSnapshot,
+    send_heartbeat_once, spawn_bridge_worker, sync_config_to_server, sync_pause_to_server,
+    BridgeWorkerState, WorkerStatusSnapshot,
 };
 use config::{
-    default_config_path, load_config, normalize_server_url, save_config, DesktopConfig,
-    PermissionMode, PublicConfigDto,
+    default_config_path, load_config, normalize_server_url, sanitize_workspace_dir, save_config,
+    DesktopConfig, PermissionMode, PublicConfigDto,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -19,10 +19,12 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::WebviewBuilder;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
-use tokio::sync::Mutex;
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::{Mutex, Notify};
 use url::Url;
 
 const TOPBAR_HEIGHT_PX: f64 = 44.0;
+const MAIN_TRAY_ID: &str = "gemini-main-tray";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopAppSnapshot {
@@ -47,6 +49,7 @@ pub struct SaveSettingsPayload {
 pub struct AppState {
     pub config: Arc<Mutex<DesktopConfig>>,
     pub worker: Arc<Mutex<BridgeWorkerState>>,
+    pub reload_notify: Arc<Notify>,
     pub config_path: PathBuf,
     pub drawer_open: Arc<Mutex<bool>>,
     pub mounted_origin: Arc<Mutex<String>>,
@@ -68,6 +71,18 @@ impl AppState {
 
 async fn emit_snapshot(app: &AppHandle, state: &AppState) {
     let snap = state.snapshot().await;
+    if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
+        let tip = if snap.config.paused {
+            "Gemini Desktop · 本机桥接已暂停"
+        } else if snap.worker.connected {
+            "Gemini Desktop · 本机桥接在线运行中"
+        } else if snap.config.has_host_secret {
+            "Gemini Desktop · 本机桥接重连中"
+        } else {
+            "Gemini Desktop · 未绑定本机桥接"
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
     let _ = app.emit_to("shell", "desktop:state", &snap);
 }
 
@@ -195,7 +210,7 @@ async fn save_desktop_settings(
             }
         }
         if let Some(ws) = payload.workspace_dir {
-            cfg.workspace_dir = ws.trim().to_string();
+            cfg.workspace_dir = sanitize_workspace_dir(&ws);
         }
         if let Some(pm) = payload.permission_mode {
             cfg.permission_mode = PermissionMode::from_wire(&pm);
@@ -210,13 +225,30 @@ async fn save_desktop_settings(
         save_config(&state.config_path, &cfg)?;
     }
 
+    // Wake parked 25s long-poll immediately so new server_url / host_id / secret takes effect cleanly!
+    state.reload_notify.notify_waiters();
+
+    // Push updated device/workspace/permission config to Master (best-effort; poll will also reconcile)
+    let cfg_for_sync = state.config.lock().await.clone();
+    if cfg_for_sync.has_server_url() && cfg_for_sync.has_host_credentials() {
+        let _ = sync_config_to_server(&cfg_for_sync).await;
+    }
+
     if url_changed {
-        let _ = ensure_remote_webview(&app, &state, true).await;
+        ensure_remote_webview(&app, &state, true).await?;
     } else {
-        let _ = ensure_remote_webview(&app, &state, false).await;
+        ensure_remote_webview(&app, &state, false).await?;
     }
     emit_snapshot(&app, &state).await;
     Ok(state.snapshot().await)
+}
+
+#[tauri::command]
+async fn pick_workspace_dir(app: AppHandle) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+        .await
+        .map_err(|e| format!("打开目录选择框失败: {e}"))?;
+    Ok(picked.and_then(|fp| fp.into_path().ok()).map(|p| p.to_string_lossy().to_string()))
 }
 
 #[tauri::command]
@@ -232,6 +264,7 @@ async fn toggle_bridge_pause(
         cfg.clone()
     };
     let _ = sync_pause_to_server(&cfg_clone, paused).await;
+    state.reload_notify.notify_waiters();
     emit_snapshot(&app, &state).await;
     Ok(state.snapshot().await)
 }
@@ -291,7 +324,54 @@ async fn navigate_remote_path(
     Ok(())
 }
 
+#[cfg(windows)]
+fn acquire_single_instance_guard() -> Option<isize> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *mut std::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
+        fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    let mutex_name: Vec<u16> = OsStr::new("Local\\GeminiDesktopSingleInstanceMutex_v1")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr()) };
+    if handle != 0 && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle) };
+        let title: Vec<u16> = OsStr::new("Gemini Desktop")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if hwnd != 0 {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        return None;
+    }
+    Some(handle)
+}
+
 pub fn run() {
+    #[cfg(windows)]
+    let _single_instance_handle = match acquire_single_instance_guard() {
+        Some(h) => h,
+        None => return,
+    };
+
     let config_path = default_config_path();
     let initial_cfg = load_config(&config_path);
     let initially_configured = initial_cfg.has_server_url();
@@ -299,6 +379,7 @@ pub fn run() {
     let state = AppState {
         config: Arc::new(Mutex::new(initial_cfg)),
         worker: Arc::new(Mutex::new(BridgeWorkerState::default())),
+        reload_notify: Arc::new(Notify::new()),
         config_path,
         drawer_open: Arc::new(Mutex::new(!initially_configured)),
         mounted_origin: Arc::new(Mutex::new(String::new())),
@@ -314,6 +395,7 @@ pub fn run() {
             toggle_bridge_pause,
             test_bridge_heartbeat,
             navigate_remote_path,
+            pick_workspace_dir,
         ])
         .setup(|app| {
             let main_win = tauri::window::WindowBuilder::new(app, "main")
@@ -343,7 +425,7 @@ pub fn run() {
             let quit_item = MenuItem::with_id(app, "tray_quit", "完全退出", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&open_item, &pause_item, &resume_item, &sep, &quit_item])?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
                 .menu(&tray_menu)
                 .tooltip("Gemini Desktop · 本地桥接守护运行中")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
@@ -450,6 +532,7 @@ pub fn run() {
             spawn_bridge_worker(
                 Arc::clone(&st_ref.config),
                 Arc::clone(&st_ref.worker),
+                Arc::clone(&st_ref.reload_notify),
                 notify_cb,
             );
 

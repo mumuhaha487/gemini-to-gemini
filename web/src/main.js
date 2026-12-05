@@ -2481,6 +2481,28 @@ function createAppController() {
         if (activeWatchStream?.requestId !== reqId) return;
         const ev = String(frame?.event || "").toLowerCase();
         const data = frame?.data && typeof frame.data === "object" ? frame.data : {};
+        if (ev === "route_meta") {
+          if (data?.routeMeta && typeof data.routeMeta === "object") {
+            activeConvRouteMeta = data.routeMeta;
+            if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
+            syncViewVisibility(appStore.getState());
+          }
+          return;
+        }
+        if (ev === "bridge_call") {
+          appStore.updateStreamPhase(
+            "streaming",
+            `正在调用本机 ${data?.deviceName || "Windows"} 执行 ${data?.action || "bridge"}…`
+          );
+          return;
+        }
+        if (ev === "bridge_result") {
+          appStore.updateStreamPhase(
+            "streaming",
+            `本机 ${data?.action || "bridge"} 已返回（${data?.status || "ok"}），继续生成中…`
+          );
+          return;
+        }
         if (ev === "conversation_sync") {
           applyLiveConversationSync({ ...data, cid: cleanCid, requestId: reqId });
           return;
@@ -2653,6 +2675,28 @@ function createAppController() {
             syncViewVisibility(appStore.getState());
           }
         }
+        if (ev === "route_meta") {
+          if (data?.routeMeta && typeof data.routeMeta === "object") {
+            activeConvRouteMeta = data.routeMeta;
+            if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
+            syncViewVisibility(appStore.getState());
+          }
+          return;
+        }
+        if (ev === "bridge_call") {
+          appStore.updateStreamPhase(
+            "streaming",
+            `正在调用本机 ${data?.deviceName || "Windows"} 执行 ${data?.action || "bridge"}…`
+          );
+          return;
+        }
+        if (ev === "bridge_result") {
+          appStore.updateStreamPhase(
+            "streaming",
+            `本机 ${data?.action || "bridge"} 已返回（${data?.status || "ok"}），继续生成中…`
+          );
+          return;
+        }
         if (ev === "conversation_sync") {
           applyLiveConversationSync({ ...data, cid: currentStreamCid, requestId: reqId });
           return;
@@ -2691,6 +2735,11 @@ function createAppController() {
           syncViewVisibility(appStore.getState());
         }
         if (ev === "done") {
+          if (data?.routeMeta && typeof data.routeMeta === "object") {
+            activeConvRouteMeta = data.routeMeta;
+            if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
+            syncViewVisibility(appStore.getState());
+          }
           if (isTaskStream || activeConvTaskMeta) {
             const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
             const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);
@@ -2965,6 +3014,7 @@ function createAppController() {
           if (ev === "route_meta") {
             if (data?.routeMeta && typeof data.routeMeta === "object") {
               activeConvRouteMeta = data.routeMeta;
+              if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
               syncViewVisibility(appStore.getState());
             }
             return;

@@ -673,6 +673,35 @@ export function createConversationMigrationManager({
     if (packed.bytes > maxBytes) {
       packed = buildWith(Math.min(2, effectiveTurns.length), 0, 1024);
     }
+    if (packed.bytes > maxBytes) {
+      // Absolute hard ceiling: even if latestUserMessage itself exceeds 20KB, clamp cleanly to <= maxBytes!
+      const headerOverhead = utf8Bytes(
+        renderSlotMigrationContextPrompt({
+          bridgeAnchor,
+          earlySummary: "",
+          recentTurns: [],
+          latestUserMessage: "",
+        })
+      );
+      const allowedLatest = Math.max(256, maxBytes - headerOverhead - 32);
+      const clampedLatest = truncateUtf8(latestUserMessage, allowedLatest);
+      const finalText = truncateUtf8(
+        renderSlotMigrationContextPrompt({
+          bridgeAnchor,
+          earlySummary: "",
+          recentTurns: [],
+          latestUserMessage: clampedLatest,
+        }),
+        maxBytes
+      );
+      packed = {
+        text: finalText,
+        bytes: utf8Bytes(finalText),
+        bridgeAnchorIncluded: Boolean(bridgeAnchor),
+        earlyTurnCount: 0,
+        recentTurnCount: 0,
+      };
+    }
     return packed;
   }
 

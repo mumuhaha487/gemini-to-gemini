@@ -1,9 +1,10 @@
-use crate::config::PermissionMode;
+use crate::config::{sanitize_workspace_dir, PermissionMode};
+use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -82,13 +83,100 @@ pub fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> (String, bool) {
     (raw[..end].to_string(), true)
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Resolves a path by canonicalizing its deepest existing ancestor and lexically collapsing
+/// remaining segments (`..`, `.`) without allowing escape above the root.
+fn canonicalize_lexically(path: &Path) -> PathBuf {
+    // First collapse lexical `.` / `..` cleanly on an absolute or relative path
+    let mut existing = path.to_path_buf();
+    let mut tail_rev: Vec<std::ffi::OsString> = Vec::new();
+
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                tail_rev.push(name.to_os_string());
+                if !existing.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+
+    let base = if existing.exists() {
+        fs::canonicalize(&existing)
+            .map(|p| strip_verbatim_prefix(&p))
+            .unwrap_or_else(|_| strip_verbatim_prefix(&existing))
+    } else {
+        strip_verbatim_prefix(&existing)
+    };
+
+    let mut rebuilt = PathBuf::new();
+    for comp in base.components() {
+        rebuilt.push(comp.as_os_str());
+    }
+    for seg in tail_rev.into_iter().rev() {
+        rebuilt.push(seg);
+    }
+
+    // Final strict lexical normalization handling any remaining `.` or `..`
+    let mut normalized = PathBuf::new();
+    for comp in rebuilt.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn path_starts_with_ci(child: &Path, base: &Path) -> bool {
+    let c_comps: Vec<String> = child
+        .components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().to_string();
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s
+            }
+        })
+        .collect();
+    let b_comps: Vec<String> = base
+        .components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().to_string();
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s
+            }
+        })
+        .collect();
+    !b_comps.is_empty() && c_comps.len() >= b_comps.len() && c_comps[..b_comps.len()] == b_comps[..]
+}
+
 fn resolve_target_path(raw_path: &str, workspace_dir: &str, perm: &PermissionMode) -> Result<PathBuf, String> {
-    let trimmed = raw_path.trim();
-    let ws = PathBuf::from(workspace_dir.trim());
+    let trimmed = sanitize_workspace_dir(raw_path);
+    let clean_ws = sanitize_workspace_dir(workspace_dir);
+    let ws = PathBuf::from(&clean_ws);
     let candidate = if trimmed.is_empty() || trimmed == "." {
         ws.clone()
     } else {
-        let p = PathBuf::from(trimmed);
+        let p = PathBuf::from(&trimmed);
         if p.is_absolute() {
             p
         } else {
@@ -96,28 +184,133 @@ fn resolve_target_path(raw_path: &str, workspace_dir: &str, perm: &PermissionMod
         }
     };
 
-    if matches!(perm, PermissionMode::FullUnrestricted) || workspace_dir.trim().is_empty() {
+    if matches!(perm, PermissionMode::FullUnrestricted) || clean_ws.is_empty() {
         return Ok(candidate);
     }
 
-    // In workspace_standard or read_only with a workspace_dir, keep access inside workspace_dir
-    let ws_canon = fs::canonicalize(&ws).unwrap_or(ws);
-    let check_target = if candidate.exists() {
-        fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone())
-    } else if let Some(parent) = candidate.parent() {
-        let p_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        p_canon.join(candidate.file_name().unwrap_or_default())
-    } else {
-        candidate.clone()
-    };
+    // In workspace_standard or read_only with a workspace_dir, strictly enforce sandbox
+    // even for nested non-existent fs_write paths AND even when workspace_dir does not yet exist!
+    let ws_canon = canonicalize_lexically(&ws);
+    let target_canon = canonicalize_lexically(&candidate);
 
-    if !check_target.starts_with(&ws_canon) {
+    if !path_starts_with_ci(&target_canon, &ws_canon) {
         return Err(format!(
             "路径超出授权工作目录（{}）；如需访问任意路径请切换为全权限免审批模式",
             ws_canon.display()
         ));
     }
-    Ok(candidate)
+    Ok(target_canon)
+}
+
+fn read_text_file_bounded(path: &Path, start_line: usize, max_lines: usize) -> Result<(String, bool), String> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    const MAX_SCAN_BYTES: usize = 2 * 1024 * 1024;
+    let mut f = fs::File::open(path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let mut probe = [0u8; 8192];
+    let n = f.read(&mut probe).map_err(|e| format!("读取文件失败: {e}"))?;
+    if probe[..n].contains(&0u8) {
+        return Err("检测到二进制文件（包含 NUL 字节），不支持作为文本读取".to_string());
+    }
+    f.seek(SeekFrom::Start(0)).map_err(|e| format!("读取文件失败: {e}"))?;
+    let mut reader = BufReader::new(f);
+    let mut selected = Vec::new();
+    let mut line_num: usize = 0;
+    let mut scanned_bytes: usize = 0;
+    let mut hit_scan_cap = false;
+    let mut line_buf = Vec::new();
+    loop {
+        line_buf.clear();
+        let bytes = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| format!("读取文件失败: {e}"))?;
+        if bytes == 0 {
+            break;
+        }
+        scanned_bytes += bytes;
+        if scanned_bytes > MAX_SCAN_BYTES {
+            hit_scan_cap = true;
+            break;
+        }
+        line_num += 1;
+        if line_num < start_line {
+            continue;
+        }
+        let line_str = String::from_utf8_lossy(&line_buf);
+        let clean = line_str.trim_end_matches(&['\r', '\n'][..]).to_string();
+        selected.push(clean);
+        if selected.len() >= max_lines {
+            break;
+        }
+    }
+    let joined = selected.join("\n");
+    let (out_t, trunc_out) = truncate_utf8_bytes(&joined, MAX_OUTPUT_BYTES);
+    Ok((out_t, trunc_out || hit_scan_cap))
+}
+
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    BASE64_STD.encode(bytes)
+}
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, max_capture: usize) -> (String, bool) {
+    let mut captured = Vec::with_capacity(max_capture.min(16384));
+    let mut overflow = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_capture {
+                    let take = (max_capture - captured.len()).min(n);
+                    captured.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        overflow = true;
+                    }
+                } else {
+                    overflow = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&captured).to_string(), overflow)
+}
+
+#[cfg(windows)]
+fn open_target_windows_safe(target: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+    let file: Vec<u16> = OsStr::new(target).encode_wide().chain(std::iter::once(0)).collect();
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW 返回错误码 {ret}"))
+    }
 }
 
 fn list_dir_recursive(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<String>) {
@@ -184,10 +377,11 @@ async fn execute_shell_command(
             c
         } else {
             let utf8_wrapped = format!(
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {command_str}"
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n{command_str}"
             );
+            let encoded = encode_powershell_utf16le_base64(&utf8_wrapped);
             let mut c = Command::new("powershell.exe");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", &utf8_wrapped]);
+            c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
             c
         }
     } else {
@@ -223,28 +417,29 @@ async fn execute_shell_command(
     };
 
     let child_pid = child.id();
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let pipe_cap = MAX_OUTPUT_BYTES + 4096;
 
     let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stdout_pipe {
-            let _ = s.read_to_end(&mut buf).await;
+        if let Some(s) = stdout_pipe {
+            read_pipe_bounded(s, pipe_cap).await
+        } else {
+            (String::new(), false)
         }
-        String::from_utf8_lossy(&buf).to_string()
     });
     let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stderr_pipe {
-            let _ = s.read_to_end(&mut buf).await;
+        if let Some(s) = stderr_pipe {
+            read_pipe_bounded(s, pipe_cap).await
+        } else {
+            (String::new(), false)
         }
-        String::from_utf8_lossy(&buf).to_string()
     });
 
     match tokio::time::timeout(Duration::from_secs(clamped_sec), child.wait()).await {
         Ok(Ok(status)) => {
-            let raw_out = out_task.await.unwrap_or_default();
-            let raw_err = err_task.await.unwrap_or_default();
+            let (raw_out, pipe_trunc_o) = out_task.await.unwrap_or_default();
+            let (raw_err, pipe_trunc_e) = err_task.await.unwrap_or_default();
             let (out_t, trunc_o) = truncate_utf8_bytes(&raw_out, MAX_OUTPUT_BYTES);
             let (err_t, trunc_e) = truncate_utf8_bytes(&raw_err, MAX_OUTPUT_BYTES);
             let code = status.code();
@@ -254,7 +449,7 @@ async fn execute_shell_command(
                 code,
                 out_t,
                 err_t,
-                trunc_o || trunc_e,
+                trunc_o || trunc_e || pipe_trunc_o || pipe_trunc_e,
                 if status.success() { String::new() } else { "non_zero_exit".to_string() },
             )
         }
@@ -277,12 +472,12 @@ async fn execute_shell_command(
                 kill_process_tree(pid).await;
             }
             let _ = child.kill().await;
-            let raw_out = tokio::time::timeout(Duration::from_millis(400), out_task)
+            let (raw_out, pipe_trunc_o) = tokio::time::timeout(Duration::from_millis(400), out_task)
                 .await
                 .ok()
                 .and_then(|r| r.ok())
                 .unwrap_or_default();
-            let raw_err = tokio::time::timeout(Duration::from_millis(400), err_task)
+            let (raw_err, pipe_trunc_e) = tokio::time::timeout(Duration::from_millis(400), err_task)
                 .await
                 .ok()
                 .and_then(|r| r.ok())
@@ -294,7 +489,7 @@ async fn execute_shell_command(
                 None,
                 out_t,
                 err_t,
-                trunc_o || trunc_e,
+                trunc_o || trunc_e || pipe_trunc_o || pipe_trunc_e,
                 format!("command_timeout_{clamped_sec}s_tree_killed"),
             )
         }
@@ -399,26 +594,17 @@ pub async fn execute_bridge_action(
             let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
             let max_lines = args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(200).clamp(1, 1000) as usize;
             match resolve_target_path(raw_path, workspace_dir, permission_mode) {
-                Ok(target) => match fs::read_to_string(&target) {
-                    Ok(content) => {
-                        let selected: Vec<&str> = content
-                            .lines()
-                            .skip(start_line.saturating_sub(1))
-                            .take(max_lines)
-                            .collect();
-                        let joined = selected.join("\n");
-                        let (out_t, truncated) = truncate_utf8_bytes(&joined, MAX_OUTPUT_BYTES);
-                        BridgeExecutionResult {
-                            call_id: call_id.to_string(),
-                            status: "ok".to_string(),
-                            exit_code: Some(0),
-                            duration_ms: start.elapsed().as_millis() as u64,
-                            truncated,
-                            output: out_t,
-                            stderr: String::new(),
-                            reason: String::new(),
-                        }
-                    }
+                Ok(target) => match read_text_file_bounded(&target, start_line, max_lines) {
+                    Ok((out_t, truncated)) => BridgeExecutionResult {
+                        call_id: call_id.to_string(),
+                        status: "ok".to_string(),
+                        exit_code: Some(0),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        truncated,
+                        output: out_t,
+                        stderr: String::new(),
+                        reason: String::new(),
+                    },
                     Err(e) => BridgeExecutionResult {
                         call_id: call_id.to_string(),
                         status: "error".to_string(),
@@ -426,7 +612,7 @@ pub async fn execute_bridge_action(
                         duration_ms: start.elapsed().as_millis() as u64,
                         truncated: false,
                         output: String::new(),
-                        stderr: format!("读取文件失败: {e}"),
+                        stderr: e,
                         reason: "fs_read_failed".to_string(),
                     },
                 },
@@ -559,7 +745,8 @@ pub async fn execute_bridge_action(
             }
         }
         "open_app" => {
-            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let raw_target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let target = sanitize_workspace_dir(raw_target);
             if target.is_empty() {
                 return BridgeExecutionResult {
                     call_id: call_id.to_string(),
@@ -572,22 +759,46 @@ pub async fn execute_bridge_action(
                     reason: "missing_target".to_string(),
                 };
             }
-            #[cfg(windows)]
-            let spawn_res = Command::new("cmd.exe")
-                .args(["/C", "start", "", target])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-            #[cfg(not(windows))]
-            let spawn_res = Command::new("xdg-open").arg(target).spawn();
+            let lower = target.to_ascii_lowercase();
+            let is_web_uri =
+                lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:");
+            let effective_target = if is_web_uri {
+                target.clone()
+            } else {
+                match resolve_target_path(&target, workspace_dir, permission_mode) {
+                    Ok(p) => p.to_string_lossy().to_string(),
+                    Err(msg) => {
+                        return BridgeExecutionResult {
+                            call_id: call_id.to_string(),
+                            status: "denied".to_string(),
+                            exit_code: None,
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            truncated: false,
+                            output: String::new(),
+                            stderr: msg.clone(),
+                            reason: msg,
+                        };
+                    }
+                }
+            };
 
-            match spawn_res {
-                Ok(_) => BridgeExecutionResult {
+            #[cfg(windows)]
+            let open_res = open_target_windows_safe(&effective_target);
+            #[cfg(not(windows))]
+            let open_res = Command::new("xdg-open")
+                .arg(&effective_target)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+
+            match open_res {
+                Ok(()) => BridgeExecutionResult {
                     call_id: call_id.to_string(),
                     status: "ok".to_string(),
                     exit_code: Some(0),
                     duration_ms: start.elapsed().as_millis() as u64,
                     truncated: false,
-                    output: format!("已打开目标: {target}"),
+                    output: format!("已打开目标: {effective_target}"),
                     stderr: String::new(),
                     reason: String::new(),
                 },
@@ -721,5 +932,64 @@ mod tests {
         .await;
         assert_eq!(to.status, "timeout");
         assert!(to.reason.contains("tree_killed"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_allows_nested_write_blocks_traversal_and_guards_binary_and_quotes() {
+        let dir = tempdir().unwrap();
+        let ws_raw = format!("\"{}\"", dir.path().to_string_lossy());
+
+        // Nested non-existent fs_write inside workspace_standard MUST succeed (strips Explorer quotes too!)
+        let nested = execute_bridge_action(
+            "n1",
+            "fs_write",
+            &json!({ "path": "a/b/c/nested.txt", "content": "ok-nested" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_raw,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(nested.status, "ok", "nested write failed: {:?}", nested);
+
+        // Parent traversal MUST be denied even when workspace_dir does not exist yet
+        let non_exist_ws = dir.path().join("future_ws").to_string_lossy().to_string();
+        let escape = execute_bridge_action(
+            "esc1",
+            "fs_write",
+            &json!({ "path": "../escaped.txt", "content": "nope" }),
+            &PermissionMode::WorkspaceStandard,
+            &non_exist_ws,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(escape.status, "denied");
+
+        // Binary file containing NUL bytes MUST be rejected cleanly by fs_read
+        let bin_path = dir.path().join("sample.bin");
+        fs::write(&bin_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let bin_res = execute_bridge_action(
+            "bin1",
+            "fs_read",
+            &json!({ "path": "sample.bin" }),
+            &PermissionMode::ReadOnly,
+            &ws_raw,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(bin_res.status, "error");
+        assert!(bin_res.stderr.contains("二进制"));
+
+        // PowerShell -EncodedCommand preserves nested double quotes, single quotes, and Chinese UTF-8
+        let quoted = execute_bridge_action(
+            "q1",
+            "shell_exec",
+            &json!({ "command": "Write-Output \"quote='双引号UTF8'\"" }),
+            &PermissionMode::FullUnrestricted,
+            &ws_raw,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(quoted.status, "ok");
+        assert!(quoted.output.contains("quote='双引号UTF8'"));
     }
 }

@@ -143,11 +143,11 @@ export function createBridgeGateway({
 
   function removeInFlightTracking(entry) {
     if (!entry) return;
-    inFlightCalls.delete(entry.callId);
+    inFlightCalls.delete(entry.trackingKey);
     if (entry.localConvId) {
       const set = inFlightByConv.get(entry.localConvId);
       if (set) {
-        set.delete(entry.callId);
+        set.delete(entry.trackingKey);
         if (set.size === 0) {
           inFlightByConv.delete(entry.localConvId);
           const waiters = drainWaitersByConv.get(entry.localConvId);
@@ -190,21 +190,23 @@ export function createBridgeGateway({
     });
   }
 
-  function signOutgoingCommand(hostId, { callId, action, args, permissionMode, workspaceDir }) {
+  function signOutgoingCommand(hostId, { dispatchId, callId, tokenId = "", action, args, permissionMode, workspaceDir }) {
     const macKey = bridgeStore.getHostMacKey(hostId);
-    const timestamp = String(now());
+    const timestamp = now();
     const nonce = crypto.randomBytes(12).toString("hex");
     const signature = computeBridgeHmacSignature({
       macKey,
       callId,
-      timestamp,
+      timestamp: String(timestamp),
       nonce,
       action,
       args,
     });
     return {
+      dispatch_id: dispatchId,
       call_id: callId,
       host_id: hostId,
+      token_id: tokenId || "",
       timestamp,
       nonce,
       action,
@@ -213,6 +215,92 @@ export function createBridgeGateway({
       workspace_dir: workspaceDir || "",
       signature,
     };
+  }
+
+  function isQueuedCommandStillValid(hostId, command) {
+    const host = bridgeStore.getHostById(hostId);
+    if (!host || host.paused) return { ok: false, reason: host?.paused ? "host_paused" : "host_deleted" };
+    if (command?.token_id && !bridgeStore.isTokenStillActiveById(command.token_id, hostId)) {
+      return { ok: false, reason: "token_revoked" };
+    }
+    return { ok: true };
+  }
+
+  function cancelPendingForHost(hostId, reason = "host_paused") {
+    const cleanId = String(hostId || "").trim();
+    const ch = hostChannels.get(cleanId);
+    if (ch) {
+      for (const item of ch.pendingQueue.splice(0)) {
+        if (!item.settled) {
+          item.settled = true;
+          clearTimeout(item.timer);
+          item.onCancelled?.(reason);
+        }
+      }
+    }
+  }
+
+  function disconnectHost(hostId, reason = "host_disconnected") {
+    const cleanId = String(hostId || "").trim();
+    cancelPendingForHost(cleanId, reason);
+    const ch = hostChannels.get(cleanId);
+    if (ch) {
+      for (const w of ch.pollWaiters.splice(0)) {
+        w.resolve([]);
+      }
+      if (ch.wsSocket) {
+        try {
+          ch.wsSocket.destroy();
+        } catch {}
+        ch.wsSocket = null;
+      }
+    }
+    for (const entry of Array.from(inFlightCalls.values())) {
+      if (entry.hostId === cleanId) {
+        entry.resolve({
+          call_id: entry.callId,
+          status: "denied",
+          exit_code: null,
+          duration_ms: Math.max(0, now() - entry.startedAt),
+          truncated: false,
+          output: "",
+          stderr: "",
+          reason,
+        });
+      }
+    }
+  }
+
+  function cancelCallsForToken(tokenId, reason = "token_revoked") {
+    const cleanTok = String(tokenId || "").trim();
+    if (!cleanTok) return;
+    for (const ch of hostChannels.values()) {
+      for (let i = ch.pendingQueue.length - 1; i >= 0; i -= 1) {
+        const item = ch.pendingQueue[i];
+        if (item?.command?.token_id === cleanTok) {
+          ch.pendingQueue.splice(i, 1);
+          if (!item.settled) {
+            item.settled = true;
+            clearTimeout(item.timer);
+            item.onCancelled?.(reason);
+          }
+        }
+      }
+    }
+    for (const entry of Array.from(inFlightCalls.values())) {
+      if (entry.tokenId === cleanTok) {
+        entry.resolve({
+          call_id: entry.callId,
+          status: "denied",
+          exit_code: null,
+          duration_ms: Math.max(0, now() - entry.startedAt),
+          truncated: false,
+          output: "",
+          stderr: "",
+          reason,
+        });
+      }
+    }
   }
 
   function deliverCommandToHost(hostId, command, { maxQueueWaitMs = queueTimeoutMs } = {}) {
@@ -252,6 +340,9 @@ export function createBridgeGateway({
           item.settled = true;
           clearTimeout(item.timer);
           resolve({ delivered: true, via });
+        },
+        onCancelled: (reason = "cancelled") => {
+          reject(createGatewayError(403, reason.toUpperCase(), `本机桥接调用已取消: ${reason}`));
         },
         onExpired: () => {
           if (item.settled) return;
@@ -358,8 +449,12 @@ export function createBridgeGateway({
     }
 
     const resolvedCallId = String(callId || "").trim() || `call_${crypto.randomBytes(6).toString("hex")}`;
+    const dispatchId = `dsp_${crypto.randomBytes(8).toString("hex")}`;
+    const trackingKey = `${cleanHostId}:${dispatchId}`;
     const command = signOutgoingCommand(cleanHostId, {
+      dispatchId,
       callId: resolvedCallId,
+      tokenId: String(tokenId || ""),
       action: cleanAction,
       args,
       permissionMode: effectivePerm,
@@ -371,6 +466,8 @@ export function createBridgeGateway({
     // Register in-flight promise BEFORE delivering so ultra-fast EXE results can NEVER race ahead!
     const resultPromise = new Promise((resolve, reject) => {
       const entry = {
+        trackingKey,
+        dispatchId,
         callId: resolvedCallId,
         hostId: cleanHostId,
         tokenId: String(tokenId || ""),
@@ -446,23 +543,25 @@ export function createBridgeGateway({
         signal.addEventListener("abort", entry.onAbort, { once: true });
       }
 
-      inFlightCalls.set(resolvedCallId, entry);
+      inFlightCalls.set(trackingKey, entry);
       if (entry.localConvId) {
         let set = inFlightByConv.get(entry.localConvId);
         if (!set) {
           set = new Set();
           inFlightByConv.set(entry.localConvId, set);
         }
-        set.add(resolvedCallId);
+        set.add(trackingKey);
       }
     });
 
     try {
       await deliverCommandToHost(cleanHostId, command, { maxQueueWaitMs });
     } catch (queueErr) {
-      const pending = inFlightCalls.get(resolvedCallId);
+      const pending = inFlightCalls.get(trackingKey);
       if (pending) {
         const dur = Math.max(0, now() - startedAt);
+        const errCode = String(queueErr?.code || "").toLowerCase();
+        const isDenied = ["host_paused", "token_revoked", "host_deleted", "host_secret_rotated"].includes(errCode);
         bridgeStore.recordAuditLog({
           callId: resolvedCallId,
           hostId: cleanHostId,
@@ -470,19 +569,19 @@ export function createBridgeGateway({
           callerUserId,
           localConvId,
           action: cleanAction,
-          status: "timeout",
+          status: isDenied ? "denied" : "timeout",
           durationMs: dur,
-          reason: queueErr?.code || "queue_timeout",
+          reason: errCode || "queue_timeout",
         });
         pending.resolve({
           call_id: resolvedCallId,
-          status: "timeout",
+          status: isDenied ? "denied" : "timeout",
           exit_code: null,
           duration_ms: dur,
           truncated: false,
           output: "",
           stderr: "",
-          reason: queueErr?.code === "HOST_QUEUE_TIMEOUT" ? "host_queue_timeout" : "host_offline",
+          reason: isDenied ? errCode : queueErr?.code === "HOST_QUEUE_TIMEOUT" ? "host_queue_timeout" : "host_offline",
         });
       }
     }
@@ -506,13 +605,20 @@ export function createBridgeGateway({
     const ch = getOrCreateChannel(cleanHostId);
     ch.lastPollAt = now();
 
-    // Drain any commands waiting in the FIFO queue first (zero gap drops!)
+    // Drain any commands waiting in the FIFO queue first (re-checking pause/revocation before delivery!)
     if (ch.pendingQueue.length > 0) {
-      const take = Math.max(1, Math.min(10, Number(maxItems) || 4));
+      const take = Math.max(1, Math.min(10, Number.isFinite(Number(maxItems)) ? Number(maxItems) : 4));
       const drained = [];
       while (ch.pendingQueue.length > 0 && drained.length < take) {
         const item = ch.pendingQueue.shift();
         if (item && !item.settled) {
+          const validCheck = isQueuedCommandStillValid(cleanHostId, item.command);
+          if (!validCheck.ok) {
+            item.settled = true;
+            clearTimeout(item.timer);
+            item.onCancelled?.(validCheck.reason);
+            continue;
+          }
           item.onDelivered("http_poll_queued");
           drained.push(item.command);
         }
@@ -522,7 +628,8 @@ export function createBridgeGateway({
       }
     }
 
-    const safeHold = Math.max(0, Math.min(30_000, Number(holdMs ?? pollHoldMs)));
+    const rawHold = holdMs !== undefined && holdMs !== null && String(holdMs).trim() !== "" ? Number(holdMs) : pollHoldMs;
+    const safeHold = Math.max(0, Math.min(30_000, Number.isFinite(rawHold) ? rawHold : pollHoldMs));
     if (safeHold === 0) {
       return Promise.resolve({ calls: [], host: updatedHost });
     }
@@ -603,10 +710,21 @@ export function createBridgeGateway({
       reason: String(body.reason ?? "").slice(0, 240),
     };
 
-    const entry = inFlightCalls.get(callId);
+    const dispatchId = String(body.dispatch_id ?? body.dispatchId ?? "").trim();
+    let entry = dispatchId ? inFlightCalls.get(`${cleanHostId}:${dispatchId}`) : null;
+    if (!entry) {
+      // Backwards-compatible fallback lookup by (hostId, callId) for callers omitting dispatch_id
+      for (const candidate of inFlightCalls.values()) {
+        if (candidate.hostId === cleanHostId && candidate.callId === callId) {
+          entry = candidate;
+          break;
+        }
+      }
+    }
+    const completedKey = dispatchId ? `${cleanHostId}:${dispatchId}` : `${cleanHostId}:${callId}`;
     if (!entry) {
       // Idempotent acknowledgement if already completed earlier
-      if (completedResults.has(callId)) {
+      if (completedResults.has(completedKey) || completedResults.has(`${cleanHostId}:${callId}`)) {
         return { ok: true, accepted: true, duplicate: true };
       }
       return { ok: true, accepted: false, reason: "no_in_flight_call" };
@@ -632,8 +750,9 @@ export function createBridgeGateway({
       reason: normalized.reason,
     });
 
-    completedResults.set(callId, normalized);
-    if (completedResults.size > 200) {
+    completedResults.set(entry.trackingKey, normalized);
+    completedResults.set(`${cleanHostId}:${callId}`, normalized);
+    while (completedResults.size > 400) {
       const oldest = completedResults.keys().next().value;
       if (oldest) completedResults.delete(oldest);
     }
@@ -652,9 +771,8 @@ export function createBridgeGateway({
       socket.destroy();
       return;
     }
-    const urlObj = new URL(req.url || "/", "http://127.0.0.1");
-    const hostId = String(req.headers["x-bridge-host-id"] || urlObj.searchParams.get("host_id") || "").trim();
-    const hostSecret = String(req.headers["x-bridge-host-secret"] || urlObj.searchParams.get("host_secret") || "").trim();
+    const hostId = String(req.headers["x-bridge-host-id"] || "").trim();
+    const hostSecret = String(req.headers["x-bridge-host-secret"] || "").trim();
     const wsKey = String(req.headers["sec-websocket-key"] || "").trim();
 
     const verified = bridgeStore.verifyHostSecret(hostId, hostSecret);
@@ -685,10 +803,17 @@ export function createBridgeGateway({
     ch.wsSocket = socket;
     bridgeStore.touchHostHeartbeat(hostId, { transportMode: "wss" });
 
-    // Immediately flush any queued FIFO commands to the newly connected WSS channel
+    // Immediately flush any queued FIFO commands to the newly connected WSS channel (re-checking pause/revocation!)
     while (ch.pendingQueue.length > 0 && !socket.destroyed && socket.writable) {
       const item = ch.pendingQueue.shift();
       if (item && !item.settled) {
+        const validCheck = isQueuedCommandStillValid(hostId, item.command);
+        if (!validCheck.ok) {
+          item.settled = true;
+          clearTimeout(item.timer);
+          item.onCancelled?.(validCheck.reason);
+          continue;
+        }
         try {
           socket.write(encodeWsTextFrame(JSON.stringify({ type: "command", command: item.command })));
           item.onDelivered("wss");
@@ -699,8 +824,13 @@ export function createBridgeGateway({
       }
     }
 
+    const MAX_WS_RECV_BYTES = 2 * 1024 * 1024;
     let recvBuf = Buffer.alloc(0);
     socket.on("data", (chunk) => {
+      if (recvBuf.length + chunk.length > MAX_WS_RECV_BYTES) {
+        socket.destroy();
+        return;
+      }
       recvBuf = Buffer.concat([recvBuf, chunk]);
       const { frames, remaining } = decodeWsFrames(recvBuf);
       recvBuf = remaining;
@@ -809,6 +939,9 @@ export function createBridgeGateway({
     handleWebSocketUpgrade,
     hasInFlightCallsForConv,
     waitForInFlightDrain,
+    cancelPendingForHost,
+    disconnectHost,
+    cancelCallsForToken,
     getStats,
     dispose,
   };

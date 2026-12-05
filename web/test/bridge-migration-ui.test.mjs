@@ -242,13 +242,33 @@ test("Bridge Settings UI toggles full_unrestricted/any_caller, shows One-Time Pe
   assert.ok(copied[1].includes("[LOCAL_BRIDGE_INIT]"));
   assert.ok(copied[1].includes("g2g_perm_a1b2c3d4secretplaintext9999"));
 
-  // 4. Close modal -> token list displays MASK ONLY, zero plaintext!
-  overlays.closeTop();
+  // 4. One-Time Modal MUST NOT accidentally dismiss on backdrop click (data-dismissible="false")!
+  assert.equal(modal.getAttribute("data-dismissible"), "false");
+  const backdrop = doc.body.findAll((el) => el.getAttribute("data-overlay-backdrop") === BRIDGE_TOKEN_MODAL_OVERLAY_ID)[0];
+  assert.ok(backdrop);
+  backdrop.click();
+  assert.equal(overlays.has(BRIDGE_TOKEN_MODAL_OVERLAY_ID), true, "accidental backdrop click must NOT destroy one-time secret");
+
+  // Explicit close button closes modal -> token list displays MASK ONLY, zero plaintext!
+  const explicitCloseBtn = modal.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("我已妥善保存"))[0];
+  assert.ok(explicitCloseBtn);
+  explicitCloseBtn.click();
   assert.equal(overlays.has(BRIDGE_TOKEN_MODAL_OVERLAY_ID), false);
   const listRow = container.findAll((el) => el.getAttribute("data-token-row") === "tok_a1b2c3d4")[0];
   assert.ok(listRow);
   assert.ok(listRow.textContent.includes("g2g_perm_a1b2...9999"));
   assert.equal(listRow.textContent.includes("secretplaintext9999"), false);
+
+  // 5. Preset click preserves typed draft text instead of wiping it!
+  const permInput = container.findAll((el) => el.getAttribute("data-perm-label-input") === "true")[0];
+  assert.ok(permInput);
+  permInput.value = "我的工作台长期令牌";
+  for (const fn of permInput.listeners.get("input") || []) fn({ target: permInput });
+  const preset7d = container.findAll((el) => el.getAttribute("data-tmp-hours") === "168")[0];
+  assert.ok(preset7d);
+  preset7d.click();
+  const permInputAfter = container.findAll((el) => el.getAttribute("data-perm-label-input") === "true")[0];
+  assert.equal(permInputAfter.value, "我的工作台长期令牌");
 
   view.destroy();
 });

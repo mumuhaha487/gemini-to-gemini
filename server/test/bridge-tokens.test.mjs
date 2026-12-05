@@ -7,6 +7,7 @@ import { ensureBridgeAndMigrationSchema } from "../src/db.mjs";
 import {
   createBridgeStore,
   computeBridgeHmacSignature,
+  canonicalizeArgs,
   MAX_TMP_TOKEN_TTL_MS,
 } from "../src/bridge-store.mjs";
 import { createBridgeGateway } from "../src/bridge-gateway.mjs";
@@ -387,5 +388,116 @@ test("HOST_SECRET rotation, HMAC ±30s skew & anti-replay nonce, pause/resume, a
   } finally {
     await srv.close();
     slaveGateway.dispose();
+  }
+});
+
+test("hardening: canonicalizeArgs Rust parity, tokenless any_caller dispatch blocked (403), quick-prompt ttlHours, sync-config quotes, disabled owner, initial offline status", async () => {
+  assert.equal(canonicalizeArgs(null), "{}");
+  assert.equal(
+    canonicalizeArgs({ status: "timeout", exit_code: null }),
+    '{"exit_code":null,"status":"timeout"}'
+  );
+  assert.equal(
+    canonicalizeArgs([null, { a: null, b: [null, 1] }]),
+    '[null,{"a":null,"b":[null,1]}]'
+  );
+
+  let fakeNow = 1_700_300_000_000;
+  const db = createTestDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1
+    );
+    INSERT INTO users (id, username, enabled) VALUES ('u_owner', 'owner', 1), ('u_other', 'other', 1);
+  `);
+
+  const store = createBridgeStore(db, { nowFn: () => fakeNow });
+  const gateway = createBridgeGateway({ bridgeStore: store, nodeType: "master" });
+
+  // Newly bound host starts offline until EXE connects & strips Windows Explorer quotes
+  const bound = store.registerOrBindHost({
+    ownerUserId: "u_owner",
+    deviceName: "WIN-HARDEN",
+    workspaceDir: '  "D:\\work\\repo"  ',
+    accessScope: "any_caller",
+    permissionMode: "full_unrestricted",
+  });
+  assert.equal(bound.host.online, false);
+  assert.equal(bound.host.workspaceDir, "D:\\work\\repo");
+  store.touchHostHeartbeat(bound.host.hostId);
+  assert.equal(store.getHostById(bound.host.hostId).online, true);
+
+  const validTok = store.createAccessToken({
+    hostId: bound.host.hostId,
+    ownerUserId: "u_owner",
+    tokenType: "perm",
+  });
+
+  let activeUser = { id: "u_other", role: "user" };
+  const app = express();
+  app.use(express.json());
+  app.use(
+    createBridgeRouter({
+      bridgeStore: store,
+      bridgeGateway: gateway,
+      requireAuth: (req, _res, next) => {
+        req.user = activeUser;
+        next();
+      },
+      nodeType: "master",
+    })
+  );
+  const srv = await listenApp(app);
+
+  try {
+    // Non-owner calling /dispatch WITHOUT a token MUST be rejected with 403 even when accessScope === 'any_caller'
+    const tokenlessRes = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/dispatch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "ping", args: {} }),
+    });
+    assert.equal(tokenlessRes.status, 403);
+
+    // quick-prompt MUST honor ttlHours
+    activeUser = { id: "u_owner", role: "user" };
+    const qpRes = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/quick-prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ttlHours: 24 }),
+    });
+    assert.equal(qpRes.status, 201);
+    const qpData = await qpRes.json();
+    assert.equal(qpData.token.expiresAt, fakeNow + 24 * 3600 * 1000);
+
+    // Desktop /api/bridge/host/sync-config pushes workspaceDir (stripping quotes) & permissionMode
+    const syncRes = await fetch(`${srv.baseUrl}/api/bridge/host/sync-config`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bridge-Host-Id": bound.host.hostId,
+        "X-Bridge-Host-Secret": bound.hostSecret,
+      },
+      body: JSON.stringify({
+        workspaceDir: '"E:\\code\\app"',
+        permissionMode: "read_only",
+        deviceName: "WIN-SYNCED",
+      }),
+    });
+    assert.equal(syncRes.status, 200);
+    const syncedHost = store.getHostById(bound.host.hostId);
+    assert.equal(syncedHost.workspaceDir, "E:\\code\\app");
+    assert.equal(syncedHost.permissionMode, "read_only");
+    assert.equal(syncedHost.deviceName, "WIN-SYNCED");
+
+    // Disabling host owner immediately invalidates access tokens
+    db.prepare("UPDATE users SET enabled = 0 WHERE id = ?").run("u_owner");
+    const disabledCheck = store.verifyAccessToken(validTok.plaintextToken, { callerUserId: "u_other" });
+    assert.equal(disabledCheck.ok, false);
+    assert.equal(disabledCheck.reason, "owner_disabled");
+  } finally {
+    await srv.close();
+    gateway.dispose();
   }
 });

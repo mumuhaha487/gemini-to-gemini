@@ -155,15 +155,60 @@ impl From<&DesktopConfig> for PublicConfigDto {
     }
 }
 
+pub fn sanitize_workspace_dir(raw: &str) -> String {
+    let mut s = raw.trim();
+    while s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    s.to_string()
+}
+
+fn is_local_or_lan_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h.ends_with(".local") || h.ends_with(".lan") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        let oct = ip.octets();
+        return oct[0] == 10
+            || oct[0] == 127
+            || (oct[0] == 192 && oct[1] == 168)
+            || (oct[0] == 172 && (16..=31).contains(&oct[1]));
+    }
+    false
+}
+
 pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("服务器地址不能为空".to_string());
     }
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    let with_scheme = if lower.starts_with("http://") || lower.starts_with("https://") {
         trimmed.to_string()
+    } else if trimmed.contains("://") {
+        return Err("仅支持 http:// 或 https:// 服务器地址".to_string());
     } else {
-        format!("https://{trimmed}")
+        let host_part = trimmed
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .split('@')
+            .last()
+            .unwrap_or("");
+        let bare_host = if host_part.starts_with('[') {
+            host_part.split(']').next().unwrap_or(host_part)
+        } else {
+            host_part.split(':').next().unwrap_or(host_part)
+        };
+        let scheme = if is_local_or_lan_host(bare_host) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{trimmed}")
     };
     let parsed = Url::parse(&with_scheme).map_err(|e| format!("服务器地址格式无效: {e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -172,7 +217,12 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     if parsed.host_str().is_none() {
         return Err("服务器地址缺少主机名".to_string());
     }
-    Ok(parsed.as_str().trim_end_matches('/').to_string())
+    // Strip any accidental path / query / #hash (e.g. copied from #/chat/xxx) so API endpoints resolve at origin
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" || origin.is_empty() {
+        return Err("服务器地址缺少有效主机名".to_string());
+    }
+    Ok(origin.trim_end_matches('/').to_string())
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -189,12 +239,23 @@ pub fn load_config(path: &Path) -> DesktopConfig {
     serde_json::from_str::<DesktopConfig>(&text).unwrap_or_default()
 }
 
+/// Atomic config write via temporary sibling file so concurrent writes or sudden shutdown never corrupt DPAPI blobs.
 pub fn save_config(path: &Path, cfg: &DesktopConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("写入配置文件失败: {e}"))
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, json.as_bytes()).map_err(|e| format!("写入临时配置文件失败: {e}"))?;
+    if let Err(_rename_err) = fs::rename(&tmp_path, path) {
+        // On Windows, fs::rename may fail if target exists; replace cleanly
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("原子替换配置文件失败: {e}")
+        })?;
+    }
+    Ok(())
 }
 
 pub fn detect_os_version() -> String {
@@ -229,5 +290,27 @@ mod tests {
 
         let loaded = load_config(&path);
         assert_eq!(loaded.decrypt_host_secret().unwrap(), "my_super_secret_key_xyz");
+    }
+
+    #[test]
+    fn normalize_server_url_handles_paths_case_and_lan_ips() {
+        assert_eq!(
+            normalize_server_url("HTTPS://Gemini.Example.com/#/chat/abc?foo=1").unwrap(),
+            "https://gemini.example.com"
+        );
+        assert_eq!(
+            normalize_server_url("192.168.1.50:18848/app").unwrap(),
+            "http://192.168.1.50:18848"
+        );
+        assert_eq!(
+            normalize_server_url("localhost:3000/#/bridge").unwrap(),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            normalize_server_url("gemini.example.org/").unwrap(),
+            "https://gemini.example.org"
+        );
+        assert!(normalize_server_url("ftp://example.com").is_err());
+        assert_eq!(sanitize_workspace_dir("  \"D:\\project\\gemini\"  "), "D:\\project\\gemini");
     }
 }

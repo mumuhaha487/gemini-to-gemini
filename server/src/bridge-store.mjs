@@ -81,14 +81,30 @@ export function timingSafeHexEqual(aHex, bHex) {
   }
 }
 
+function canonicalizeValue(val) {
+  if (val === null) return "null";
+  if (val === undefined) return "null";
+  if (typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => canonicalizeValue(item)).join(",")}]`;
+  }
+  const keys = Object.keys(val)
+    .filter((k) => val[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(val[k])}`).join(",")}}`;
+}
+
 export function canonicalizeArgs(args) {
   if (args === null || args === undefined) return "{}";
-  if (typeof args !== "object") return JSON.stringify(args);
-  if (Array.isArray(args)) {
-    return `[${args.map((item) => canonicalizeArgs(item)).join(",")}]`;
+  return canonicalizeValue(args);
+}
+
+function sanitizeWorkspaceDir(raw) {
+  let s = String(raw ?? "").trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
   }
-  const keys = Object.keys(args).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeArgs(args[k])}`).join(",")}}`;
+  return s.slice(0, 500);
 }
 
 /**
@@ -195,7 +211,8 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
 
     const cleanDevice = String(deviceName ?? "").trim().slice(0, 120) || "Windows-Host";
     const cleanOs = String(osVersion ?? "").trim().slice(0, 120);
-    const cleanWorkspace = String(workspaceDir ?? "").trim().slice(0, 500);
+    const hasExplicitWs = workspaceDir !== undefined && workspaceDir !== null;
+    const cleanWorkspace = sanitizeWorkspaceDir(workspaceDir);
     const perm = normalizePermissionMode(permissionMode, "workspace_standard");
     const scope = normalizeAccessScope(accessScope, "owner_only");
     const transport = normalizeTransportMode(transportMode, "http_poll");
@@ -223,20 +240,19 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
            SET device_name = ?, os_version = ?, workspace_dir = ?,
                permission_mode = ?, access_scope = ?, transport_mode = ?,
                host_secret_salt = ?, host_secret_hash = ?, secret_version = ?,
-               status = 'online', last_seen_at = ?, updated_at = ?
+               status = 'offline', last_seen_at = 0, updated_at = ?
            WHERE host_id = ?`
         )
         .run(
           cleanDevice,
           cleanOs || existing.os_version || "",
-          cleanWorkspace || existing.workspace_dir || "",
+          hasExplicitWs ? cleanWorkspace : existing.workspace_dir || "",
           perm,
           scope,
           transport,
           hostSecretSalt,
           hostSecretHash,
           nextVer,
-          ts,
           ts,
           cleanHostId
         );
@@ -248,7 +264,7 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
              permission_mode, access_scope, paused,
              host_secret_salt, host_secret_hash, secret_version,
              transport_mode, status, last_seen_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, 'online', ?, ?, ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, 'offline', 0, ?, ?)`
         )
         .run(
           cleanHostId,
@@ -261,7 +277,6 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
           hostSecretSalt,
           hostSecretHash,
           transport,
-          ts,
           ts,
           ts
         );
@@ -413,7 +428,7 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
     }
     const nextDevice = patch.deviceName !== undefined ? String(patch.deviceName).trim().slice(0, 120) || row.device_name : row.device_name;
     const nextOs = patch.osVersion !== undefined ? String(patch.osVersion).trim().slice(0, 120) : row.os_version;
-    const nextWorkspace = patch.workspaceDir !== undefined ? String(patch.workspaceDir).trim().slice(0, 500) : row.workspace_dir;
+    const nextWorkspace = patch.workspaceDir !== undefined ? sanitizeWorkspaceDir(patch.workspaceDir) : row.workspace_dir;
     const nextPerm = patch.permissionMode !== undefined ? normalizePermissionMode(patch.permissionMode, row.permission_mode) : row.permission_mode;
     const nextScope = patch.accessScope !== undefined ? normalizeAccessScope(patch.accessScope, row.access_scope) : row.access_scope;
     const nextPaused = patch.paused !== undefined ? (patch.paused ? 1 : 0) : row.paused;
@@ -646,6 +661,14 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
       return { ok: false, reason: "host_paused" };
     }
 
+    // Verify owner account has not been disabled/deleted when users table is present
+    try {
+      const ownerRow = dbHandle.prepare("SELECT enabled FROM users WHERE id = ?").get(hostRow.owner_user_id);
+      if (ownerRow && !ownerRow.enabled) {
+        return { ok: false, reason: "owner_disabled" };
+      }
+    } catch {}
+
     const effectivePermissionMode = tokenRow.permission_mode_override || hostRow.permission_mode;
     const effectiveAccessScope = tokenRow.access_scope_override || hostRow.access_scope;
 
@@ -751,6 +774,40 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
       .all(cleanHostId, safeLimit);
   }
 
+  function revokeAllForUser(userId, { deleteHosts = false } = {}) {
+    const uid = String(userId ?? "").trim();
+    if (!uid) return { hostIds: [], revokedTokens: 0 };
+    const hostRows = dbHandle.prepare("SELECT host_id FROM bridge_hosts WHERE owner_user_id = ?").all(uid);
+    const hostIds = hostRows.map((r) => String(r.host_id));
+    const ts = now();
+    let revokedTokens = 0;
+    if (deleteHosts) {
+      dbHandle.exec("BEGIN IMMEDIATE;");
+      try {
+        for (const hid of hostIds) {
+          const info = dbHandle.prepare("DELETE FROM bridge_tokens WHERE host_id = ?").run(hid);
+          revokedTokens += Number(info?.changes || 0);
+          dbHandle.prepare("DELETE FROM bridge_call_nonces WHERE host_id = ?").run(hid);
+          dbHandle.prepare("DELETE FROM bridge_audit_logs WHERE host_id = ?").run(hid);
+          dbHandle.prepare("DELETE FROM bridge_hosts WHERE host_id = ?").run(hid);
+        }
+        dbHandle.exec("COMMIT;");
+      } catch (err) {
+        try {
+          dbHandle.exec("ROLLBACK;");
+        } catch {}
+        throw err;
+      }
+    } else {
+      const info = dbHandle
+        .prepare("UPDATE bridge_tokens SET revoked_at = ? WHERE owner_user_id = ? AND revoked_at IS NULL")
+        .run(ts, uid);
+      revokedTokens = Number(info?.changes || 0);
+      dbHandle.prepare("UPDATE bridge_hosts SET paused = 1, updated_at = ? WHERE owner_user_id = ?").run(ts, uid);
+    }
+    return { hostIds, revokedTokens };
+  }
+
   return {
     registerOrBindHost,
     rotateHostSecret,
@@ -763,6 +820,7 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
     touchHostHeartbeat,
     sweepOfflineHosts,
     deleteHost,
+    revokeAllForUser,
     createAccessToken,
     listTokensForHost,
     revokeToken,

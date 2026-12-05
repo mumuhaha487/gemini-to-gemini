@@ -258,13 +258,26 @@ export function createRouteBadgeController({
     (doc.body || doc.documentElement)?.appendChild?.(pop);
 
     const rect = anchorEl?.getBoundingClientRect?.();
+    const vw = Number(win?.innerWidth) || 1280;
+    const vh = Number(win?.innerHeight) || 800;
     if (rect && Number.isFinite(rect.bottom)) {
-      const vw = Number(win?.innerWidth) || 1280;
-      pop.style.top = `${Math.max(12, Math.round(rect.bottom + 8))}px`;
-      pop.style.right = `${Math.max(12, Math.round(vw - rect.right))}px`;
+      const topPos = Math.min(Math.max(12, Math.round(rect.bottom + 8)), Math.max(12, vh - 160));
+      pop.style.top = `${topPos}px`;
+      if (vw <= 480) {
+        pop.style.left = "12px";
+        pop.style.right = "12px";
+      } else {
+        const rightOffset = Math.max(12, Math.min(Math.round(vw - rect.right), Math.max(12, vw - 402)));
+        pop.style.right = `${rightOffset}px`;
+      }
     } else {
       pop.style.top = "56px";
-      pop.style.right = "20px";
+      if (vw <= 480) {
+        pop.style.left = "12px";
+        pop.style.right = "12px";
+      } else {
+        pop.style.right = "20px";
+      }
     }
 
     refs = { backdrop, popover: pop };
@@ -307,10 +320,15 @@ export function createBridgeSettingsView({
   let selectedHostId = "";
   let tokensByHost = new Map();
   let auditsByHost = new Map();
+  let detailErrorByHost = new Map();
+  let draftWorkspaceByHost = new Map();
+  let draftTmpLabel = "";
+  let draftPermLabel = "";
   let selectedTempHours = 2;
   let activeSubTab = "tokens"; // tokens | audit
   let pingResultText = "";
   let activeModalRefs = null;
+  const busyActions = new Set();
 
   function closeModal(overlayId = "") {
     if (activeModalRefs) {
@@ -323,7 +341,7 @@ export function createBridgeSettingsView({
     }
   }
 
-  function openModalShell(overlayId, titleText, buildBodyFn) {
+  function openModalShell(overlayId, titleText, buildBodyFn, { dismissible = true } = {}) {
     closeModal();
     if (!doc || typeof doc.createElement !== "function") return null;
 
@@ -331,7 +349,7 @@ export function createBridgeSettingsView({
     backdrop.className = "gem-bridge-modal-backdrop";
     backdrop.setAttribute("data-overlay-backdrop", overlayId);
     backdrop.addEventListener("click", (ev) => {
-      if (ev.target === backdrop) closeModal(overlayId);
+      if (dismissible && ev.target === backdrop) closeModal(overlayId);
     });
 
     const dialog = doc.createElement("div");
@@ -339,6 +357,7 @@ export function createBridgeSettingsView({
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("data-bridge-modal", overlayId);
+    dialog.setAttribute("data-dismissible", dismissible ? "true" : "false");
 
     const hdr = doc.createElement("div");
     hdr.className = "gem-bridge-modal-hdr";
@@ -367,8 +386,8 @@ export function createBridgeSettingsView({
     overlays?.register?.({
       id: overlayId,
       type: OVERLAY_TYPES.MODAL,
-      closeOnEsc: true,
-      closeOnBackdrop: true,
+      closeOnEsc: Boolean(dismissible),
+      closeOnBackdrop: Boolean(dismissible),
       backdropEl: backdrop,
       onClose: () => {
         if (activeModalRefs && activeModalRefs.id === overlayId) {
@@ -454,7 +473,8 @@ export function createBridgeSettingsView({
         btnRow.appendChild(copyPromptBtn);
         btnRow.appendChild(doneBtn);
         body.appendChild(btnRow);
-      }
+      },
+      { dismissible: false }
     );
   }
 
@@ -487,8 +507,11 @@ export function createBridgeSettingsView({
       copyAll.className = "gem-bridge-btn gem-bridge-btn--outline";
       copyAll.textContent = "复制完整绑定配置 JSON";
       copyAll.addEventListener("click", async () => {
+        const originUrl =
+          win?.location?.origin && win.location.origin !== "null" ? String(win.location.origin) : "";
         const payload = JSON.stringify(
           {
+            ...(originUrl ? { serverUrl: originUrl } : {}),
             hostId: host?.hostId || "",
             hostSecret: hostSecret || "",
             hostSecretSalt: hostSecretSalt || "",
@@ -504,13 +527,13 @@ export function createBridgeSettingsView({
       const closeB = doc.createElement("button");
       closeB.type = "button";
       closeB.className = "gem-bridge-btn gem-bridge-btn--subtle";
-      closeB.textContent = "关闭";
+      closeB.textContent = "我已妥善保存，关闭";
       closeB.addEventListener("click", () => closeFn());
       actions.appendChild(copySec);
       actions.appendChild(copyAll);
       actions.appendChild(closeB);
       body.appendChild(actions);
-    });
+    }, { dismissible: false });
   }
 
   function openBindHostModal() {
@@ -588,6 +611,7 @@ export function createBridgeSettingsView({
 
   async function loadHostDetails(hostId) {
     if (!hostId) return;
+    detailErrorByHost.delete(hostId);
     try {
       const [tokRes, audRes] = await Promise.all([
         api.listBridgeTokens(hostId),
@@ -596,7 +620,11 @@ export function createBridgeSettingsView({
       if (destroyed) return;
       tokensByHost.set(hostId, Array.isArray(tokRes?.tokens) ? tokRes.tokens : []);
       auditsByHost.set(hostId, Array.isArray(audRes?.logs) ? audRes.logs : []);
-    } catch {}
+    } catch (err) {
+      if (destroyed) return;
+      const t = translateError(err, { role: store.getState().role });
+      detailErrorByHost.set(hostId, t.message || "加载令牌与审计日志失败");
+    }
   }
 
   async function loadAll() {
@@ -629,27 +657,41 @@ export function createBridgeSettingsView({
   }
 
   async function handleUpdateHost(host, patch, successMsg = "配置已更新") {
+    if (busyActions.has("updateHost")) return;
+    busyActions.add("updateHost");
+    render();
     try {
       const res = await api.updateBridgeHost(host.hostId, patch);
       if (res?.host) {
         hosts = hosts.map((h) => (h.hostId === host.hostId ? { ...h, ...res.host } : h));
       }
+      if (Object.prototype.hasOwnProperty.call(patch, "workspaceDir")) {
+        draftWorkspaceByHost.delete(host.hostId);
+      }
       overlays?.toast?.(successMsg, { type: "success" });
-      render();
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
       overlays?.toast?.(t.message || "更新失败", { type: "error" });
+    } finally {
+      busyActions.delete("updateHost");
+      render();
     }
   }
 
   async function handleQuickCopyPrompt(host) {
+    if (busyActions.has("quickPrompt")) return;
+    busyActions.add("quickPrompt");
+    render();
     try {
-      const res = await api.generateBridgeQuickPrompt(host.hostId, { ttlHours: selectedTempHours });
+      const safeHours = Math.max(0.5, Math.min(720, Number(selectedTempHours) || 2));
+      const res = await api.generateBridgeQuickPrompt(host.hostId, {
+        ttlHours: safeHours,
+        ttlMs: Math.round(safeHours * 3600 * 1000),
+      });
       const ok = await copyTextSafe(res?.initPrompt || "", win, doc);
       await loadHostDetails(host.hostId);
-      render();
       overlays?.toast?.(
-        ok ? `已生成 ${selectedTempHours} 小时临时令牌并复制连接提示词` : "提示词已生成，请手动复制",
+        ok ? `已生成 ${safeHours} 小时临时令牌并复制连接提示词` : "提示词已生成，请手动复制",
         { type: ok ? "success" : "info" }
       );
       if (!ok && res?.plaintextToken) {
@@ -663,10 +705,17 @@ export function createBridgeSettingsView({
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
       overlays?.toast?.(t.message || "生成连接提示词失败", { type: "error" });
+    } finally {
+      busyActions.delete("quickPrompt");
+      render();
     }
   }
 
   async function handleCreateToken(host, { tokenType, label, ttlHours }) {
+    const busyKey = tokenType === "perm" ? "createPerm" : "createTmp";
+    if (busyActions.has(busyKey)) return;
+    busyActions.add(busyKey);
+    render();
     try {
       const body =
         tokenType === "perm"
@@ -677,8 +726,12 @@ export function createBridgeSettingsView({
               ttlMs: Math.round(Number(ttlHours || 2) * 3600 * 1000),
             };
       const res = await api.createBridgeToken(host.hostId, body);
+      if (tokenType === "perm") {
+        draftPermLabel = "";
+      } else {
+        draftTmpLabel = "";
+      }
       await loadHostDetails(host.hostId);
-      render();
       showOneTimeTokenModal({
         plaintextToken: res?.plaintextToken || "",
         initPrompt: res?.initPrompt || "",
@@ -688,10 +741,15 @@ export function createBridgeSettingsView({
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
       overlays?.toast?.(t.message || "创建令牌失败", { type: "error" });
+    } finally {
+      busyActions.delete(busyKey);
+      render();
     }
   }
 
   async function handleRevokeToken(host, tok) {
+    const busyKey = `revoke:${tok.tokenId}`;
+    if (busyActions.has(busyKey)) return;
     const confirmed =
       typeof overlays?.confirm === "function"
         ? await overlays.confirm({
@@ -703,18 +761,23 @@ export function createBridgeSettingsView({
           })
         : true;
     if (!confirmed) return;
+    busyActions.add(busyKey);
+    render();
     try {
       await api.revokeBridgeToken(tok.tokenId);
       await loadHostDetails(host.hostId);
-      render();
       overlays?.toast?.("令牌已吊销并即时失效", { type: "success" });
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
       overlays?.toast?.(t.message || "吊销失败", { type: "error" });
+    } finally {
+      busyActions.delete(busyKey);
+      render();
     }
   }
 
   async function handleRotateSecret(host) {
+    if (busyActions.has("rotateSecret")) return;
     const confirmed =
       typeof overlays?.confirm === "function"
         ? await overlays.confirm({
@@ -726,6 +789,8 @@ export function createBridgeSettingsView({
           })
         : true;
     if (!confirmed) return;
+    busyActions.add("rotateSecret");
+    render();
     try {
       const res = await api.rotateBridgeHostSecret(host.hostId);
       await loadAll();
@@ -738,10 +803,14 @@ export function createBridgeSettingsView({
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
       overlays?.toast?.(t.message || "轮换密钥失败", { type: "error" });
+    } finally {
+      busyActions.delete("rotateSecret");
+      render();
     }
   }
 
   async function handleDeleteHost(host) {
+    if (busyActions.has("deleteHost")) return;
     const confirmed =
       typeof overlays?.confirm === "function"
         ? await overlays.confirm({
@@ -753,6 +822,8 @@ export function createBridgeSettingsView({
           })
         : true;
     if (!confirmed) return;
+    busyActions.add("deleteHost");
+    render();
     try {
       await api.deleteBridgeHost(host.hostId);
       overlays?.toast?.("已删除桥接主机", { type: "success" });
@@ -760,10 +831,15 @@ export function createBridgeSettingsView({
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
       overlays?.toast?.(t.message || "删除主机失败", { type: "error" });
+    } finally {
+      busyActions.delete("deleteHost");
+      render();
     }
   }
 
   async function handlePingHost(host) {
+    if (busyActions.has("pingHost")) return;
+    busyActions.add("pingHost");
     pingResultText = "正在发送本机 ping 探测…";
     render();
     try {
@@ -778,10 +854,11 @@ export function createBridgeSettingsView({
         pingResultText = `探测返回 ${r.status || "error"}：${r.reason || r.stderr || "本机未响应"}`;
       }
       await loadHostDetails(host.hostId);
-      render();
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
       pingResultText = `探测失败：${t.message || "主机离线或网络异常"}`;
+    } finally {
+      busyActions.delete("pingHost");
       render();
     }
   }
@@ -936,7 +1013,8 @@ export function createBridgeSettingsView({
       copyPromptBtn.type = "button";
       copyPromptBtn.className = "gem-bridge-btn gem-bridge-btn--primary";
       copyPromptBtn.setAttribute("data-action", "quick-copy-prompt");
-      copyPromptBtn.textContent = "一键复制连接提示词";
+      copyPromptBtn.textContent = busyActions.has("quickPrompt") ? "生成中…" : "一键复制连接提示词";
+      copyPromptBtn.disabled = busyActions.has("quickPrompt");
       copyPromptBtn.addEventListener("click", () => void handleQuickCopyPrompt(activeHost));
 
       const pauseBtn = doc.createElement("button");
@@ -946,6 +1024,7 @@ export function createBridgeSettingsView({
         : "gem-bridge-btn gem-bridge-btn--outline";
       pauseBtn.setAttribute("data-action", "toggle-host-pause");
       pauseBtn.textContent = activeHost.paused ? "恢复接入" : "一键暂停接入";
+      pauseBtn.disabled = busyActions.has("updateHost");
       pauseBtn.addEventListener("click", () =>
         void handleUpdateHost(
           activeHost,
@@ -957,19 +1036,22 @@ export function createBridgeSettingsView({
       const pingBtn = doc.createElement("button");
       pingBtn.type = "button";
       pingBtn.className = "gem-bridge-btn gem-bridge-btn--subtle";
-      pingBtn.textContent = "连通性测试";
+      pingBtn.textContent = busyActions.has("pingHost") ? "探测中…" : "连通性测试";
+      pingBtn.disabled = busyActions.has("pingHost");
       pingBtn.addEventListener("click", () => void handlePingHost(activeHost));
 
       const rotateBtn = doc.createElement("button");
       rotateBtn.type = "button";
       rotateBtn.className = "gem-bridge-btn gem-bridge-btn--subtle";
-      rotateBtn.textContent = "轮换根密钥";
+      rotateBtn.textContent = busyActions.has("rotateSecret") ? "轮换中…" : "轮换根密钥";
+      rotateBtn.disabled = busyActions.has("rotateSecret");
       rotateBtn.addEventListener("click", () => void handleRotateSecret(activeHost));
 
       const delBtn = doc.createElement("button");
       delBtn.type = "button";
       delBtn.className = "gem-bridge-btn gem-bridge-btn--danger-subtle";
-      delBtn.textContent = "解绑";
+      delBtn.textContent = busyActions.has("deleteHost") ? "删除中…" : "解绑";
+      delBtn.disabled = busyActions.has("deleteHost");
       delBtn.addEventListener("click", () => void handleDeleteHost(activeHost));
 
       quickBtns.appendChild(copyPromptBtn);
@@ -998,12 +1080,18 @@ export function createBridgeSettingsView({
       const wsInput = doc.createElement("input");
       wsInput.type = "text";
       wsInput.className = "gem-bridge-input";
-      wsInput.value = activeHost.workspaceDir || "";
+      wsInput.value = draftWorkspaceByHost.has(activeHost.hostId)
+        ? draftWorkspaceByHost.get(activeHost.hostId)
+        : activeHost.workspaceDir || "";
       wsInput.placeholder = "例如 D:\\project\\gemini（全权限模式下仅作默认工作目录）";
+      wsInput.addEventListener("input", () => {
+        draftWorkspaceByHost.set(activeHost.hostId, wsInput.value);
+      });
       const wsSaveBtn = doc.createElement("button");
       wsSaveBtn.type = "button";
       wsSaveBtn.className = "gem-bridge-btn gem-bridge-btn--outline";
-      wsSaveBtn.textContent = "保存目录";
+      wsSaveBtn.textContent = busyActions.has("updateHost") ? "保存中…" : "保存目录";
+      wsSaveBtn.disabled = busyActions.has("updateHost");
       wsSaveBtn.addEventListener("click", () =>
         void handleUpdateHost(activeHost, { workspaceDir: wsInput.value.trim() }, "工作目录已更新")
       );
@@ -1118,6 +1206,29 @@ export function createBridgeSettingsView({
       tabBar.appendChild(t2);
       tokCard.appendChild(tabBar);
 
+      const detailErr = detailErrorByHost.get(activeHost.hostId);
+      if (detailErr) {
+        const detErrBox = doc.createElement("div");
+        detErrBox.className = "gem-bridge-callout gem-bridge-callout--danger";
+        detErrBox.style.display = "flex";
+        detErrBox.style.alignItems = "center";
+        detErrBox.style.justifyContent = "space-between";
+        detErrBox.style.gap = "10px";
+        const errSpan = doc.createElement("span");
+        errSpan.textContent = detailErr;
+        const retryBtn = doc.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "gem-bridge-btn gem-bridge-btn--subtle";
+        retryBtn.textContent = "重试加载";
+        retryBtn.addEventListener("click", async () => {
+          await loadHostDetails(activeHost.hostId);
+          render();
+        });
+        detErrBox.appendChild(errSpan);
+        detErrBox.appendChild(retryBtn);
+        tokCard.appendChild(detErrBox);
+      }
+
       if (activeSubTab === "tokens") {
         // Dual-mode token creator strip
         const createGrid = doc.createElement("div");
@@ -1153,22 +1264,34 @@ export function createBridgeSettingsView({
         tmpLabelInput.type = "text";
         tmpLabelInput.className = "gem-bridge-input";
         tmpLabelInput.placeholder = "备注名（可选，如：临时排查任务）";
+        tmpLabelInput.value = draftTmpLabel;
+        tmpLabelInput.addEventListener("input", () => {
+          draftTmpLabel = tmpLabelInput.value;
+        });
         const customHoursInput = doc.createElement("input");
         customHoursInput.type = "number";
         customHoursInput.min = "1";
         customHoursInput.max = "720";
+        customHoursInput.step = "1";
         customHoursInput.className = "gem-bridge-input gem-bridge-input--sm";
         customHoursInput.value = String(selectedTempHours);
         customHoursInput.title = "自定义小时数（1 ~ 720 小时 / 30 天）";
+        customHoursInput.addEventListener("input", () => {
+          const parsed = Number(customHoursInput.value);
+          if (Number.isFinite(parsed) && parsed > 0 && parsed <= 720) {
+            selectedTempHours = parsed;
+          }
+        });
         const createTmpBtn = doc.createElement("button");
         createTmpBtn.type = "button";
         createTmpBtn.className = "gem-bridge-btn gem-bridge-btn--outline";
         createTmpBtn.setAttribute("data-action", "create-tmp-token");
-        createTmpBtn.textContent = "创建临时令牌";
+        createTmpBtn.textContent = busyActions.has("createTmp") ? "创建中…" : "创建临时令牌";
+        createTmpBtn.disabled = busyActions.has("createTmp");
         createTmpBtn.addEventListener("click", () => {
           const hrs = Number(customHoursInput.value || selectedTempHours);
-          if (!Number.isFinite(hrs) || hrs <= 0 || hrs > 720) {
-            overlays?.toast?.("临时令牌有效期需在 1 ~ 720 小时（30 天）内", { type: "error" });
+          if (!Number.isFinite(hrs) || hrs < 0.5 || hrs > 720) {
+            overlays?.toast?.("临时令牌有效期需在 0.5 ~ 720 小时（30 天）内", { type: "error" });
             return;
           }
           selectedTempHours = hrs;
@@ -1198,11 +1321,16 @@ export function createBridgeSettingsView({
         permLabelInput.className = "gem-bridge-input";
         permLabelInput.setAttribute("data-perm-label-input", "true");
         permLabelInput.placeholder = "备注名（如：我的台式机长期令牌）";
+        permLabelInput.value = draftPermLabel;
+        permLabelInput.addEventListener("input", () => {
+          draftPermLabel = permLabelInput.value;
+        });
         const createPermBtn = doc.createElement("button");
         createPermBtn.type = "button";
         createPermBtn.className = "gem-bridge-btn gem-bridge-btn--primary";
         createPermBtn.setAttribute("data-action", "create-perm-token");
-        createPermBtn.textContent = "创建永久令牌";
+        createPermBtn.textContent = busyActions.has("createPerm") ? "创建中…" : "创建永久令牌";
+        createPermBtn.disabled = busyActions.has("createPerm");
         createPermBtn.addEventListener("click", () => {
           void handleCreateToken(activeHost, {
             tokenType: "perm",
