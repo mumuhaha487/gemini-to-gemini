@@ -1447,9 +1447,18 @@ async function runPageStreamingLoop({
           }
         }
 
-        if (!snap.isGenerating) {
+        // Official Gemini keeps its Task Stop button visible while paused at "Waiting for your input"
+        // (waiting banner or pending interactive confirmation card). Once that waiting state stabilizes
+        // with no further DOM mutations, finish the stream cleanly so the composer leaves Stop state!
+        const isSettledTick =
+          !snap.isGenerating || (Boolean(snap.awaitingConfirmation) && !diff.hasChanges && hasObservedOutput);
+        if (isSettledTick) {
           stableTicks += 1;
-          const needed = snap.hasActionBar ? Math.max(1, stableTicksRequired - 1) : stableTicksRequired;
+          const needed = snap.awaitingConfirmation
+            ? Math.max(2, stableTicksRequired)
+            : snap.hasActionBar
+              ? Math.max(1, stableTicksRequired - 1)
+              : stableTicksRequired;
           if (stableTicks >= needed) {
             break;
           }

@@ -960,7 +960,7 @@ export function createTaskPanel(options = {}) {
         if (myEpoch === takeoverEpoch && lastReleasedEpoch < myEpoch) {
           lastReleasedEpoch = myEpoch;
         }
-        const translated = translateError(err, { role: getCurrentRole(), context: "mutation" });
+        const translated = translateError(err, { role: getCurrentRole(), context: "task_control" });
         if (!destroyed && isOpen && activeCid === targetCid && myEpoch === takeoverEpoch) {
           overlays.toast(translated.message || UI_COPY.feedback.actionRollback, {
             type: "error",
@@ -1043,7 +1043,7 @@ export function createTaskPanel(options = {}) {
           });
           entry.resolve({ sent: true, response: res });
         } catch (err) {
-          const translated = translateError(err, { role: getCurrentRole(), context: "mutation" });
+          const translated = translateError(err, { role: getCurrentRole(), context: "task_control" });
           const isLeaseLost =
             err?.status === 403 ||
             err?.status === 409 ||

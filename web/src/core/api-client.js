@@ -189,6 +189,24 @@ export function translateError(error, { role = "user", context = "" } = {}) {
       message = UI_COPY.feedback.serviceUnavailable;
       showRetry = true;
     }
+  } else if (context === "task_control") {
+    const cleanTaskMsg = redactDiagnosticText(rawMessage);
+    if (
+      (status === 403 || status === 409) &&
+      cleanTaskMsg &&
+      cleanTaskMsg.length <= 140 &&
+      /[\u4e00-\u9fa5]/.test(cleanTaskMsg) &&
+      !/\[REDACTED|stack|syntaxerror|typeerror/i.test(cleanTaskMsg)
+    ) {
+      message = cleanTaskMsg;
+      showRetry = false;
+    } else if (code === "UPSTREAM_BUSY") {
+      message = UI_COPY.feedback.upstreamBusy;
+      showRetry = true;
+    } else {
+      message = UI_COPY.feedback.actionRollback;
+      showRetry = true;
+    }
   } else {
     switch (code) {
       case "PROXY_10808_ERROR":

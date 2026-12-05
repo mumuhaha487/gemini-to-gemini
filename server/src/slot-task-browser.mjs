@@ -695,6 +695,10 @@ export async function relinquishNativeGeminiControl(page) {
     });
     if (clicked === true) {
       await new Promise((r) => setTimeout(r, 260));
+      // Move pointer away from <vnc-viewer> so Gemini's hover scrim ("Take over task") dismisses cleanly
+      if (page.mouse?.move) {
+        await page.mouse.move(4, 4).catch(() => {});
+      }
       return { relinquishedNative: true };
     }
   } catch {

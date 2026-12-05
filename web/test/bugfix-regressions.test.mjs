@@ -1095,6 +1095,13 @@ test("Native Remote Browser & Live Sync: taskPanel 透传 conversation_sync 且 
   assert.equal(liveTurn.waitingForUser, null, "恢复运行后 waitingForUser 必须清空");
   assert.equal(liveTurn.goalStatus, null, "恢复运行后 goalStatus 必须清空，不再残留 Waiting for your input");
 
+  // Task control 409/403 must preserve explicit security isolation message instead of overwriting with generic busy toast
+  const trBlock = translateError(
+    { status: 409, code: "UPSTREAM_BUSY", error: "官方云端浏览器尚未启动，为防止越权操作宿主机谷歌账号，暂不允许接管" },
+    { role: "user", context: "task_control" },
+  );
+  assert.equal(trBlock.message, "官方云端浏览器尚未启动，为防止越权操作宿主机谷歌账号，暂不允许接管");
+
   taskPanel.destroy();
   overlays.destroy();
   store.destroy();
