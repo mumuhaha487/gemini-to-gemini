@@ -339,6 +339,14 @@ function computeFastFrameSignature(base64Str) {
   return `${len}:${s.slice(0, 64)}:${s.slice(mid - 32, mid + 32)}:${s.slice(-64)}`;
 }
 
+function isRealGeminiConversationCid(rawCid) {
+  const c = String(rawCid || "").trim();
+  if (!c || c === "__pending__" || c.startsWith("temp:") || c.startsWith("pending")) {
+    return false;
+  }
+  return /^[a-zA-Z0-9_-]{8,80}$/.test(c);
+}
+
 const EMPTY_SURFACE_INFO = Object.freeze({
   rect: null,
   targetKind: "full_page",
@@ -385,14 +393,26 @@ export async function inspectRemoteBrowserSurface(page) {
       let rect = null;
       let targetKind = "full_page";
 
+      const findFirstVisible = (root, sel, minW = 120, minH = 100) => {
+        try {
+          const nodes = Array.from(root.querySelectorAll(sel));
+          for (const el of nodes) {
+            const r = isVisible(el, minW, minH);
+            if (r) return r;
+          }
+        } catch {}
+        return null;
+      };
+
       const p1Selectors = [
         'vnc-viewer [data-test-id="vnc-viewer-screen"] canvas',
         "vnc-viewer canvas",
         "computer-use-panel canvas",
+        "vnc-viewer video",
+        "computer-use-panel video",
       ];
       for (const sel of p1Selectors) {
-        const el = document.querySelector(sel);
-        const r = isVisible(el, 120, 100);
+        const r = findFirstVisible(document, sel, 120, 100);
         if (r) {
           rect = r;
           targetKind = "vnc_canvas";
@@ -401,14 +421,28 @@ export async function inspectRemoteBrowserSurface(page) {
       }
 
       if (!rect) {
+        const shadowHosts = Array.from(document.querySelectorAll("vnc-viewer, computer-use-panel"));
+        for (const host of shadowHosts) {
+          if (!host?.shadowRoot) continue;
+          const r = findFirstVisible(host.shadowRoot, "canvas, video, iframe", 120, 100);
+          if (r) {
+            rect = r;
+            targetKind = "vnc_canvas";
+            break;
+          }
+        }
+      }
+
+      if (!rect) {
         const p2Selectors = [
+          "computer-use-panel .iframe-container iframe",
+          "computer-use-panel .iframe-container img.screenshot:not(.screenshot-hidden)",
           "computer-use-panel .iframe-container img",
           'computer-use-panel [data-test-id="vnc-viewer-screen"]',
           "computer-use-panel .iframe-container",
         ];
         for (const sel of p2Selectors) {
-          const el = document.querySelector(sel);
-          const r = isVisible(el, 120, 100);
+          const r = findFirstVisible(document, sel, 120, 100);
           if (r) {
             rect = r;
             targetKind = "remote_browser_screen";
@@ -423,8 +457,7 @@ export async function inspectRemoteBrowserSurface(page) {
           '[data-test-id="computer-use-panel-wrapper"]',
         ];
         for (const sel of p3Selectors) {
-          const el = document.querySelector(sel);
-          const r = isVisible(el, 160, 120);
+          const r = findFirstVisible(document, sel, 160, 120);
           if (r) {
             rect = r;
             targetKind = "computer_panel";
@@ -442,9 +475,11 @@ export async function inspectRemoteBrowserSurface(page) {
         document.querySelector('button[data-test-id="take-control-button"], button[data-test-id="mobile-take-control-button"]')
       );
       const canOpenRemoteBrowser = Boolean(
-        isVisible(document.querySelector('button[data-test-id="remy-combined-metadata-button"]')) ||
-          isVisible(document.querySelector('button[aria-label*="remote browser" i]')) ||
-          isVisible(document.querySelector("computer-use-action-menu button"))
+        findFirstVisible(document, 'button[data-test-id="remy-combined-metadata-button"]', 16, 16) ||
+          findFirstVisible(document, 'button[aria-label*="remote browser" i]', 16, 16) ||
+          findFirstVisible(document, 'button[aria-label*="远程浏览器"]', 16, 16) ||
+          findFirstVisible(document, 'button[aria-label*="远程电脑"]', 16, 16) ||
+          findFirstVisible(document, "computer-use-action-menu button", 16, 16)
       );
 
       // Lightweight < 1ms conversation activity fingerprint (zero heavy serialization)
@@ -508,6 +543,8 @@ export async function ensureGeminiRemoteBrowserOpen(page) {
       const btn =
         document.querySelector('button[data-test-id="remy-combined-metadata-button"]') ||
         document.querySelector('button[aria-label*="remote browser" i]') ||
+        document.querySelector('button[aria-label*="远程浏览器"]') ||
+        document.querySelector('button[aria-label*="远程电脑"]') ||
         document.querySelector("computer-use-action-menu button");
       if (!btn) return false;
       btn.click();
@@ -515,15 +552,29 @@ export async function ensureGeminiRemoteBrowserOpen(page) {
     });
     if (openedMenu !== true) return info;
 
-    await new Promise((r) => setTimeout(r, 180));
+    await new Promise((r) => setTimeout(r, 220));
+    info = await inspectRemoteBrowserSurface(page);
+    if (info.rect) return info;
 
     const clickedItem = await page.evaluate(() => {
       const items = Array.from(
-        document.querySelectorAll('.remy-computer-use-menu button[role="menuitem"], div[role="menu"] button[role="menuitem"]')
+        document.querySelectorAll(
+          '.remy-computer-use-menu button[role="menuitem"], .cdk-overlay-container button[role="menuitem"], [role="menu"] button[role="menuitem"], .mat-mdc-menu-content button'
+        )
       );
-      const target = items.find((el) =>
-        /view remote browser|remote browser|远程浏览器/i.test(String(el.innerText || el.textContent || ""))
+      let target = items.find((el) =>
+        /view remote browser|remote browser|远程浏览器|查看远程浏览器|查看浏览器/i.test(
+          String(el.innerText || el.textContent || "")
+        )
       );
+      if (!target) {
+        const remyMenuItems = Array.from(
+          document.querySelectorAll('.remy-computer-use-menu button[role="menuitem"], .remy-computer-use-menu button')
+        );
+        target = remyMenuItems.find(
+          (el) => !/executed code|view code|代码/i.test(String(el.innerText || el.textContent || ""))
+        );
+      }
       if (!target) return false;
       target.click();
       return true;
@@ -534,8 +585,8 @@ export async function ensureGeminiRemoteBrowserOpen(page) {
       return info;
     }
 
-    for (let i = 0; i < 10; i += 1) {
-      await new Promise((r) => setTimeout(r, 150));
+    for (let i = 0; i < 32; i += 1) {
+      await new Promise((r) => setTimeout(r, 200));
       info = await inspectRemoteBrowserSurface(page);
       if (info.rect) return info;
     }
@@ -664,10 +715,13 @@ export class SlotTaskBrowserController {
         clipTimer: null,
         surfaceProbeTimer: null,
         activeCropRect: null, // { x, y, width, height, targetKind }
+        activeCid: "",
         lastFrameSig: "",
         lastActivitySig: "",
         lastActivitySyncAt: 0,
         activitySyncInFlight: false,
+        lastAutoOpenAttemptAt: 0,
+        autoOpenInFlight: false,
         captureInFlight: false,
         postInputCaptureTimer: null,
         lastFrame: null,
@@ -785,7 +839,11 @@ export class SlotTaskBrowserController {
     }
     state.cdpReceivedFirstFrame = false;
     state.activeCropRect = null;
+    state.activeCid = "";
+    state.lastFrame = null;
     state.lastFrameSig = "";
+    state.lastAutoOpenAttemptAt = 0;
+    state.autoOpenInFlight = false;
 
     const cdp = state.cdpSession;
     const handler = state.cdpFrameHandler;
@@ -1049,14 +1107,35 @@ export class SlotTaskBrowserController {
       this._maybeNotifyConversationActivity(state, runtime, page, info);
       if (info.rect) {
         await this._startRemoteBrowserClipCapture(state, runtime, info);
+        return;
+      }
+      if (info.canOpenRemoteBrowser && !state.autoOpenInFlight) {
+        const now = this._nowFn();
+        if (now - state.lastAutoOpenAttemptAt >= 4000) {
+          state.lastAutoOpenAttemptAt = now;
+          state.autoOpenInFlight = true;
+          try {
+            const opened = await ensureGeminiRemoteBrowserOpen(page);
+            if (opened?.rect && !state.disposing && state.observers.size > 0 && state.mode !== "remote_browser_clip") {
+              await this._startRemoteBrowserClipCapture(state, runtime, opened);
+            }
+          } finally {
+            state.autoOpenInFlight = false;
+          }
+        }
       }
     }, 1500);
     state.surfaceProbeTimer.unref?.();
   }
 
-  _resolveTargetPage(state, runtime) {
+  _resolveTargetPage(state, runtime, preferredCid = "") {
     const lease = this._getActiveLease(runtime);
-    const activeCid = lease?.cid || Array.from(state?.observers || []).find((o) => o?.cid)?.cid || "";
+    const activeCid =
+      String(preferredCid || "").trim() ||
+      lease?.cid ||
+      state?.activeCid ||
+      Array.from(state?.observers || []).find((o) => o?.cid)?.cid ||
+      "";
     if (activeCid && typeof runtime?.getPageForCid === "function") {
       const mapped = runtime.getPageForCid(activeCid);
       if (mapped && !(typeof mapped.isClosed === "function" && mapped.isClosed())) {
@@ -1064,6 +1143,52 @@ export class SlotTaskBrowserController {
       }
     }
     return runtime?.page || null;
+  }
+
+  async _ensurePageOnTargetCid(state, runtime, page, targetCid) {
+    if (!page || !isRealGeminiConversationCid(targetCid)) return;
+    if (typeof page.goto !== "function") return;
+    if (runtime?.busy || isTaskNavigationFrozen(runtime, this._nowFn())) return;
+
+    const currentUrl = safeReadPageMeta(page).url;
+    if (!currentUrl || !currentUrl.includes("gemini.google.com")) return;
+    if (currentUrl.includes(`/app/${targetCid}`)) return;
+
+    this._broadcastEvent(state, "status", {
+      slotId: state.slotId,
+      cid: targetCid,
+      mode: state.mode,
+      connected: true,
+      takeoverActive: Boolean(this._getActiveLease(runtime)),
+      leaseOwner: this._getActiveLease(runtime)?.userId || null,
+      statusText: "正在定位该会话的官方云端浏览器...",
+    });
+
+    try {
+      await page.goto(`https://gemini.google.com/app/${encodeURIComponent(targetCid)}`, {
+        waitUntil: "domcontentloaded",
+        timeout: 20_000,
+      });
+      if (typeof runtime?.bindCidPage === "function") {
+        runtime.bindCidPage(targetCid, page);
+      }
+      // Give Gemini Angular app a brief window to hydrate the Computer button / remote browser panel
+      let hydratedTurns = false;
+      let extraTicks = 0;
+      for (let i = 0; i < 14; i += 1) {
+        if (state.disposing || state.observers.size === 0) return;
+        const info = await inspectRemoteBrowserSurface(page);
+        if (info.rect || info.canOpenRemoteBrowser) return;
+        if (info.turnCount > 0) {
+          hydratedTurns = true;
+          extraTicks += 1;
+          if (extraTicks >= 3) return;
+        }
+        await new Promise((r) => setTimeout(r, hydratedTurns ? 300 : 250));
+      }
+    } catch {
+      // Non-fatal: continue with current page if navigation fails
+    }
   }
 
   async _captureFallbackFrame(state, runtime) {
@@ -1139,13 +1264,26 @@ export class SlotTaskBrowserController {
     state.fallbackTimer.unref?.();
   }
 
-  async _startCapture(state, runtime, { fallbackCaptureIntervalMs } = {}) {
+  async _startCapture(state, runtime, { fallbackCaptureIntervalMs, cid = "" } = {}) {
     if (state.disposing || state.mode !== "idle" || state.startingCapture || state.observers.size === 0) return;
     state.startingCapture = true;
     try {
-      const page = this._resolveTargetPage(state, runtime);
+      const lease = this._getActiveLease(runtime);
+      const targetCid =
+        String(cid || "").trim() ||
+        lease?.cid ||
+        Array.from(state.observers).find((o) => o?.cid)?.cid ||
+        "";
+      state.activeCid = targetCid;
+      const page = this._resolveTargetPage(state, runtime, targetCid);
       const context = runtime?.context;
       if (!page) {
+        return;
+      }
+
+      // If this conversation was opened from cache while Chromium sat on another tab, navigate to targetCid first!
+      await this._ensurePageOnTargetCid(state, runtime, page, targetCid);
+      if (state.disposing || state.observers.size === 0) {
         return;
       }
 
@@ -1235,6 +1373,8 @@ export class SlotTaskBrowserController {
           }
 
           const lease = this._getActiveLease(runtime);
+          const isPlainGeminiWithoutRb =
+            Boolean(initialSurface?.pageCid) && !initialSurface?.rect && !initialSurface?.canOpenRemoteBrowser;
           this._broadcastEvent(state, "status", {
             slotId: state.slotId,
             cid: lease?.cid || "",
@@ -1242,7 +1382,9 @@ export class SlotTaskBrowserController {
             connected: true,
             takeoverActive: Boolean(lease),
             leaseOwner: lease?.userId || null,
-            statusText: "任务远程画面实时连接正常",
+            statusText: isPlainGeminiWithoutRb
+              ? "当前会话暂未启用官方云端浏览器（开启后将自动直连）"
+              : "任务远程画面实时连接正常",
           });
 
           // Auto-degrade to fallback screenshot if CDP emits no frame before startup timeout
@@ -1490,12 +1632,26 @@ export class SlotTaskBrowserController {
       expiresAt: lease?.expiresAt || null,
     });
 
-    if (state.lastFrame) {
+    if (
+      state.lastFrame &&
+      (!normalizedCid || !state.lastFrame.cid || state.lastFrame.cid === normalizedCid)
+    ) {
       this._writeObserverEvent(observer, "frame", state.lastFrame, { isFrame: true });
     }
 
+    if (
+      state.mode !== "idle" &&
+      !state.startingCapture &&
+      isRealGeminiConversationCid(normalizedCid) &&
+      state.activeCid &&
+      state.activeCid !== normalizedCid &&
+      !isTaskNavigationFrozen(runtime, this._nowFn())
+    ) {
+      await this._stopCapture(state);
+    }
+
     if (state.mode === "idle") {
-      await this._startCapture(state, runtime, { fallbackCaptureIntervalMs });
+      await this._startCapture(state, runtime, { fallbackCaptureIntervalMs, cid: normalizedCid });
     }
 
     return cleanup;

@@ -2670,7 +2670,16 @@ test("Native Gemini Remote Browser: 自动打开并仅裁剪 <vnc-viewer> canvas
     });
   });
 
-  await page.goto("https://gemini.google.com/app/cid_vnc_1", { waitUntil: "domcontentloaded" });
+  await page.route("https://gemini.google.com/app/other_hello_chat", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: `<!doctype html><html><body><user-query><p>你好</p></user-query><model-response><div class="markdown">你好！有什么我可以帮你的？</div></model-response></body></html>`,
+    });
+  });
+
+  // Start Chrome on an unrelated plain conversation ("你好", no Computer button!) to verify auto-navigation to cid_vnc_1
+  await page.goto("https://gemini.google.com/app/other_hello_chat", { waitUntil: "domcontentloaded" });
 
   const taskCtrl = createTaskBrowserController({ heartbeatIntervalMs: 5000 });
   const pool = createSlotPool({
