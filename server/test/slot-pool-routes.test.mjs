@@ -2694,6 +2694,7 @@ test("Native Gemini Remote Browser: 自动打开并仅裁剪 <vnc-viewer> canvas
   rt.context = context;
   rt.page = page;
   rt.getPageForCid = () => page;
+  pool.registerConversationOwner("other_hello_chat", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
   pool.registerConversationOwner("cid_vnc_1", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
 
   const app = express();
@@ -2709,7 +2710,62 @@ test("Native Gemini Remote Browser: 自动打开并仅裁剪 <vnc-viewer> canvas
   const srv = await startTestServer(app);
 
   try {
-    // 1. Open GET /api/gemini/task/stream?cid=cid_vnc_1 -> auto-opens Remote browser and crops ONLY <vnc-viewer> canvas (600x480)!
+    // 0. SECURITY BOUNDARY TEST: Plain Gemini conversation WITHOUT cloud browser MUST NEVER leak raw host browser frames or allow takeover!
+    const hostGuardAbort = new AbortController();
+    const guardSse = await fetch(`${srv.baseUrl}/api/gemini/task/stream?cid=other_hello_chat`, {
+      headers: { Authorization: "Bearer tok-alice" },
+      signal: hostGuardAbort.signal,
+    });
+    assert.equal(guardSse.status, 200);
+    const guardReader = guardSse.body.getReader();
+    const guardDec = new TextDecoder();
+    let guardBuf = "";
+    let sawWaitingStatus = false;
+    let leakedHostFrame = false;
+    const guardDeadline = Date.now() + 3000;
+    while (!sawWaitingStatus && Date.now() < guardDeadline) {
+      const { value, done } = await guardReader.read();
+      if (done) break;
+      guardBuf += guardDec.decode(value, { stream: true });
+      const blocks = guardBuf.split("\n\n");
+      guardBuf = blocks.pop() || "";
+      for (const b of blocks) {
+        if (b.includes("event: frame")) leakedHostFrame = true;
+        if (b.includes("event: status")) {
+          const dl = b.split("\n").find((l) => l.startsWith("data: "));
+          if (dl) {
+            const parsed = JSON.parse(dl.slice(6));
+            if (parsed.mode === "waiting_remote_browser" && parsed.clearFrame === true) {
+              sawWaitingStatus = true;
+            }
+          }
+        }
+      }
+    }
+    assert.equal(sawWaitingStatus, true, "无云端浏览器的 Gemini 会话必须进入 waiting_remote_browser 安全隔离态");
+    assert.equal(leakedHostFrame, false, "严禁在无云端浏览器时推送宿主机 Gemini 页面画面（防越权）");
+
+    // Takeover on raw host Gemini page MUST be hard-blocked with 409 and leave ZERO lease!
+    const blockedTk = await fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ cid: "other_hello_chat" }),
+    });
+    assert.equal(blockedTk.status, 409, "无官方云端浏览器时必须硬拦截接管请求，严禁操控宿主机谷歌账号");
+    assert.equal(rt.getTaskLease(), null, "拦截接管后不得残留任何租约");
+
+    const blockedIn = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ cid: "other_hello_chat", type: "click", nx: 0.1, ny: 0.1 }),
+    });
+    assert.equal(blockedIn.status, 403, "未处于隔离裁剪态时输入必须返回 403");
+
+    hostGuardAbort.abort();
+    await guardReader.cancel().catch(() => {});
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 1. Open GET /api/gemini/task/stream?cid=cid_vnc_1 -> auto-navigates from other_hello_chat, opens Remote browser and crops ONLY <vnc-viewer> canvas (600x480)!
     const streamAbort = new AbortController();
     const sseRes = await fetch(`${srv.baseUrl}/api/gemini/task/stream?cid=cid_vnc_1`, {
       headers: { Authorization: "Bearer tok-alice" },
@@ -2766,6 +2822,25 @@ test("Native Gemini Remote Browser: 自动打开并仅裁剪 <vnc-viewer> canvas
     const clicks = await page.evaluate(() => window.__canvasClicks);
     assert.equal(clicks.length, 1, "点击必须精确命中原生云端浏览器 <vnc-viewer> canvas");
     assert.ok(Math.abs(clicks[0].clientX - 640) <= 2 && Math.abs(clicks[0].clientY - 420) <= 2, `Expected ~(640,420), got ${JSON.stringify(clicks[0])}`);
+
+    // 3b. SECURITY: Host-escape browser shortcut (Ctrl+L) MUST be blocked with 403 FORBIDDEN!
+    const ctrlLRes = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ cid: "cid_vnc_1", type: "key", key: "l", ctrlKey: true }),
+    });
+    assert.equal(ctrlLRes.status, 403, "宿主机浏览器逃逸快捷键 Ctrl+L 必须返回 403 拦截");
+
+    // 3c. SECURITY: Out-of-bounds click coordinates MUST stay strictly clamped inside <vnc-viewer> canvas!
+    const oobRes = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ cid: "cid_vnc_1", type: "click", x: -500, y: -500 }),
+    });
+    assert.equal(oobRes.status, 200);
+    const clicksAfterOob = await page.evaluate(() => window.__canvasClicks);
+    assert.equal(clicksAfterOob.length, 2, "越界负坐标必须被严格钳制在云端浏览器 canvas 内部，不可点击宿主机侧边栏");
+    assert.ok(clicksAfterOob[1].clientX >= 200 && clicksAfterOob[1].clientY >= 100);
 
     // 4. POST /api/gemini/task/release (while panel open) -> automatically clicks Gemini native "Give back", triggers Resume & returns watchRequestId!
     const relRes = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {

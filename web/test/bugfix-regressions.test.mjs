@@ -1065,6 +1065,36 @@ test("Native Remote Browser & Live Sync: taskPanel 透传 conversation_sync 且 
   assert.equal(releaseEvents.length, 1);
   assert.equal(releaseEvents[0].response.watchRequestId, "watch_resumed_1");
 
+  // Security isolation: waiting_remote_browser / clearFrame must clear frameUrl immediately!
+  streamOpts.onEvent({
+    event: "status",
+    data: {
+      mode: "waiting_remote_browser",
+      clearFrame: true,
+      connected: true,
+      statusText: "正在等待官方云端浏览器启动，就绪后将自动直连…",
+    },
+  });
+  assert.equal(taskPanel.getState().frameUrl, "", "进入 waiting_remote_browser 时必须立即清空旧画面");
+  assert.equal(taskPanel.getState().connectionState, "connected");
+
+  // Clearing interactive_cards must clear both waitingForUser AND goalStatus back to null!
+  const { applyTurnSseDelta } = await import("../src/render/turn-renderer.js");
+  let liveTurn = { turnIndex: 1, role: "model", isStreaming: true, thinking: { isThinking: true } };
+  liveTurn = applyTurnSseDelta(liveTurn, "interactive_cards", {
+    interactiveCards: [],
+    waitingForUser: { active: true, message: "Waiting for your input" },
+    goalStatus: { status: "waiting", label: "Waiting for your input" },
+  });
+  assert.equal(liveTurn.goalStatus?.status, "waiting");
+  liveTurn = applyTurnSseDelta(liveTurn, "interactive_cards", {
+    interactiveCards: [],
+    waitingForUser: null,
+    goalStatus: null,
+  });
+  assert.equal(liveTurn.waitingForUser, null, "恢复运行后 waitingForUser 必须清空");
+  assert.equal(liveTurn.goalStatus, null, "恢复运行后 goalStatus 必须清空，不再残留 Waiting for your input");
+
   taskPanel.destroy();
   overlays.destroy();
   store.destroy();

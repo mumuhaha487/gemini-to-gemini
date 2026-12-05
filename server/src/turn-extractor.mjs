@@ -1132,7 +1132,7 @@ function __createBrowserTurnExtractor() {
       if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
       if (typeof el.getBoundingClientRect === "function") {
         const r = el.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) return false;
+        if (r.width < 1 || r.height < 1) return false;
       }
     } catch {}
     return true;
@@ -2800,13 +2800,17 @@ function __createBrowserTurnExtractor() {
       rootEl.querySelector("spark-waiting-for-user-banner, [data-test-id='waiting-for-user-banner']") ||
       (convHost && convHost.querySelector("spark-waiting-for-user-banner, [data-test-id='waiting-for-user-banner']"));
     if (waitingBannerEl && isVisibleDomElement(waitingBannerEl)) {
-      const waitMsg = cleanTextNoIcons(waitingBannerEl) || "Waiting for your input";
-      waitingForUser = { active: true, message: waitMsg };
+      // CRITICAL: Google Angular mounts an empty placeholder <spark-waiting-for-user-banner><!----></spark-waiting-for-user-banner>
+      // (width: 313, height: 0, text: "") from T+0s in EVERY Task Mode turn! Strictly require non-empty visible text!
+      const waitMsg = cleanTextNoIcons(waitingBannerEl);
+      if (waitMsg) {
+        waitingForUser = { active: true, message: waitMsg };
+      }
     }
     const goalFooterEl =
       rootEl.querySelector("remy-goal-status-footer, [data-test-id='remy-goal-status-footer']") ||
       (convHost && convHost.querySelector("remy-goal-status-footer, [data-test-id='remy-goal-status-footer']"));
-    if (goalFooterEl) {
+    if (goalFooterEl && isVisibleDomElement(goalFooterEl)) {
       const label = cleanTextNoIcons(
         goalFooterEl.querySelector(".processing-state-text, [data-test-id='status-text']") || goalFooterEl
       );

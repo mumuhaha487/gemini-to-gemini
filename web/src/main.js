@@ -2580,6 +2580,17 @@ function createAppController() {
                 String(data?.waitingForUser?.message || data?.goalStatus?.label || activeConvTaskMeta?.planStatusText || "Waiting for your input").trim(),
               pendingConfirmation: true,
             };
+          } else if (ev === "interactive_cards" && activeConvTaskMeta?.pendingConfirmation) {
+            const nextLabel = String(data?.goalStatus?.label || "").trim();
+            activeConvTaskMeta = {
+              ...activeConvTaskMeta,
+              pendingConfirmation: false,
+              planStatusText:
+                nextLabel ||
+                (/waiting for your input|waiting for input/i.test(String(activeConvTaskMeta.planStatusText || ""))
+                  ? ""
+                  : activeConvTaskMeta.planStatusText),
+            };
           }
           syncChatEmptyState();
           syncViewVisibility(appStore.getState());
@@ -2891,6 +2902,17 @@ function createAppController() {
                 planStatusText:
                   String(data?.waitingForUser?.message || data?.goalStatus?.label || activeConvTaskMeta?.planStatusText || "Waiting for your input").trim(),
                 pendingConfirmation: true,
+              };
+            } else if (ev === "interactive_cards" && activeConvTaskMeta?.pendingConfirmation) {
+              const nextLabel = String(data?.goalStatus?.label || "").trim();
+              activeConvTaskMeta = {
+                ...activeConvTaskMeta,
+                pendingConfirmation: false,
+                planStatusText:
+                  nextLabel ||
+                  (/waiting for your input|waiting for input/i.test(String(activeConvTaskMeta.planStatusText || ""))
+                    ? ""
+                    : activeConvTaskMeta.planStatusText),
               };
             }
             syncChatEmptyState();

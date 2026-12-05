@@ -588,6 +588,15 @@ export function createTaskPanel(options = {}) {
         if (typeof data.statusText === "string" || typeof data.message === "string") {
           statusText = String(data.statusText ?? data.message ?? "");
         }
+        if (data.clearFrame === true || data.mode === "waiting_remote_browser") {
+          frameUrl = "";
+          if (data.connected === true) {
+            connectionState = "connected";
+            reconnectNotice = "";
+            streamError = "";
+            store.setTaskConnectionState("connected");
+          }
+        }
         if (typeof data.paused === "boolean") {
           localPaused = data.paused;
           store.setTaskPaused(localPaused);

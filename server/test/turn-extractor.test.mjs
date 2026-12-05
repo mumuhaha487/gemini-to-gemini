@@ -961,6 +961,55 @@ EOF</code></pre>
       ["Cancel", "Allow"]
     );
   });
+
+  it("ignores empty zero-height <spark-waiting-for-user-banner> placeholders during active thinking while still extracting genuinely visible waiting banners", async () => {
+    const html = `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><style>
+  spark-waiting-for-user-banner { display: block; width: 313px; }
+</style></head>
+<body>
+  <div class="conversation-container">
+    <user-query><div class="query-text"><div class="query-text-line">帮我打开哔哩哔哩查看热门视频</div></div></user-query>
+    <model-response>
+      <spark-thinking-steps>
+        <div class="header">Thinking it through...</div>
+        <div class="steps-list"><div class="step-row"><span class="step-text">正在通过浏览器打开哔哩哔哩</span></div></div>
+      </spark-thinking-steps>
+      <spark-waiting-for-user-banner><!----></spark-waiting-for-user-banner>
+      <remy-goal-status-footer style="display:block;width:313px;height:0px;overflow:hidden;"><span>Waiting for your input</span></remy-goal-status-footer>
+      <message-content></message-content>
+    </model-response>
+  </div>
+  <div class="conversation-container">
+    <user-query><div class="query-text"><div class="query-text-line">继续下一步</div></div></user-query>
+    <model-response>
+      <spark-waiting-for-user-banner style="height:32px;line-height:32px;">Waiting for your input</spark-waiting-for-user-banner>
+      <message-content><p>请确认是否继续</p></message-content>
+    </model-response>
+  </div>
+</body>
+</html>`;
+
+    await page.setContent(html, { waitUntil: "domcontentloaded" });
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+
+    const turns = normalizeConversationTurns(rawTurns, {
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      cid: "conv-empty-waiting-banner",
+      secretHex: TEST_SECRET_HEX,
+    });
+
+    assert.equal(turns.length, 4);
+    assert.equal(turns[1].waitingForUser, null, "空 0 高度 <spark-waiting-for-user-banner> 绝不可误报 Waiting for your input");
+    assert.equal(turns[1].goalStatus, null, "0 高度隐藏 remy-goal-status-footer 绝不可误报 Waiting for your input");
+    assert.equal(turns[3].waitingForUser?.active, true, "真实可见且非空的等待横幅必须正常提取");
+    assert.equal(turns[3].goalStatus?.status, "waiting");
+  });
 });
 
 describe("M02 StreamGenerate Request Builder & Zero-Buffering UTF-8 Streaming Parser", () => {

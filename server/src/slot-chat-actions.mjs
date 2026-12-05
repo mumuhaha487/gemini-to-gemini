@@ -1424,13 +1424,17 @@ async function runPageStreamingLoop({
             waiting: normalized.waitingForUser || null,
             goalStatus: normalized.goalStatus || null,
           });
+          const hasActiveInteractive = Boolean(
+            (Array.isArray(normalized.interactiveCards) && normalized.interactiveCards.length > 0) ||
+              normalized.waitingForUser?.active ||
+              normalized.goalStatus
+          );
           if (
             nextInteractiveSig !== activeRecord._lastInteractiveSig &&
-            ((Array.isArray(normalized.interactiveCards) && normalized.interactiveCards.length > 0) ||
-              normalized.waitingForUser?.active ||
-              normalized.goalStatus)
+            (hasActiveInteractive || Boolean(activeRecord._emittedInteractive))
           ) {
             activeRecord._lastInteractiveSig = nextInteractiveSig;
+            activeRecord._emittedInteractive = hasActiveInteractive;
             tripletEmitter.emitEvent("interactive_cards", {
               interactiveCards: normalized.interactiveCards || [],
               waitingForUser: normalized.waitingForUser || null,

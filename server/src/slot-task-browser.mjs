@@ -347,7 +347,63 @@ function isRealGeminiConversationCid(rawCid) {
   return /^[a-zA-Z0-9_-]{8,80}$/.test(c);
 }
 
+/**
+ * Security boundary: ANY Google / Gemini host page or browser chrome URL is strictly protected.
+ * Never stream full-page host pixels and never allow takeover/input outside the verified
+ * sandboxed cloud browser viewport (<vnc-viewer> canvas or .iframe-container).
+ */
+export function isProtectedHostPageUrl(rawUrl) {
+  const raw = String(rawUrl || "").trim();
+  if (!raw) return false;
+  if (/^(?:chrome|chrome-extension|edge|devtools):/i.test(raw)) return true;
+  try {
+    const u = new URL(raw);
+    const h = u.hostname.toLowerCase();
+    return (
+      h === "gemini.google.com" ||
+      h.endsWith(".gemini.google.com") ||
+      h === "accounts.google.com" ||
+      h === "myaccount.google.com" ||
+      h === "one.google.com" ||
+      h === "myactivity.google.com"
+    );
+  } catch {
+    return /gemini\.google\.com|accounts\.google\.com|myaccount\.google\.com/i.test(raw);
+  }
+}
+
+const BLOCKED_HOST_ESCAPE_CHORDS = new Set([
+  "control+l",
+  "control+t",
+  "control+n",
+  "control+w",
+  "control+u",
+  "control+j",
+  "control+h",
+  "control+shift+i",
+  "control+shift+j",
+  "control+shift+n",
+  "control+shift+t",
+  "control+shift+delete",
+  "alt+d",
+  "alt+f4",
+  "f12",
+  "meta+l",
+  "meta+t",
+  "meta+n",
+  "meta+w",
+  "meta+q",
+  "meta+alt+i",
+]);
+
+function isBlockedHostEscapeShortcut(chord) {
+  const norm = String(chord || "").trim().toLowerCase();
+  if (!norm) return false;
+  return BLOCKED_HOST_ESCAPE_CHORDS.has(norm);
+}
+
 const EMPTY_SURFACE_INFO = Object.freeze({
+  isRealDom: false,
   rect: null,
   targetKind: "full_page",
   nativeInControl: false,
@@ -359,6 +415,14 @@ const EMPTY_SURFACE_INFO = Object.freeze({
   planStatusText: "",
   turnCount: 0,
 });
+
+function isEnforcedProtectedHostPage(page, surfaceInfo = null) {
+  const url = safeReadPageMeta(page).url;
+  if (!isProtectedHostPageUrl(url)) return false;
+  // Fail-closed on EVERY real Playwright/Chromium page (even mid-navigation when evaluate returns EMPTY_SURFACE_INFO),
+  // while permitting lightweight synthetic unit-test mock pages that lack Playwright's mainFrame/DOM.
+  return Boolean(surfaceInfo?.isRealDom === true || typeof page?.mainFrame === "function");
+}
 
 /**
  * Inspects the Gemini page (< 1ms DOM eval) to locate the native cloud Chrome `<vnc-viewer> canvas`
@@ -451,21 +515,6 @@ export async function inspectRemoteBrowserSurface(page) {
         }
       }
 
-      if (!rect) {
-        const p3Selectors = [
-          "computer-use-panel .floating-container",
-          '[data-test-id="computer-use-panel-wrapper"]',
-        ];
-        for (const sel of p3Selectors) {
-          const r = findFirstVisible(document, sel, 160, 120);
-          if (r) {
-            rect = r;
-            targetKind = "computer_panel";
-            break;
-          }
-        }
-      }
-
       const nativeInControl = Boolean(
         isVisible(document.querySelector('button[data-test-id="relinquish-control-button"]')) ||
           isVisible(document.querySelector('button[data-test-id="mobile-relinquish-control-button"]')) ||
@@ -518,6 +567,7 @@ export async function inspectRemoteBrowserSurface(page) {
       return EMPTY_SURFACE_INFO;
     }
     return {
+      isRealDom: true,
       rect: res.rect && res.rect.width >= 100 && res.rect.height >= 80 ? res.rect : null,
       targetKind: String(res.targetKind || "full_page"),
       nativeInControl: Boolean(res.nativeInControl),
@@ -654,18 +704,26 @@ export async function relinquishNativeGeminiControl(page) {
 }
 
 async function focusRemoteBrowserCanvas(page) {
-  if (!page || typeof page.evaluate !== "function") return;
+  if (!page || typeof page.evaluate !== "function") return false;
   try {
-    await page.evaluate(() => {
+    const focused = await page.evaluate(() => {
       const canvas =
         document.querySelector('vnc-viewer [data-test-id="vnc-viewer-screen"] canvas') ||
         document.querySelector("vnc-viewer canvas") ||
         document.querySelector("computer-use-panel canvas");
-      if (canvas && document.activeElement !== canvas && typeof canvas.focus === "function") {
+      if (!canvas) return false;
+      if (document.activeElement !== canvas && typeof canvas.focus === "function") {
+        if (!canvas.hasAttribute("tabindex")) {
+          canvas.setAttribute("tabindex", "-1");
+        }
         canvas.focus();
       }
+      return document.activeElement === canvas;
     });
-  } catch {}
+    return focused === true;
+  } catch {
+    return false;
+  }
 }
 
 export class SlotTaskBrowserController {
@@ -976,10 +1034,15 @@ export class SlotTaskBrowserController {
       }
 
       if (!surface.rect) {
-        // Remote browser closed or temporarily hidden — seamlessly degrade to full-page capture until it reappears
+        // Remote browser closed or temporarily hidden.
+        // On protected Google/Gemini host pages NEVER degrade to full-page host capture!
         state.activeCropRect = null;
         state.captureInFlight = false;
-        await this._startFallbackCapture(state, runtime);
+        if (isEnforcedProtectedHostPage(page, surface)) {
+          await this._startWaitingRemoteBrowserMode(state, runtime, surface);
+        } else {
+          await this._startFallbackCapture(state, runtime);
+        }
         return;
       }
 
@@ -1083,6 +1146,47 @@ export class SlotTaskBrowserController {
     await this._captureRemoteBrowserClipFrame(state, runtime, { forceBroadcast: true });
   }
 
+  async _startWaitingRemoteBrowserMode(state, runtime, surfaceInfo = null) {
+    const preservedCid = state.activeCid || surfaceInfo?.pageCid || "";
+    await this._stopCapture(state);
+    if (state.disposing || state.observers.size === 0) return;
+
+    state.activeCid = preservedCid;
+    state.mode = "waiting_remote_browser";
+    state.activeCropRect = null;
+    state.lastFrame = null;
+
+    // Security: if a takeover lease was active when the cloud browser disappeared, release it immediately!
+    const existingLease = this._getActiveLease(runtime);
+    if (existingLease) {
+      this.releaseTask(runtime, {
+        userId: existingLease.userId,
+        cid: existingLease.cid || preservedCid,
+        force: true,
+        reason: "remote_browser_unavailable",
+      }).catch(() => {});
+    }
+
+    const waitingMsg = surfaceInfo?.isUpstreamGenerating || surfaceInfo?.canOpenRemoteBrowser
+      ? "正在等待官方云端浏览器启动，就绪后将自动直连…"
+      : "当前会话尚未启动官方云端浏览器（已隔离宿主机浏览器以保护账号安全）";
+
+    this._broadcastEvent(state, "status", {
+      slotId: state.slotId,
+      cid: preservedCid,
+      mode: "waiting_remote_browser",
+      cropMode: "waiting",
+      waitingForRemoteBrowser: true,
+      clearFrame: true,
+      connected: true,
+      takeoverActive: false,
+      leaseOwner: null,
+      statusText: waitingMsg,
+    });
+
+    this._startSurfaceUpgradeProbe(state, runtime);
+  }
+
   _startSurfaceUpgradeProbe(state, runtime) {
     if (state.disposing || state.surfaceProbeTimer || state.mode === "remote_browser_clip") return;
     state.surfaceProbeTimer = setInterval(async () => {
@@ -1098,7 +1202,7 @@ export class SlotTaskBrowserController {
       const info = await inspectRemoteBrowserSurface(page);
       if (!info.activitySig && !info.rect && !info.canOpenRemoteBrowser) {
         // Synthetic test mock or non-Gemini page — stop probing cleanly with zero overhead
-        if (state.surfaceProbeTimer) {
+        if (state.mode !== "waiting_remote_browser" && state.surfaceProbeTimer) {
           clearInterval(state.surfaceProbeTimer);
           state.surfaceProbeTimer = null;
         }
@@ -1111,7 +1215,7 @@ export class SlotTaskBrowserController {
       }
       if (info.canOpenRemoteBrowser && !state.autoOpenInFlight) {
         const now = this._nowFn();
-        if (now - state.lastAutoOpenAttemptAt >= 4000) {
+        if (now - state.lastAutoOpenAttemptAt >= 3000) {
           state.lastAutoOpenAttemptAt = now;
           state.autoOpenInFlight = true;
           try {
@@ -1124,7 +1228,7 @@ export class SlotTaskBrowserController {
           }
         }
       }
-    }, 1500);
+    }, 1200);
     state.surfaceProbeTimer.unref?.();
   }
 
@@ -1136,6 +1240,19 @@ export class SlotTaskBrowserController {
       state?.activeCid ||
       Array.from(state?.observers || []).find((o) => o?.cid)?.cid ||
       "";
+    // Multi-tab aware lookup: if activeCid is open in ANY live tab of this slot's BrowserContext, prefer that exact tab!
+    if (isRealGeminiConversationCid(activeCid) && typeof runtime?.context?.pages === "function") {
+      try {
+        const pages = runtime.context.pages();
+        for (const p of pages) {
+          if (!p || (typeof p.isClosed === "function" && p.isClosed())) continue;
+          const u = safeReadPageMeta(p).url;
+          if (u && u.includes(`/app/${activeCid}`)) {
+            return p;
+          }
+        }
+      } catch {}
+    }
     if (activeCid && typeof runtime?.getPageForCid === "function") {
       const mapped = runtime.getPageForCid(activeCid);
       if (mapped && !(typeof mapped.isClosed === "function" && mapped.isClosed())) {
@@ -1294,6 +1411,13 @@ export class SlotTaskBrowserController {
       }
       if (initialSurface?.rect) {
         await this._startRemoteBrowserClipCapture(state, runtime, initialSurface);
+        return;
+      }
+
+      // SECURITY BOUNDARY: On real Google/Gemini host pages, NEVER stream the raw host browser window!
+      // Stay in zero-pixel waiting_remote_browser mode until official cloud Chrome (<vnc-viewer> / .iframe-container) mounts.
+      if (isEnforcedProtectedHostPage(page, initialSurface)) {
+        await this._startWaitingRemoteBrowserMode(state, runtime, initialSurface);
         return;
       }
 
@@ -1705,10 +1829,11 @@ export class SlotTaskBrowserController {
     this._clearDisconnectGraceTimer(state);
 
     // Automatically activate Gemini's native cloud-browser takeover ("Take over task" -> scrim-free Remote computer canvas)
-    const targetPage = this._resolveTargetPage(state, runtime);
+    // SECURITY: On protected Google/Gemini host pages, HARD-BLOCK takeover unless a verified isolated cloud browser surface exists!
+    const targetPage = this._resolveTargetPage(state, runtime, resolvedCid);
     let nativeTakeover = false;
-    const targetUrl = typeof targetPage?.url === "function" ? String(targetPage.url() || "") : "";
-    if (targetPage && (state.activeCropRect || targetUrl.includes("gemini.google.com"))) {
+    const isProtectedHost = isEnforcedProtectedHostPage(targetPage);
+    if (targetPage && (state.activeCropRect || isProtectedHost)) {
       const surfaceAfterTakeover = await activateNativeGeminiTakeover(targetPage);
       if (surfaceAfterTakeover?.rect) {
         nativeTakeover = Boolean(surfaceAfterTakeover.nativeInControl);
@@ -1723,6 +1848,19 @@ export class SlotTaskBrowserController {
             this._captureRemoteBrowserClipFrame(state, runtime, { forceBroadcast: true }).catch(() => {});
           }
         }
+      } else if (isProtectedHost) {
+        // Hard-refuse takeover over raw host Gemini browser to prevent Google account privilege escalation!
+        state.activeLeaseTtlMs = null;
+        if (typeof runtime.releaseTaskLease === "function") {
+          try {
+            await runtime.releaseTaskLease(uid, resolvedCid, true);
+          } catch {}
+        }
+        throw createTaskBrowserError(
+          409,
+          "UPSTREAM_BUSY",
+          "官方云端浏览器尚未启动，为防止越权操作宿主机谷歌账号，暂不允许接管"
+        );
       }
     }
 
@@ -1881,16 +2019,24 @@ export class SlotTaskBrowserController {
 
     const state = this._getSlotState(runtime.slotId);
     state.runtime = runtime;
-    const page = (typeof runtime.getPageForCid === "function" ? runtime.getPageForCid(normalizedCid) : null) || runtime.page;
+    const page = this._resolveTargetPage(state, runtime, normalizedCid || activeLease.cid || "");
     if (!page) {
       throw createTaskBrowserError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
     }
 
     const pageMeta = safeReadPageMeta(page);
+    const isProtectedHost = isEnforcedProtectedHostPage(page);
     const activeCrop =
-      state.activeCropRect && state.activeCropRect.width > 0 && state.activeCropRect.height > 0
+      state.activeCropRect && state.activeCropRect.width >= 100 && state.activeCropRect.height >= 80
         ? state.activeCropRect
         : null;
+    if (isProtectedHost && !activeCrop) {
+      throw createTaskBrowserError(
+        403,
+        "FORBIDDEN",
+        "官方云端浏览器未处于隔离裁剪状态，已拦截输入以防止越权操作宿主机账号"
+      );
+    }
     const realViewport = activeCrop
       ? { width: activeCrop.width, height: activeCrop.height }
       : pageMeta.hasExplicitViewport
@@ -1898,16 +2044,27 @@ export class SlotTaskBrowserController {
         : state.lastFrame?.viewport || DEFAULT_TASK_VIEWPORT;
     const normalizedInput = normalizeTaskInputPayload(inputPayload, realViewport);
 
+    if (isProtectedHost && normalizedInput.type === "key" && isBlockedHostEscapeShortcut(normalizedInput.chord)) {
+      throw createTaskBrowserError(403, "FORBIDDEN", "为保护宿主机浏览器安全，已拦截高危浏览器快捷键");
+    }
+
     // Translate cropped Remote-Browser frame coordinates into real page viewport coordinates!
+    const clampToCrop = (ptX, ptY, crop) => ({
+      x: clamp(ptX, crop.x + 1, Math.max(crop.x + 1, crop.x + crop.width - 2)),
+      y: clamp(ptY, crop.y + 1, Math.max(crop.y + 1, crop.y + crop.height - 2)),
+    });
     if (activeCrop) {
       if (normalizedInput.type === "drag") {
-        normalizedInput.fromX += activeCrop.x;
-        normalizedInput.fromY += activeCrop.y;
-        normalizedInput.toX += activeCrop.x;
-        normalizedInput.toY += activeCrop.y;
+        const sPt = clampToCrop(normalizedInput.fromX + activeCrop.x, normalizedInput.fromY + activeCrop.y, activeCrop);
+        const ePt = clampToCrop(normalizedInput.toX + activeCrop.x, normalizedInput.toY + activeCrop.y, activeCrop);
+        normalizedInput.fromX = sPt.x;
+        normalizedInput.fromY = sPt.y;
+        normalizedInput.toX = ePt.x;
+        normalizedInput.toY = ePt.y;
       } else if (typeof normalizedInput.x === "number" && typeof normalizedInput.y === "number") {
-        normalizedInput.x += activeCrop.x;
-        normalizedInput.y += activeCrop.y;
+        const pt = clampToCrop(normalizedInput.x + activeCrop.x, normalizedInput.y + activeCrop.y, activeCrop);
+        normalizedInput.x = pt.x;
+        normalizedInput.y = pt.y;
       }
     }
 
@@ -1926,6 +2083,44 @@ export class SlotTaskBrowserController {
       const latestLease = this._getActiveLease(runtime);
       if (!latestLease || latestLease.userId !== uid) {
         throw createTaskBrowserError(403, "FORBIDDEN", "任务接管锁已释放或失效");
+      }
+
+      // SECURITY: On protected Google/Gemini host pages, re-verify the live cloud browser viewport right before firing!
+      if (isProtectedHost) {
+        const liveSurface = await inspectRemoteBrowserSurface(page);
+        if (!liveSurface?.rect) {
+          state.activeCropRect = null;
+          if (state.observers.size > 0) {
+            void this._startWaitingRemoteBrowserMode(state, runtime, liveSurface);
+          }
+          throw createTaskBrowserError(
+            403,
+            "FORBIDDEN",
+            "官方云端浏览器已关闭或切换，已立即拦截操作以防止误触宿主机谷歌账号"
+          );
+        }
+        const liveRect = liveSurface.rect;
+        state.activeCropRect = { ...liveRect, targetKind: liveSurface.targetKind };
+        if (normalizedInput.type === "drag") {
+          const sPt = clampToCrop(normalizedInput.fromX, normalizedInput.fromY, liveRect);
+          const ePt = clampToCrop(normalizedInput.toX, normalizedInput.toY, liveRect);
+          normalizedInput.fromX = sPt.x;
+          normalizedInput.fromY = sPt.y;
+          normalizedInput.toX = ePt.x;
+          normalizedInput.toY = ePt.y;
+        } else if (typeof normalizedInput.x === "number" && typeof normalizedInput.y === "number") {
+          const pt = clampToCrop(normalizedInput.x, normalizedInput.y, liveRect);
+          normalizedInput.x = pt.x;
+          normalizedInput.y = pt.y;
+        } else if (normalizedInput.type === "key" || normalizedInput.type === "type" || normalizedInput.type === "paste") {
+          if (liveSurface.targetKind !== "vnc_canvas") {
+            throw createTaskBrowserError(
+              403,
+              "FORBIDDEN",
+              "当前云端浏览器未处于实时交互画布状态，已拦截键盘输入以保护宿主机页面"
+            );
+          }
+        }
       }
 
       const mouse = page.mouse;
@@ -1982,12 +2177,22 @@ export class SlotTaskBrowserController {
           break;
         }
         case "key": {
-          if (activeCrop) await focusRemoteBrowserCanvas(page);
+          if (activeCrop) {
+            const focused = await focusRemoteBrowserCanvas(page);
+            if (isProtectedHost && !focused) {
+              throw createTaskBrowserError(403, "FORBIDDEN", "云端浏览器画布未获得焦点，已拦截按键以防写入宿主机页面");
+            }
+          }
           await keyboard.press(normalizedInput.chord);
           break;
         }
         case "type": {
-          if (activeCrop) await focusRemoteBrowserCanvas(page);
+          if (activeCrop) {
+            const focused = await focusRemoteBrowserCanvas(page);
+            if (isProtectedHost && !focused) {
+              throw createTaskBrowserError(403, "FORBIDDEN", "云端浏览器画布未获得焦点，已拦截文本输入以防写入宿主机页面");
+            }
+          }
           const isPureAscii = /^[\x20-\x7E\r\n\t]*$/.test(normalizedInput.text);
           if (isPureAscii && typeof keyboard.type === "function") {
             await keyboard.type(normalizedInput.text);
@@ -1999,7 +2204,12 @@ export class SlotTaskBrowserController {
           break;
         }
         case "paste": {
-          if (activeCrop) await focusRemoteBrowserCanvas(page);
+          if (activeCrop) {
+            const focused = await focusRemoteBrowserCanvas(page);
+            if (isProtectedHost && !focused) {
+              throw createTaskBrowserError(403, "FORBIDDEN", "云端浏览器画布未获得焦点，已拦截粘贴以防写入宿主机页面");
+            }
+          }
           if (typeof keyboard.insertText === "function") {
             await keyboard.insertText(normalizedInput.text);
           } else {

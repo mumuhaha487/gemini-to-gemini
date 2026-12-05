@@ -482,8 +482,8 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
   }
 
   if (ev === "status") {
-    if (payload.goalStatus) {
-      next.goalStatus = normalizeGoalStatusObj(payload.goalStatus);
+    if (payload.goalStatus !== undefined) {
+      next.goalStatus = payload.goalStatus ? normalizeGoalStatusObj(payload.goalStatus) : null;
     }
     const statusMsg = String(payload.message || payload.statusText || "").trim();
     if (payload.stage === "retrying" || statusMsg.includes("重新发送")) {
@@ -580,8 +580,8 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
           ? { active: true, message: String(payload.waitingForUser.message || "Waiting for your input").trim() }
           : null;
     }
-    if (payload.goalStatus) {
-      next.goalStatus = normalizeGoalStatusObj(payload.goalStatus);
+    if (payload.goalStatus !== undefined) {
+      next.goalStatus = payload.goalStatus ? normalizeGoalStatusObj(payload.goalStatus) : null;
     }
     return next;
   }
@@ -1779,7 +1779,15 @@ export function createTurnRenderer(options = {}) {
     }
 
     // 8.5 任务完成/等待输入态徽标（1:1 复刻官网 remy-goal-status-footer：[🔵✓] Complete / [🔵⏸] Waiting for your input）
-    if (turn.goalStatus) {
+    const suppressStaleWaitingFooter = Boolean(
+      turn.isStreaming &&
+        turn.thinking?.isThinking &&
+        turn.goalStatus?.status === "waiting" &&
+        !turn.waitingForUser?.active &&
+        !(Array.isArray(turn.interactiveCards) && turn.interactiveCards.some((c) => c?.status === "pending")) &&
+        turn.actionConfirmation?.status !== "pending",
+    );
+    if (turn.goalStatus && !suppressStaleWaitingFooter) {
       const goalEl = doc.createElement("div");
       goalEl.className = "gem-goal-status-footer";
       const gIcon = doc.createElement("span");
