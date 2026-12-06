@@ -495,6 +495,9 @@ export function createServerRuntime({
       !req.path.startsWith("/api/cluster/v1/") &&
       !req.path.startsWith("/api/admin/cluster/nodes/") &&
       !req.path.startsWith("/api/bridge/poll") &&
+      !req.path.startsWith("/api/bridge/v1/file") &&
+      !req.path.startsWith("/api/bridge/v1/upload") &&
+      !req.path.startsWith("/api/bridge/internal/") &&
       !req.path.includes("/stream") &&
       !req.path.includes("/generated-file")
     ) {

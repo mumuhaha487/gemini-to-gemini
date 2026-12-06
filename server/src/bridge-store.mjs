@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import { ensureBridgeAndMigrationSchema } from "./db.mjs";
 
 export const BRIDGE_PERMISSION_MODES = Object.freeze([
@@ -21,14 +22,24 @@ export const BRIDGE_TRANSPORT_MODES = Object.freeze([
 export const BRIDGE_ACTIONS = Object.freeze([
   "ping",
   "fs_list",
+  "fs_list_detail",
   "fs_read",
   "fs_write",
   "shell_exec",
   "open_app",
   "set_workspace",
+  "file_download_stream",
+  "file_upload_stream",
 ]);
 
-export const READ_ONLY_BRIDGE_ACTIONS = Object.freeze(["ping", "fs_list", "fs_read", "set_workspace"]);
+export const READ_ONLY_BRIDGE_ACTIONS = Object.freeze([
+  "ping",
+  "fs_list",
+  "fs_list_detail",
+  "fs_read",
+  "set_workspace",
+  "file_download_stream",
+]);
 
 export const TMP_TOKEN_PREFIX = "g2g_tmp_";
 export const PERM_TOKEN_PREFIX = "g2g_perm_";
@@ -106,6 +117,124 @@ function sanitizeWorkspaceDir(raw) {
     s = s.slice(1, -1).trim();
   }
   return s.slice(0, 500);
+}
+
+/**
+ * Server-side filename validation for zero-disk streaming uploads (paired with Rust `sanitize_upload_filename`).
+ */
+export function sanitizeUploadFilename(rawName) {
+  const s = String(rawName ?? "").trim();
+  if (
+    !s ||
+    s === "." ||
+    s === ".." ||
+    s.length > 255 ||
+    /[\x00-\x1f]/.test(s) ||
+    s.includes("/") ||
+    s.includes("\\") ||
+    s.includes(":")
+  ) {
+    return {
+      ok: false,
+      reason: "invalid_filename",
+      error: "非法文件名（禁止包含路径分隔符、控制字符或相对目录跳转）",
+    };
+  }
+  return { ok: true, filename: s };
+}
+
+function isInsideRootWin32(targetResolved, rootResolved) {
+  const rel = path.win32.relative(rootResolved.toLowerCase(), targetResolved.toLowerCase());
+  if (!rel) return true;
+  if (rel === ".." || rel.startsWith("..\\") || path.win32.isAbsolute(rel) || /^[a-z]:/i.test(rel)) {
+    return false;
+  }
+  return true;
+}
+
+function isInsideRootPosix(targetResolved, rootResolved) {
+  const rel = path.posix.relative(rootResolved, targetResolved);
+  if (!rel) return true;
+  if (rel === ".." || rel.startsWith("../") || path.posix.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Server-side `path.resolve` containment check enforcing workspace sandbox before dispatching to EXE.
+ * Handles both Windows (`C:\...`, `\\server\share`) and POSIX (`/workspace/...`) paths regardless of server OS.
+ */
+export function validateBridgePath({
+  rawPath = ".",
+  cwd = "",
+  sandboxRoot = "",
+  permissionMode = "workspace_standard",
+} = {}) {
+  const rawStr = String(rawPath ?? "");
+  if (rawStr.includes("\0")) {
+    return { ok: false, reason: "invalid_path", error: "非法路径（包含 NUL 字节）" };
+  }
+  const cleanRaw = sanitizeWorkspaceDir(rawStr);
+  const cleanCwd = sanitizeWorkspaceDir(cwd);
+  const cleanRoot = sanitizeWorkspaceDir(sandboxRoot);
+  const mode = normalizePermissionMode(permissionMode, "workspace_standard");
+
+  if (mode === "full_unrestricted" || !cleanRoot) {
+    return { ok: true, resolved: cleanRaw || cleanCwd || ".", root: cleanRoot };
+  }
+
+  const isWin = /^[A-Za-z]:[\\/]/.test(cleanRoot) || /^\\\\/.test(cleanRoot);
+  if (isWin) {
+    const rootWin = cleanRoot.replace(/\//g, "\\");
+    const cwdWin = cleanCwd ? cleanCwd.replace(/\//g, "\\") : "";
+    const rawWin = cleanRaw ? cleanRaw.replace(/\//g, "\\") : "";
+
+    if (rawWin && /^[A-Za-z]:(?![\\])/.test(rawWin)) {
+      return {
+        ok: false,
+        reason: "sandbox_denied",
+        error: `禁止盘符相对路径越权访问（授权目录：${rootWin}）`,
+      };
+    }
+    const rootResolved = path.win32.resolve(rootWin);
+    const baseDir = cwdWin ? path.win32.resolve(rootResolved, cwdWin) : rootResolved;
+    if (!isInsideRootWin32(baseDir, rootResolved)) {
+      return {
+        ok: false,
+        reason: "sandbox_denied",
+        error: `当前工作目录超出授权工作目录（${rootResolved}），已拦截越权访问`,
+      };
+    }
+    const targetResolved = !rawWin || rawWin === "." ? baseDir : path.win32.resolve(baseDir, rawWin);
+    if (!isInsideRootWin32(targetResolved, rootResolved)) {
+      return {
+        ok: false,
+        reason: "sandbox_denied",
+        error: `路径超出授权工作目录（${rootResolved}），已拦截 ../ 或跨目录越权访问`,
+      };
+    }
+    return { ok: true, resolved: targetResolved, root: rootResolved };
+  }
+
+  const rootResolved = path.posix.resolve(cleanRoot);
+  const baseDir = cleanCwd ? path.posix.resolve(rootResolved, cleanCwd) : rootResolved;
+  if (!isInsideRootPosix(baseDir, rootResolved)) {
+    return {
+      ok: false,
+      reason: "sandbox_denied",
+      error: `当前工作目录超出授权工作目录（${rootResolved}），已拦截越权访问`,
+    };
+  }
+  const targetResolved = !cleanRaw || cleanRaw === "." ? baseDir : path.posix.resolve(baseDir, cleanRaw);
+  if (!isInsideRootPosix(targetResolved, rootResolved)) {
+    return {
+      ok: false,
+      reason: "sandbox_denied",
+      error: `路径超出授权工作目录（${rootResolved}），已拦截 ../ 或跨目录越权访问`,
+    };
+  }
+  return { ok: true, resolved: targetResolved, root: rootResolved };
 }
 
 /**
@@ -630,7 +759,10 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
     return { ok: true, tokenId: cleanId, token: formatTokenRow(updated) };
   }
 
-  function verifyAccessToken(rawToken, { callerUserId = "", requireOnline = false, touchLastUsed = true } = {}) {
+  function verifyAccessToken(
+    rawToken,
+    { callerUserId = "", requireOnline = false, touchLastUsed = true, allowDirectTokenAuth = false } = {}
+  ) {
     const raw = String(rawToken ?? "").trim();
     if (!raw) return { ok: false, reason: "missing_token" };
 
@@ -680,7 +812,14 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
 
     if (effectiveAccessScope === "owner_only") {
       const caller = String(callerUserId ?? "").trim();
-      if (!caller || caller !== hostRow.owner_user_id) {
+      if (allowDirectTokenAuth) {
+        if (!tokenRow.owner_user_id || tokenRow.owner_user_id !== hostRow.owner_user_id) {
+          return { ok: false, reason: "access_scope_denied" };
+        }
+        if (caller && caller !== hostRow.owner_user_id) {
+          return { ok: false, reason: "access_scope_denied" };
+        }
+      } else if (!caller || caller !== hostRow.owner_user_id) {
         return { ok: false, reason: "access_scope_denied" };
       }
     }

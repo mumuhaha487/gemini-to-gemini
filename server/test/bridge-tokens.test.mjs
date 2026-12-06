@@ -603,3 +603,173 @@ test("hardening: canonicalizeArgs Rust parity, tokenless any_caller dispatch blo
     gateway.dispose();
   }
 });
+
+test("Task-mode direct persistent API POST /api/bridge/exec enforces token auth, sandbox root, and sequential batch calls", async () => {
+  let fakeNow = 1_700_400_000_000;
+  const db = createTestDb();
+  const store = createBridgeStore(db, { nowFn: () => fakeNow });
+  const gateway = createBridgeGateway({ bridgeStore: store, nodeType: "master" });
+
+  const bound = store.registerOrBindHost({
+    ownerUserId: "u_owner",
+    deviceName: "WIN-TASK-DIRECT",
+    workspaceDir: "D:\\work\\projectA",
+    accessScope: "owner_only",
+    permissionMode: "workspace_standard",
+  });
+  store.touchHostHeartbeat(bound.host.hostId);
+
+  const tok = store.createAccessToken({
+    hostId: bound.host.hostId,
+    ownerUserId: "u_owner",
+    tokenType: "tmp",
+    ttlMs: 3600_000,
+    workspaceDir: "D:\\work\\projectA",
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use(
+    createBridgeRouter({
+      bridgeStore: store,
+      bridgeGateway: gateway,
+      requireAuth: (req, _res, next) => {
+        req.user = { id: "u_owner", role: "user" };
+        next();
+      },
+      nodeType: "master",
+    })
+  );
+  const srv = await listenApp(app);
+
+  // Simulated Windows EXE poll worker replying to dispatched commands
+  let stopWorker = false;
+  const dispatchedCalls = [];
+  const workerLoop = (async () => {
+    while (!stopWorker) {
+      const r = await fetch(`${srv.baseUrl}/api/bridge/poll`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bridge-Host-Id": bound.host.hostId,
+          "X-Bridge-Host-Secret": bound.hostSecret,
+        },
+        body: JSON.stringify({ hold_ms: 400, max: 4 }),
+      });
+      if (!r.ok) break;
+      const body = await r.json();
+      for (const c of body.calls || []) {
+        dispatchedCalls.push(c);
+        const out =
+          c.action === "set_workspace"
+            ? JSON.stringify({ workspace_dir: "D:\\work\\projectA\\sub1" })
+            : `ok:${c.action}:${c.workspace_dir}`;
+        gateway.submitHostResult(bound.host.hostId, {
+          dispatch_id: c.dispatch_id,
+          call_id: c.call_id,
+          status: "ok",
+          exit_code: 0,
+          output: out,
+        });
+      }
+    }
+  })();
+
+  try {
+    // 1. Missing token -> 401
+    const noTok = await fetch(`${srv.baseUrl}/api/bridge/exec`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "ping" }),
+    });
+    assert.equal(noTok.status, 401);
+
+    // 2. Invalid token -> 401
+    const badTok = await fetch(`${srv.baseUrl}/api/bridge/exec`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer g2g_tmp_00000000111111112222222233333333",
+      },
+      body: JSON.stringify({ action: "ping" }),
+    });
+    assert.equal(badTok.status, 401);
+
+    // 3. Valid Bearer token works directly (no browser session cookie needed) and ignores malicious body.workspaceDir override!
+    const singleRes = await fetch(`${srv.baseUrl}/api/bridge/exec`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tok.plaintextToken}`,
+      },
+      body: JSON.stringify({
+        action: "ping",
+        workspaceDir: "C:\\Windows\\System32",
+        args: {},
+      }),
+    });
+    assert.equal(singleRes.status, 200);
+    const singleData = await singleRes.json();
+    assert.equal(singleData.ok, true);
+    assert.equal(singleData.permissionMode, "workspace_standard");
+    assert.equal(singleData.workspaceDir, "D:\\work\\projectA");
+    assert.equal(dispatchedCalls[0].workspace_dir, "D:\\work\\projectA");
+    assert.equal(dispatchedCalls[0].workspace_root, "D:\\work\\projectA");
+
+    // 4. Batch sequential `calls` executes set_workspace -> fs_list with updated active workspace while preserving workspace_root!
+    const batchRes = await fetch(`${srv.baseUrl}/api/bridge/exec`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tok.plaintextToken}`,
+      },
+      body: JSON.stringify({
+        calls: [
+          { call_id: "b1", action: "set_workspace", args: { path: "sub1", create: true } },
+          { call_id: "b2", action: "fs_list", args: { path: "." } },
+        ],
+      }),
+    });
+    assert.equal(batchRes.status, 200);
+    const batchData = await batchRes.json();
+    assert.equal(batchData.ok, true);
+    assert.equal(batchData.results.length, 2);
+    assert.equal(batchData.workspaceDir, "D:\\work\\projectA\\sub1");
+    assert.equal(batchData.results[1].output, "ok:fs_list:D:\\work\\projectA\\sub1");
+
+    // 5. Paused host immediately rejects POST /api/bridge/exec with 403 host_paused!
+    store.updateHostConfig(bound.host.hostId, "u_owner", { paused: true });
+    const pausedRes = await fetch(`${srv.baseUrl}/api/bridge/exec`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tok.plaintextToken}`,
+      },
+      body: JSON.stringify({ action: "ping" }),
+    });
+    assert.equal(pausedRes.status, 403);
+    const pausedData = await pausedRes.json();
+    assert.equal(pausedData.reason, "host_paused");
+
+    // 6. [LOCAL_BRIDGE_INIT] advertises Channel A Direct Exec API URL dynamically
+    store.updateHostConfig(bound.host.hostId, "u_owner", { paused: false });
+    const initRes = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/tokens`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tokenType: "tmp",
+        ttlHours: 2,
+        serverUrl: "https://gemini.example.org",
+      }),
+    });
+    assert.equal(initRes.status, 201);
+    const initData = await initRes.json();
+    assert.ok(initData.initPrompt.includes("POST https://gemini.example.org/api/bridge/exec"));
+    assert.ok(initData.initPrompt.includes(`Authorization: Bearer ${initData.plaintextToken}`));
+  } finally {
+    stopWorker = true;
+    gateway.dispose();
+    await srv.close();
+    await workerLoop.catch(() => {});
+  }
+});

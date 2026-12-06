@@ -1441,6 +1441,64 @@ export function createAdminConsole({
     }
   }
 
+  async function deleteSlot(slotId) {
+    if (destroyed || !assertAdminOrRevoke()) {
+      return { confirmed: false, ok: false };
+    }
+    const id = String(slotId ?? "").trim();
+    if (!id || busySlotIds.has(id)) {
+      return { confirmed: false, ok: false };
+    }
+
+    const targetSlot = slots.find((s) => s.id === id);
+    const slotLabel = targetSlot?.name ? `「${targetSlot.name}」` : `(${id})`;
+    const confirmFn =
+      typeof overlays?.confirmAction === "function"
+        ? () =>
+            overlays.confirmAction({
+              title: "删除账号槽位",
+              message: `确认删除账号槽位 ${slotLabel}？删除后将停止对应浏览器并清除登录态，已绑定用户将自动解绑。`,
+              confirmText: UI_COPY.confirmToast.confirm,
+              cancelText: UI_COPY.confirmToast.cancel,
+              danger: true,
+            })
+        : () => overlays.confirmHighRiskAction("resetSlotLogin");
+
+    const confirmed = Boolean(await confirmFn());
+    if (!confirmed) {
+      overlays?.toast?.(UI_COPY.confirmToast.actionCancelled, { type: "info", durationMs: 2000 });
+      return { confirmed: false, ok: false };
+    }
+
+    busySlotIds.add(id);
+    render();
+    notifyStateChange();
+
+    try {
+      const res = await api.deleteAdminSlot(id);
+      if (destroyed || !isCurrentUserAdmin()) return { confirmed: true, ok: false };
+      slots = slots.filter((s) => s.id !== id);
+      if (res && res.diskCleaned === false) {
+        overlays?.toast?.("账号槽位已删除（磁盘目录暂被占用，已加入后台清理队列）", {
+          type: "info",
+          durationMs: 3600,
+        });
+      } else {
+        overlays?.toast?.("账号槽位已删除", { type: "info" });
+      }
+      await Promise.all([loadSlots(), loadOverview(), loadUsers()]);
+      return { confirmed: true, ok: true, result: res };
+    } catch (err) {
+      const errState = formatErrorState(err, "mutation");
+      overlays?.toast?.(errState?.userMessage || "删除账号槽位失败", { type: "error" });
+      return { confirmed: true, ok: false, error: errState };
+    } finally {
+      busySlotIds.delete(id);
+      render();
+      notifyStateChange();
+    }
+  }
+
   function closeUserModal() {
     if (activeUserModalEl) {
       const pwInput = activeUserModalEl.querySelector?.("input[name='password']");
@@ -3067,7 +3125,7 @@ export function createAdminConsole({
       actions.appendChild(editBtn);
 
       const resetBtn = createEl("button", {
-        className: "gem-admin-btn is-danger is-sm",
+        className: "gem-admin-btn is-secondary is-sm",
         attrs: { type: "button", "data-admin-slot-reset": slot.id, disabled: isBusy },
       });
       resetBtn.appendChild(createIconSpan("redo"));
@@ -3076,6 +3134,17 @@ export function createAdminConsole({
         void resetSlotLogin(slot.id);
       });
       actions.appendChild(resetBtn);
+
+      const deleteBtn = createEl("button", {
+        className: "gem-admin-btn is-danger is-sm",
+        attrs: { type: "button", "data-admin-slot-delete": slot.id, disabled: isBusy },
+      });
+      deleteBtn.appendChild(createIconSpan("trash"));
+      deleteBtn.appendChild(createEl("span", { text: "删除槽位" }));
+      deleteBtn.addEventListener("click", () => {
+        void deleteSlot(slot.id);
+      });
+      actions.appendChild(deleteBtn);
 
       card.appendChild(actions);
       grid.appendChild(card);
@@ -3983,14 +4052,35 @@ export function createAdminConsole({
     return panel;
   }
 
-  function render() {
-    if (!mountContainer || !doc || typeof doc.createElement !== "function") return;
-    clearNode(mountContainer);
+  let shellEl = null;
+  let shellNodeType = "";
+  let bodyEl = null;
+  const tabButtonsMap = new Map();
+  let lastRenderedTab = null;
 
-    if (!authorized || !isCurrentUserAdmin()) {
-      mountContainer.appendChild(renderForbiddenView());
-      return;
+  function resetPersistentShell() {
+    shellEl = null;
+    shellNodeType = "";
+    bodyEl = null;
+    tabButtonsMap.clear();
+    lastRenderedTab = null;
+  }
+
+  function isShellAttached() {
+    if (!shellEl || !mountContainer) return false;
+    if (typeof mountContainer.contains === "function") {
+      return mountContainer.contains(shellEl);
     }
+    const ch = mountContainer.children || mountContainer.childNodes || [];
+    for (let i = 0; i < ch.length; i += 1) {
+      if (ch[i] === shellEl) return true;
+    }
+    return false;
+  }
+
+  function buildPersistentShell() {
+    clearNode(mountContainer);
+    tabButtonsMap.clear();
 
     const shell = createEl("div", {
       className: `gem-admin-shell ${currentNodeType === "slave" ? "is-slave-mode" : ""}`,
@@ -4077,24 +4167,70 @@ export function createAdminConsole({
       tabBtn.addEventListener("click", () => {
         void setTab(tabKey);
       });
+      tabButtonsMap.set(tabKey, tabBtn);
       tabsNav.appendChild(tabBtn);
     }
     shell.appendChild(tabsNav);
 
     const body = createEl("div", { className: "gem-admin-body" });
-    if (activeTab === "overview") {
-      body.appendChild(renderOverviewTab());
-    } else if (activeTab === "slots") {
-      body.appendChild(renderSlotsTab());
-    } else if (activeTab === "cluster") {
-      body.appendChild(renderClusterTab());
-    } else if (activeTab === "users") {
-      body.appendChild(renderUsersTab());
-    } else if (activeTab === "relay") {
-      body.appendChild(renderRelayTab());
-    }
     shell.appendChild(body);
     mountContainer.appendChild(shell);
+
+    shellEl = shell;
+    shellNodeType = currentNodeType;
+    bodyEl = body;
+  }
+
+  function render() {
+    if (!mountContainer || !doc || typeof doc.createElement !== "function") return;
+
+    if (!authorized || !isCurrentUserAdmin()) {
+      resetPersistentShell();
+      clearNode(mountContainer);
+      mountContainer.appendChild(renderForbiddenView());
+      return;
+    }
+
+    const prevScrollTop = typeof mountContainer.scrollTop === "number" ? mountContainer.scrollTop : 0;
+    const needRebuildShell = !isShellAttached() || shellNodeType !== currentNodeType;
+    if (needRebuildShell) {
+      buildPersistentShell();
+    }
+
+    // Update tab active states in place without recreating header or tab bar (eliminates full-screen flicker!)
+    for (const [tabKey, btn] of tabButtonsMap.entries()) {
+      const isActive = tabKey === activeTab;
+      btn.className = `gem-admin-tab ${isActive ? "is-active" : ""}`;
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    }
+
+    const tabChanged = lastRenderedTab !== null && lastRenderedTab !== activeTab;
+    let panel = null;
+    if (activeTab === "overview") {
+      panel = renderOverviewTab();
+    } else if (activeTab === "slots") {
+      panel = renderSlotsTab();
+    } else if (activeTab === "cluster") {
+      panel = renderClusterTab();
+    } else if (activeTab === "users") {
+      panel = renderUsersTab();
+    } else if (activeTab === "relay") {
+      panel = renderRelayTab();
+    }
+
+    if (bodyEl) {
+      clearNode(bodyEl);
+      if (panel) {
+        if (tabChanged) {
+          panel.className = `${panel.className || "gem-admin-panel"} gem-tab-enter`.trim();
+        }
+        bodyEl.appendChild(panel);
+      }
+    }
+    lastRenderedTab = activeTab;
+    if (typeof mountContainer.scrollTop === "number" && !tabChanged) {
+      mountContainer.scrollTop = prevScrollTop;
+    }
   }
 
   async function mount(containerEl = null) {
@@ -4163,6 +4299,7 @@ export function createAdminConsole({
       unsubscribeStore = null;
     }
     clearAllInMemoryAdminData();
+    resetPersistentShell();
     if (mountContainer) {
       clearNode(mountContainer);
     }
@@ -4188,6 +4325,7 @@ export function createAdminConsole({
     startRemoteLogin,
     stopRemoteLogin,
     resetSlotLogin,
+    deleteSlot,
     openUserModal,
     closeUserModal,
     submitUserForm,

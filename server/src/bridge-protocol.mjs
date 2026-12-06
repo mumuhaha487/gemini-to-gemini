@@ -469,16 +469,57 @@ export function renderLocalBridgeInitPrompt({
 
   const cleanServerUrl = String(serverUrl || "").trim().replace(/\/+$/, "");
   const cleanPublicIp = String(publicIp || "").trim();
+  const directExecV1Url = cleanServerUrl ? `${cleanServerUrl}/api/bridge/v1/exec` : "";
+  const directExecLegacyUrl = cleanServerUrl ? `${cleanServerUrl}/api/bridge/exec` : "";
+  const fileStreamUrl = cleanServerUrl ? `${cleanServerUrl}/api/bridge/v1/file` : "";
+  const uploadStreamUrl = cleanServerUrl ? `${cleanServerUrl}/api/bridge/v1/upload` : "";
+  const bridgeConsoleUrl = cleanServerUrl
+    ? `${cleanServerUrl}/bridge-console?token=${encodeURIComponent(bridgeToken)}`
+    : "";
   const endpointLines = [
     ...(cleanServerUrl ? [`- Public Server (公网地址): ${cleanServerUrl}`] : []),
     ...(cleanPublicIp ? [`- Public IP (公网 IP): ${cleanPublicIp}`] : []),
     ...(cleanServerUrl ? [`- Bridge Gateway: ${cleanServerUrl}/api/bridge`] : []),
+    ...(directExecV1Url ? [`- Direct Exec API (优先级 1 · HTTP 直连): POST ${directExecV1Url}（兼容别名: POST ${directExecLegacyUrl}）`] : []),
+    ...(bridgeConsoleUrl ? [`- Web Console (优先级 2 · 内置浏览器中转台): ${bridgeConsoleUrl}`] : []),
+    ...(fileStreamUrl ? [`- File / Image Stream API (零服务端落盘透传): GET ${fileStreamUrl}?token=${bridgeToken}&path=<路径>&inline=1 | POST ${uploadStreamUrl}?token=${bridgeToken}&dir=<目录>&filename=<文件名>`] : []),
   ].join("\n");
 
-  return `[LOCAL_BRIDGE_INIT]
-你现在已通过本地桥接通道连接到用户的 Windows 电脑，可以直接协助读写授权工作目录内的文件、运行 PowerShell/CMD 命令、切换工作目录或打开本机程序。
+  const priorityStrategySection = cleanServerUrl
+    ? `
+### 二、三级通道优先切换策略（按当前云端环境能力自动择优）
+1. **优先级 1 — 直接 HTTP 请求（最快，适合有 \`curl\` / \`python3\` 外联能力的 Task 环境）**：
+   优先调用 \`POST ${directExecV1Url}\`（同时兼容 \`POST ${directExecLegacyUrl}\`）持续执行命令、读写文件与批量顺序调用（单次最多 10 步，持久维护 \`cwd\`）：
+\`\`\`bash
+curl -sS -X POST "${directExecV1Url}" \\
+  -H "Authorization: Bearer ${bridgeToken}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"action":"ping","args":{}}'
+\`\`\`
+   - 执行 PowerShell/CMD：\`{"action":"shell_exec","args":{"command":"...","shell":"powershell"}}\`（或简写 \`{"command":"...","shell":"cmd"}\`）
+   - 流式下载 / 图片直览：\`GET ${fileStreamUrl}?token=${bridgeToken}&path=<路径>&inline=1\`
+   - 流式上传到本机：\`POST ${uploadStreamUrl}?token=${bridgeToken}&dir=<目录>&filename=<文件名>\`（支持原始二进制流、\`multipart/form-data\` 或 JSON 文本写入，均经公网零落盘透传）
 
-> **说明（兼容 Chat 与 Task 模式）**：用户的本地 Windows 文件位于本机，不在云端浏览器中。请直接按下方格式输出 \`<local_bridge_call>\` 文本调用块，网关会自动执行并回传 \`[LOCAL_BRIDGE_RESULT]\`。
+2. **优先级 2 — 内置浏览器打开网页中转台（适合支持网页浏览的 Task / 人工跨端远程管理）**：
+   直接打开网页控制台：
+   \`${bridgeConsoleUrl}\`
+   页面会自动鉴权并实时展示主机在线状态、权限档位与当前 \`cwd\`；可在网页中转台连续切换 **PowerShell / CMD**（持久 \`cwd\`）、浏览目录、点击图片触发内联高清渲染（\`#image-preview\`，支持直接视觉读取与复制 Base64 / 下载原图），以及流式上传/下载任意本机文件。
+   - 稳定语义化 DOM ID（便于内置浏览器零失误操控）：\`#shell-select\`、\`#cmd-input\`、\`#run-btn\`、\`#terminal-output\`、\`#exec-state\`、\`#image-preview\`。
+
+3. **优先级 3 — 云端完全禁止访问外部域名时的兜底协议（代理服务端后台静默循环）**：
+   若云端环境完全禁止访问外部域名或无浏览器外联能力，请自动降级为下方 \`<local_bridge_call>\` 协议块，由代理服务端后台多步静默循环接管执行并回传 \`[LOCAL_BRIDGE_RESULT]\`。
+`
+    : `
+### 二、三级通道优先切换策略
+1. 若环境支持直接发 HTTP 请求，优先调用 \`POST https://<PUBLIC_HOST>/api/bridge/v1/exec\`。
+2. 若环境支持内置浏览器访问网页，直接打开 \`https://<PUBLIC_HOST>/bridge-console?token=${bridgeToken}\`，在网页中转台连续执行 PowerShell/CMD、查看图片与收发文件。
+3. 若云端完全禁止访问外部域名，自动降级输出下方 \`<local_bridge_call>\` 协议块，由代理服务端后台多步静默循环接管执行。
+`;
+
+  return `[LOCAL_BRIDGE_INIT]
+你现在已通过本地桥接通道连接到用户的 Windows 电脑，可以直接协助读写授权工作目录内的文件、运行 PowerShell/CMD 命令、查看本机图片、流式收发文件或打开本机程序。
+
+> **说明（三级通道自动择优）**：用户的本地 Windows 文件位于本机，不在云端沙箱中。请按「1. HTTP 直连 \`/api/bridge/v1/exec\` → 2. 内置浏览器打开 \`/bridge-console?token=...\` → 3. 兜底输出 \`<local_bridge_call>\`」三级优先级自动切换，全程受服务端与本机 EXE 双端权限与工作目录沙箱硬校验。
 
 ### 一、当前环境与连接上下文
 ${endpointLines ? `${endpointLines}\n` : ""}- Device: ${deviceName}
@@ -487,13 +528,13 @@ ${endpointLines ? `${endpointLines}\n` : ""}- Device: ${deviceName}
 - Bridge Token: ${bridgeToken}
 - Token Type: ${tokenTypeLabel}
 - Token Expires At: ${expiresLabel}
-- Transport: ${transportMode}（http_poll / sse / wss）
-- OS & Shell: ${osVersion} / PowerShell (UTF-8)
+- Transport: ${transportMode}（http_poll）
+- OS & Shell: ${osVersion} / PowerShell (UTF-8) & CMD (chcp 65001)
 - 授权工作目录: ${workspaceDir || "（未限定 / 按权限档位执行）"}
 - 权限级别: ${permDesc}
-
-### 二、指令调用协议（严格遵守）
-每当需要操作本机时，请**用 Markdown 代码块（\`\`\`xml）包裹并只输出一个**闭合的调用块，然后**立即停止输出**，等待系统自动回传 \`[LOCAL_BRIDGE_RESULT]\`：
+${priorityStrategySection}
+### 三、兜底文本调用协议（优先级 3 · \`<local_bridge_call>\`）
+当无法直接访问公网 HTTP 或网页中转台时，每当需要操作本机，请**用 Markdown 代码块（\`\`\`xml）包裹并只输出一个**闭合的调用块，然后**立即停止输出**，等待系统自动回传 \`[LOCAL_BRIDGE_RESULT]\`：
 
 \`\`\`xml
 <local_bridge_call>
@@ -501,7 +542,7 @@ ${endpointLines ? `${endpointLines}\n` : ""}- Device: ${deviceName}
   "call_id": "step_001",
   "session": "${bridgeSessionId}",
   "token": "${bridgeToken}",
-  "action": "ping | set_workspace | fs_list | fs_read | fs_write | shell_exec | open_app",
+  "action": "ping | set_workspace | fs_list | fs_list_detail | fs_read | fs_write | shell_exec | open_app",
   "args": {}
 }
 </local_bridge_call>
@@ -511,21 +552,22 @@ ${endpointLines ? `${endpointLines}\n` : ""}- Device: ${deviceName}
 - \`ping\`: \`{}\` — 检测本机连通性并返回系统信息与当前工作目录
 - \`set_workspace\`: \`{"path": "子目录或目录路径", "create": true}\` — 切换当前会话工作目录（标准工作区模式下仅允许在授权工作目录及其子目录内切换/创建，全权限模式支持任意目录）
 - \`fs_list\`: \`{"path": "相对或绝对路径", "depth": 2}\` — 列出目录结构（查看当前工作目录传 \`"."\`）
+- \`fs_list_detail\`: \`{"path": "相对或绝对路径"}\` — 返回包含名称、大小、修改时间的结构化目录 JSON
 - \`fs_read\`: \`{"path": "文件路径", "start_line": 1, "max_lines": 200}\` — 分段读取文本文件
 - \`fs_write\`: \`{"path": "文件路径", "content": "完整内容", "mode": "overwrite | append"}\` — 写入或追加文件（一般文件只在当前工作目录内创建与修改；写入长代码时可省略 \`content\`，改为紧接 JSON 后附 \`<file_content>原始代码</file_content>\` 免转义）
-- \`shell_exec\`: \`{"command": "PowerShell 命令", "shell": "powershell | cmd", "cwd": "可选工作目录", "timeout_sec": 60}\` — 执行终端命令（编译可设 \`timeout_sec\` 最大 300）
+- \`shell_exec\`: \`{"command": "PowerShell 或 CMD 命令", "shell": "powershell | cmd", "cwd": "可选工作目录", "timeout_sec": 60}\` — 执行终端命令（支持持久 \`cwd\`，编译可设 \`timeout_sec\` 最大 300）
 - \`open_app\`: \`{"target": "程序路径、文件绝对路径或网址"}\` — 在用户桌面打开指定目标
 
-### 三、硬性执行与安全规范
-1. **严禁编造结果**：未收到 \`[LOCAL_BRIDGE_RESULT]\` 前，绝不猜测或假装命令已执行成功。
-2. **工作目录约束**：一般新建或修改文件均应在当前授权工作目录内完成（可用 \`set_workspace\` 切换至工作区子目录），不要向工作目录外部随意创建文件。
-3. **持续使用协议**：本会话后续各轮中涉及本机文件修改、编译、运行或核验时，请继续使用 \`<local_bridge_call>\` 实操落盘。
+### 四、硬性执行与安全规范
+1. **严禁编造结果**：未收到真实返回前，绝不猜测或假装命令已执行成功。
+2. **双端权限与工作目录约束**：服务端与本机 EXE 双端强校验权限档位与工作目录沙箱（\`read_only\` 拒绝命令与写入；\`workspace_standard\` 拦截 \`../\` 越权；\`full_unrestricted\` 开放全盘）。
+3. **持续使用协议**：本会话后续各轮中涉及本机文件修改、编译、运行、看图或核验时，请继续通过上述三级通道实操落盘。
 4. **Windows 路径规范**：JSON 中的 Windows 路径请优先使用双反斜杠（如 \`D:\\\\work\\\\demo.txt\`）或正斜杠（如 \`D:/work/demo.txt\`）。
-5. **单步推进**：每次回复最多输出一个 \`<local_bridge_call>\`，拿到真实返回后再决定下一步。
+5. **单步推进（仅通道 3）**：使用 \`<local_bridge_call>\` 时每次回复最多输出一个调用块，拿到真实返回后再决定下一步。
 6. **失败熔断**：同一动作连续失败 2 次立即停止重试，向用户说明具体报错并等待进一步指示。
 
-### 四、立即握手
-收到本消息后，请立刻输出一次 \`ping\` 调用块验证连接；收到回传结果后，用简短中文回复“已连接到本机 ${deviceName}”并汇报当前权限档位（\`${permissionMode}\`）与工作目录。`;
+### 五、立即握手
+收到本消息后，请按当前环境支持的最高优先级通道立刻验证连接（HTTP \`ping\` / 打开 \`/bridge-console\` / 输出 \`ping\` 调用块）；拿到真实返回后，用简短中文回复“已连接到本机 ${deviceName}”并汇报当前权限档位（\`${permissionMode}\`）与工作目录。`;
 }
 
 export function renderLocalBridgeResultMessage({

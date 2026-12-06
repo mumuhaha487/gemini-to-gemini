@@ -1158,6 +1158,92 @@ export function createWorkspaceRouter({
     next(err);
   });
 
+  // ================= PER-USER REAL-TIME MULTI-DEVICE SYNC BUS (SSE) =================
+  const userEventClients = new Map();
+
+  function emitUserWorkspaceEvent(userId, payload = {}) {
+    const uid = String(userId || "").trim();
+    if (!uid) return;
+    const set = userEventClients.get(uid);
+    if (!set || set.size === 0) return;
+    const frame = `event: workspace_sync\ndata: ${JSON.stringify({ ts: Date.now(), ...payload })}\n\n`;
+    for (const client of Array.from(set)) {
+      try {
+        if (!client.res.writableEnded && !client.res.destroyed) {
+          client.res.write(frame);
+        } else {
+          client.close();
+        }
+      } catch {
+        client.close();
+      }
+    }
+  }
+
+  geminiSubRouter.get("/events", (req, res) => {
+    try {
+      const { userId } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
+      const uid = String(userId || "").trim();
+      if (!uid) {
+        sendWorkspaceError(req, res, createSlotError(401, "UNAUTHORIZED", "请先登录"));
+        return;
+      }
+      res.status(200);
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders?.();
+      res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
+
+      let closed = false;
+      let timer = null;
+      const client = {
+        res,
+        close() {
+          if (closed) return;
+          closed = true;
+          if (timer) {
+            clearInterval(timer);
+            timer = null;
+          }
+          const set = userEventClients.get(uid);
+          if (set) {
+            set.delete(client);
+            if (set.size === 0) userEventClients.delete(uid);
+          }
+          try {
+            if (!res.writableEnded) res.end();
+          } catch {}
+        },
+      };
+
+      if (!userEventClients.has(uid)) {
+        userEventClients.set(uid, new Set());
+      }
+      userEventClients.get(uid).add(client);
+
+      timer = setInterval(() => {
+        if (closed || res.writableEnded || res.destroyed) {
+          client.close();
+          return;
+        }
+        try {
+          res.write(": ping\n\n");
+        } catch {
+          client.close();
+        }
+      }, 20_000);
+      timer.unref?.();
+
+      req.on("close", () => client.close());
+      res.on("close", () => client.close());
+      res.on("error", () => client.close());
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
   // ================= STATUS & MODELS =================
 
   geminiSubRouter.get("/status", async (req, res) => {
@@ -1824,7 +1910,7 @@ export function createWorkspaceRouter({
   geminiSubRouter.patch("/conversations/:cid", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { slotId, cid, runtime, logicalConv } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const { userId, slotId, cid, runtime, logicalConv } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       const title = String(req.body?.title ?? "");
       const upstreamCid = logicalConv?.upstreamConvId || cid;
       let result = { cid, title };
@@ -1838,6 +1924,7 @@ export function createWorkspaceRouter({
       invalidateSlotListSwr(slotId);
       slotPool?.localTextCache?.updateTitle?.(slotId, upstreamCid, result?.title || title);
       migrationManager?.updateLogicalConversationMeta(cid, { title: result?.title || title });
+      emitUserWorkspaceEvent(userId, { reason: "conversation_renamed", cid });
       res.json({
         ok: true,
         ...result,
@@ -1853,7 +1940,7 @@ export function createWorkspaceRouter({
   geminiSubRouter.post("/conversations/:cid/pin", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { slotId, cid, runtime, logicalConv } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const { userId, slotId, cid, runtime, logicalConv } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       const pinned = Boolean(req.body?.pinned);
       const upstreamCid = logicalConv?.upstreamConvId || cid;
       let result = { cid, pinned };
@@ -1867,6 +1954,7 @@ export function createWorkspaceRouter({
       invalidateSlotListSwr(slotId);
       slotPool?.localTextCache?.updatePinned?.(slotId, upstreamCid, pinned);
       migrationManager?.updateLogicalConversationMeta(cid, { pinned });
+      emitUserWorkspaceEvent(userId, { reason: "conversation_pinned", cid });
       res.json({
         ok: true,
         ...result,
@@ -1897,6 +1985,7 @@ export function createWorkspaceRouter({
         slotPool.clearConversationOwner(upstreamCid, slotId);
       }
       migrationManager?.deleteLogicalConversation(cid, userId, { isAdmin: isAdminUser(req.user) });
+      emitUserWorkspaceEvent(userId, { reason: "conversation_deleted", cid });
       res.json({
         ok: true,
         ...result,
@@ -2049,6 +2138,14 @@ export function createWorkspaceRouter({
     };
     streamJobs.set(requestId, job);
     ctx.runtime?.registerAbort?.(requestId, jobController);
+    if (!job.isTemporary) {
+      emitUserWorkspaceEvent(ctx.userId, {
+        reason: "job_started",
+        cid: job.cid || `__pending__${requestId}`,
+        requestId,
+        active: true,
+      });
+    }
 
     let lastNotifiedCid = job.cid;
     const broadcastEvent = (eventName, data = {}) => {
@@ -2082,6 +2179,12 @@ export function createWorkspaceRouter({
                 model: body.model || "",
               });
             }
+            emitUserWorkspaceEvent(ctx.userId, {
+              reason: "conversation_created",
+              cid: nextCid,
+              requestId,
+              active: true,
+            });
           }
         }
       }
@@ -2470,6 +2573,14 @@ export function createWorkspaceRouter({
     } finally {
       job.done = true;
       job.doneAt = Date.now();
+      if (!job.isTemporary) {
+        emitUserWorkspaceEvent(ctx.userId, {
+          reason: "job_done",
+          cid: job.cid || "",
+          requestId,
+          active: false,
+        });
+      }
       if (job.orphanTimer) {
         clearTimeout(job.orphanTimer);
         job.orphanTimer = null;
@@ -3166,6 +3277,14 @@ export function createWorkspaceRouter({
     };
     streamJobs.set(requestId, job);
     ctx.runtime?.registerAbort?.(requestId, jobController);
+    if (!job.isTemporary) {
+      emitUserWorkspaceEvent(ctx.userId, {
+        reason: "job_started",
+        cid: job.cid || `__pending__${requestId}`,
+        requestId,
+        active: true,
+      });
+    }
 
     const upstreamCid = resolveUpstreamCid(ctx);
     const pinLocalCid = hasMigratedAlias(ctx) ? normalizeCid(ctx.cid) : "";
@@ -3273,6 +3392,14 @@ export function createWorkspaceRouter({
     } finally {
       job.done = true;
       job.doneAt = Date.now();
+      if (!job.isTemporary) {
+        emitUserWorkspaceEvent(ctx.userId, {
+          reason: "job_done",
+          cid: job.cid || "",
+          requestId,
+          active: false,
+        });
+      }
       if (job.orphanTimer) {
         clearTimeout(job.orphanTimer);
         job.orphanTimer = null;
@@ -3564,6 +3691,14 @@ export function createWorkspaceRouter({
     };
     streamJobs.set(requestId, job);
     ctx.runtime?.registerAbort?.(requestId, jobController);
+    if (!job.isTemporary) {
+      emitUserWorkspaceEvent(ctx.userId, {
+        reason: "job_started",
+        cid: job.cid || `__pending__${requestId}`,
+        requestId,
+        active: true,
+      });
+    }
 
     let lastNotifiedCid = job.cid;
     const broadcastEvent = (eventName, data = {}) => {
@@ -3730,6 +3865,14 @@ export function createWorkspaceRouter({
     } finally {
       job.done = true;
       job.doneAt = Date.now();
+      if (!job.isTemporary) {
+        emitUserWorkspaceEvent(ctx.userId, {
+          reason: "job_done",
+          cid: job.cid || "",
+          requestId,
+          active: false,
+        });
+      }
       if (job.orphanTimer) {
         clearTimeout(job.orphanTimer);
         job.orphanTimer = null;

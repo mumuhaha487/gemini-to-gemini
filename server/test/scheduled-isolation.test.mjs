@@ -29,7 +29,11 @@ function startHttpServer(app) {
       resolve({
         server,
         baseUrl: `http://127.0.0.1:${addr.port}`,
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () =>
+          new Promise((r) => {
+            server.closeAllConnections?.();
+            server.close(() => r());
+          }),
       });
     });
   });
@@ -349,6 +353,7 @@ test("Workspace /api/gemini/scheduled routes enforce HTTP 403 cross-user isolati
           },
         ],
       }),
+      renameConversation: async (_r, opts) => ({ ok: true, cid: opts.cid, title: opts.title }),
     },
     workspaceFeaturesMod: {
       listScheduledTasks: async () => {
@@ -470,6 +475,72 @@ test("Workspace /api/gemini/scheduled routes enforce HTTP 403 cross-user isolati
     const delA = await fetch(`${srv.baseUrl}/api/gemini/scheduled/uuid-user-a-1`, { method: "DELETE", headers: hdrA });
     assert.equal(delA.status, 200);
     assert.equal(pool.getScheduledTaskOwner("uuid-user-a-1", "slot-shared"), null);
+
+    // 9. Cross-device SSE sync (/api/gemini/events): Alice's second device receives workspace_sync immediately on mutation, Bob receives ZERO cross-user events!
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const eventsA = [];
+    const eventsB = [];
+    const pumpSse = async (url, headers, signal, out) => {
+      const resp = await fetch(url, { headers, signal });
+      assert.equal(resp.status, 200);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const f of frames) {
+            const evMatch = f.match(/^event:\s*(.+)$/m);
+            const dataMatch = f.match(/^data:\s*(.+)$/m);
+            if (evMatch && dataMatch) {
+              try {
+                out.push({ event: evMatch[1].trim(), data: JSON.parse(dataMatch[1].trim()) });
+              } catch {}
+            }
+          }
+        }
+      } catch {}
+    };
+    const sseTaskA = pumpSse(`${srv.baseUrl}/api/gemini/events`, { "x-test-token": "tok-a" }, acA.signal, eventsA);
+    const sseTaskB = pumpSse(`${srv.baseUrl}/api/gemini/events`, { "x-test-token": "tok-b" }, acB.signal, eventsB);
+
+    const waitUntil = async (fn, ms = 1500) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (fn()) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return fn();
+    };
+    assert.equal(await waitUntil(() => eventsA.some((e) => e.event === "connected") && eventsB.some((e) => e.event === "connected")), true);
+
+    const renameRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/run_cid_a1`, {
+      method: "PATCH",
+      headers: hdrA,
+      body: JSON.stringify({ title: "跨端实时同步标题" }),
+    });
+    assert.equal(renameRes.status, 200);
+
+    assert.equal(
+      await waitUntil(() => eventsA.some((e) => e.event === "workspace_sync" && e.data?.reason === "conversation_renamed" && e.data?.cid === "run_cid_a1")),
+      true,
+      `Alice SSE must receive conversation_renamed event, got: ${JSON.stringify(eventsA)}`
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      eventsB.some((e) => e.event === "workspace_sync"),
+      false,
+      `Bob SSE must NEVER receive Alice workspace_sync events, got: ${JSON.stringify(eventsB)}`
+    );
+
+    acA.abort();
+    acB.abort();
+    await Promise.allSettled([sseTaskA, sseTaskB]);
   } finally {
     await srv.close();
     await pool.shutdownAll();

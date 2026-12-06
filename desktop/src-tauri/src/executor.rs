@@ -1,5 +1,4 @@
 use crate::config::{sanitize_workspace_dir, PermissionMode};
-use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -18,7 +17,7 @@ pub const DEFAULT_SHELL_TIMEOUT_SEC: u64 = 60;
 pub const MAX_SHELL_TIMEOUT_SEC: u64 = 300;
 pub const IDEMPOTENCY_CACHE_CAPACITY: usize = 100;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BridgeExecutionResult {
     pub call_id: String,
     pub status: String, // ok | error | timeout | denied
@@ -29,6 +28,8 @@ pub struct BridgeExecutionResult {
     pub stderr: String,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// 100-entry FIFO/LRU `call_id` idempotency cache ensuring duplicate polls/retries NEVER execute twice.
@@ -169,7 +170,7 @@ fn path_starts_with_ci(child: &Path, base: &Path) -> bool {
     !b_comps.is_empty() && c_comps.len() >= b_comps.len() && c_comps[..b_comps.len()] == b_comps[..]
 }
 
-fn resolve_target_path(
+pub fn resolve_target_path(
     raw_path: &str,
     workspace_dir: &str,
     sandbox_root: &str,
@@ -209,6 +210,53 @@ fn resolve_target_path(
         ));
     }
     Ok(target_canon)
+}
+
+pub fn guess_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "ini" | "cfg" | "env" => "text/plain; charset=utf-8",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
+        "ts" | "tsx" | "jsx" | "rs" | "py" | "go" | "java" | "c" | "cpp" | "h" | "hpp" | "ps1" | "bat" | "cmd" | "sh" | "yaml" | "yml" | "toml" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn sanitize_upload_filename(raw_name: &str) -> Result<String, String> {
+    let trimmed = raw_name.trim().replace('\0', "");
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+    {
+        return Err("非法文件名（禁止包含路径分隔符或相对目录跳转）".to_string());
+    }
+    Ok(trimmed)
 }
 
 fn read_text_file_bounded(path: &Path, start_line: usize, max_lines: usize) -> Result<(String, bool), String> {
@@ -256,12 +304,55 @@ fn read_text_file_bounded(path: &Path, start_line: usize, max_lines: usize) -> R
     Ok((out_t, trunc_out || hit_scan_cap))
 }
 
-fn encode_powershell_utf16le_base64(script: &str) -> String {
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for u in script.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
+/// Strips PowerShell `#< CLIXML ... <Objs ...>...</Objs>` noise if any nested child command emits CLIXML on stderr,
+/// while preserving any plain-text stderr lines and extracting `<S S="Error">...</S>` error text cleanly.
+fn clean_powershell_clixml(raw: &str) -> String {
+    if !raw.contains("#< CLIXML") && !raw.contains("<Objs ") {
+        return raw.to_string();
     }
-    BASE64_STD.encode(bytes)
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut rest = raw;
+    while let Some(idx) = rest.find("#< CLIXML") {
+        let before = rest[..idx].trim();
+        if !before.is_empty() {
+            kept_lines.push(before.to_string());
+        }
+        let after_marker = &rest[idx + "#< CLIXML".len()..];
+        if let Some(end_idx) = after_marker.find("</Objs>") {
+            let xml_block = &after_marker[..end_idx + "</Objs>".len()];
+            // Extract genuine Error stream entries if any; drop Progress/Information XML chatter
+            let mut scan = xml_block;
+            while let Some(err_start) = scan.find("<S S=\"Error\">") {
+                let inner_after = &scan[err_start + "<S S=\"Error\">".len()..];
+                if let Some(err_end) = inner_after.find("</S>") {
+                    let msg = inner_after[..err_end]
+                        .replace("_x000D__x000A_", "\n")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&amp;", "&")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'");
+                    let trimmed = msg.trim();
+                    if !trimmed.is_empty() {
+                        kept_lines.push(trimmed.to_string());
+                    }
+                    scan = &inner_after[err_end + "</S>".len()..];
+                } else {
+                    break;
+                }
+            }
+            rest = &after_marker[end_idx + "</Objs>".len()..];
+        } else {
+            // Truncated CLIXML block with no closing tag — discard remaining XML noise
+            rest = "";
+            break;
+        }
+    }
+    let tail = rest.trim();
+    if !tail.is_empty() {
+        kept_lines.push(tail.to_string());
+    }
+    kept_lines.join("\n")
 }
 
 async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, max_capture: usize) -> (String, bool) {
@@ -392,61 +483,90 @@ async fn execute_shell_command(
     shell_kind: &str,
     cwd: Option<&Path>,
     timeout_sec: u64,
-) -> (String, Option<i32>, String, String, bool, String) {
+) -> (String, Option<i32>, String, String, bool, String, Option<String>) {
     let clamped_sec = timeout_sec.clamp(1, MAX_SHELL_TIMEOUT_SEC);
     let clean_cmd = command_str.replace('\0', "");
     let mut temp_script_path: Option<PathBuf> = None;
+    let cwd_sentinel_path = std::env::temp_dir().join(format!(
+        "g2g_cwd_{}_{}.txt",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cwd_sentinel_str = cwd_sentinel_path.to_string_lossy().to_string();
 
     let mut cmd = if cfg!(windows) {
         if shell_kind.eq_ignore_ascii_case("cmd") {
+            let tmp_file = std::env::temp_dir().join(format!(
+                "g2g_bridge_{}_{}.cmd",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let cmd_script = format!(
+                "@echo off\r\nchcp 65001 >nul\r\n{clean_cmd}\r\nset \"_g2g_ec=%ERRORLEVEL%\"\r\ncd > \"{cwd_sentinel_str}\"\r\nexit /b %_g2g_ec%\r\n"
+            );
+            if let Err(e) = fs::write(&tmp_file, cmd_script.as_bytes()) {
+                return (
+                    "error".to_string(),
+                    None,
+                    String::new(),
+                    format!("创建临时 CMD 脚本失败: {e}"),
+                    false,
+                    "temp_script_failed".to_string(),
+                    None,
+                );
+            }
+            temp_script_path = Some(tmp_file.clone());
             let mut c = Command::new("cmd.exe");
-            c.args(["/C", &format!("chcp 65001 >nul & {clean_cmd}")]);
+            c.args(["/D", "/C", &tmp_file.to_string_lossy()]);
             c
         } else {
+            let ps_cwd_escaped = cwd_sentinel_str.replace('\'', "''");
             let utf8_wrapped = format!(
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n{clean_cmd}"
+                "$ProgressPreference = 'SilentlyContinue'; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\ntry {{\n{clean_cmd}\n}} finally {{\n  try {{ $loc = Get-Location; $p = if ($loc.ProviderPath) {{ $loc.ProviderPath }} else {{ $loc.Path }}; [System.IO.File]::WriteAllText('{ps_cwd_escaped}', $p, [System.Text.Encoding]::UTF8) }} catch {{}}\n}}\n"
             );
-            // Avoid Windows CreateProcessW 32,767-char command-line ceiling on long scripts (> 2.5 KB raw -> > 8 KB UTF-16LE Base64)
-            // by spilling to an isolated UTF-8 BOM temp .ps1 file executed via `-File` and deleted right after execution!
-            if utf8_wrapped.len() > 2500 {
-                let tmp_file = std::env::temp_dir().join(format!(
-                    "g2g_bridge_{}_{}.ps1",
-                    std::process::id(),
-                    uuid::Uuid::new_v4().simple()
-                ));
-                let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
-                bom_bytes.extend_from_slice(utf8_wrapped.as_bytes());
-                if let Err(e) = fs::write(&tmp_file, &bom_bytes) {
-                    return (
-                        "error".to_string(),
-                        None,
-                        String::new(),
-                        format!("创建临时 PowerShell 脚本失败: {e}"),
-                        false,
-                        "temp_script_failed".to_string(),
-                    );
-                }
-                temp_script_path = Some(tmp_file.clone());
-                let mut c = Command::new("powershell.exe");
-                c.args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    &tmp_file.to_string_lossy(),
-                ]);
-                c
-            } else {
-                let encoded = encode_powershell_utf16le_base64(&utf8_wrapped);
-                let mut c = Command::new("powershell.exe");
-                c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
-                c
+            // Always execute via an isolated UTF-8 BOM temp `.ps1` file (`-File`) instead of `-EncodedCommand`:
+            // 1. Eliminates Windows PowerShell 5.1's forced `#< CLIXML ...>` XML serialization on stderr for Write-Host / Progress / Information records.
+            // 2. Avoids CreateProcessW's 32,767-char command-line ceiling on long scripts.
+            // 3. Preserves arbitrary single/double quotes, newlines, and UTF-8 Chinese text faithfully.
+            let tmp_file = std::env::temp_dir().join(format!(
+                "g2g_bridge_{}_{}.ps1",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+            bom_bytes.extend_from_slice(utf8_wrapped.as_bytes());
+            if let Err(e) = fs::write(&tmp_file, &bom_bytes) {
+                return (
+                    "error".to_string(),
+                    None,
+                    String::new(),
+                    format!("创建临时 PowerShell 脚本失败: {e}"),
+                    false,
+                    "temp_script_failed".to_string(),
+                    None,
+                );
             }
+            temp_script_path = Some(tmp_file.clone());
+            let mut c = Command::new("powershell.exe");
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-OutputFormat",
+                "Text",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &tmp_file.to_string_lossy(),
+            ]);
+            c
         }
     } else {
+        let sh_cwd_escaped = cwd_sentinel_str.replace('\'', "'\\''");
+        let sh_wrapped = format!(
+            "{{ {clean_cmd}; }}; _g2g_ec=$?; pwd > '{sh_cwd_escaped}' 2>/dev/null || true; exit $_g2g_ec"
+        );
         let mut c = Command::new("sh");
-        c.args(["-c", &clean_cmd]);
+        c.args(["-c", &sh_wrapped]);
         c
     };
 
@@ -468,6 +588,7 @@ async fn execute_shell_command(
             if let Some(ref p) = temp_script_path {
                 let _ = fs::remove_file(p);
             }
+            let _ = fs::remove_file(&cwd_sentinel_path);
             return (
                 "error".to_string(),
                 None,
@@ -475,6 +596,7 @@ async fn execute_shell_command(
                 format!("启动终端进程失败: {e}"),
                 false,
                 "spawn_failed".to_string(),
+                None,
             );
         }
     };
@@ -503,10 +625,15 @@ async fn execute_shell_command(
         Ok(Ok(status)) => {
             let (raw_out, pipe_trunc_o) = out_task.await.unwrap_or_default();
             let (raw_err, pipe_trunc_e) = err_task.await.unwrap_or_default();
+            let clean_err = clean_powershell_clixml(&raw_err);
             let (out_t, trunc_o) = truncate_utf8_bytes(&raw_out, MAX_OUTPUT_BYTES);
-            let (err_t, trunc_e) = truncate_utf8_bytes(&raw_err, MAX_OUTPUT_BYTES);
+            let (err_t, trunc_e) = truncate_utf8_bytes(&clean_err, MAX_OUTPUT_BYTES);
             let code = status.code();
             let st_str = if status.success() { "ok" } else { "error" };
+            let observed_cwd = fs::read_to_string(&cwd_sentinel_path)
+                .ok()
+                .map(|s| s.trim_start_matches('\u{FEFF}').trim().to_string())
+                .filter(|s| !s.is_empty());
             (
                 st_str.to_string(),
                 code,
@@ -514,6 +641,7 @@ async fn execute_shell_command(
                 err_t,
                 trunc_o || trunc_e || pipe_trunc_o || pipe_trunc_e,
                 if status.success() { String::new() } else { "non_zero_exit".to_string() },
+                observed_cwd,
             )
         }
         Ok(Err(e)) => {
@@ -527,6 +655,7 @@ async fn execute_shell_command(
                 format!("等待命令退出失败: {e}"),
                 false,
                 "wait_failed".to_string(),
+                None,
             )
         }
         Err(_) => {
@@ -554,6 +683,7 @@ async fn execute_shell_command(
                 err_t,
                 trunc_o || trunc_e || pipe_trunc_o || pipe_trunc_e,
                 format!("command_timeout_{clamped_sec}s_tree_killed"),
+                None,
             )
         }
     };
@@ -561,6 +691,7 @@ async fn execute_shell_command(
     if let Some(ref p) = temp_script_path {
         let _ = fs::remove_file(p);
     }
+    let _ = fs::remove_file(&cwd_sentinel_path);
     exec_result
 }
 
@@ -600,7 +731,7 @@ pub async fn execute_bridge_action_scoped(
 
     // Enforce read_only restriction (set_workspace allowed on existing directories inside sandbox_root)
     if matches!(permission_mode, PermissionMode::ReadOnly)
-        && !matches!(act.as_str(), "ping" | "fs_list" | "fs_read" | "set_workspace")
+        && !matches!(act.as_str(), "ping" | "fs_list" | "fs_list_detail" | "fs_read" | "set_workspace")
     {
         return BridgeExecutionResult {
             call_id: call_id.to_string(),
@@ -611,17 +742,19 @@ pub async fn execute_bridge_action_scoped(
             output: String::new(),
             stderr: String::new(),
             reason: "read_only_mode_denied".to_string(),
+            cwd: None,
         };
     }
 
     match act.as_str() {
         "ping" => {
+            let clean_ws = sanitize_workspace_dir(workspace_dir);
             let info = json!({
                 "pong": true,
                 "device": device_name,
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
-                "workspace_dir": sanitize_workspace_dir(workspace_dir),
+                "workspace_dir": clean_ws,
                 "sandbox_root": sanitize_workspace_dir(sandbox_root),
                 "permission_mode": permission_mode.as_str(),
             });
@@ -634,6 +767,7 @@ pub async fn execute_bridge_action_scoped(
                 output: serde_json::to_string_pretty(&info).unwrap_or_else(|_| "pong".to_string()),
                 stderr: String::new(),
                 reason: String::new(),
+                cwd: if clean_ws.is_empty() { None } else { Some(clean_ws) },
             }
         }
         "set_workspace" => {
@@ -657,6 +791,7 @@ pub async fn execute_bridge_action_scoped(
                                 output: String::new(),
                                 stderr: format!("只读模式禁止新建目录: {}", target.display()),
                                 reason: "read_only_mode_denied".to_string(),
+                                cwd: None,
                             };
                         }
                         if want_create {
@@ -670,6 +805,7 @@ pub async fn execute_bridge_action_scoped(
                                     output: String::new(),
                                     stderr: format!("创建工作目录失败: {e}"),
                                     reason: "mkdir_failed".to_string(),
+                                    cwd: None,
                                 };
                             }
                             created = true;
@@ -683,6 +819,7 @@ pub async fn execute_bridge_action_scoped(
                                 output: String::new(),
                                 stderr: format!("目标工作目录不存在: {}", target.display()),
                                 reason: "path_not_found".to_string(),
+                                cwd: None,
                             };
                         }
                     } else if !target.is_dir() {
@@ -695,11 +832,13 @@ pub async fn execute_bridge_action_scoped(
                             output: String::new(),
                             stderr: format!("目标路径不是目录: {}", target.display()),
                             reason: "not_a_directory".to_string(),
+                            cwd: None,
                         };
                     }
                     let final_dir = canonicalize_lexically(&target);
+                    let final_dir_str = final_dir.to_string_lossy().to_string();
                     let info = json!({
-                        "workspace_dir": final_dir.to_string_lossy().to_string(),
+                        "workspace_dir": final_dir_str,
                         "sandbox_root": sanitize_workspace_dir(sandbox_root),
                         "created": created,
                         "permission_mode": permission_mode.as_str(),
@@ -713,6 +852,7 @@ pub async fn execute_bridge_action_scoped(
                         output: serde_json::to_string_pretty(&info).unwrap_or_default(),
                         stderr: String::new(),
                         reason: String::new(),
+                        cwd: Some(final_dir_str),
                     }
                 }
                 Err(msg) => BridgeExecutionResult {
@@ -724,6 +864,125 @@ pub async fn execute_bridge_action_scoped(
                     output: String::new(),
                     stderr: msg.clone(),
                     reason: msg,
+                    cwd: None,
+                },
+            }
+        }
+        "fs_list_detail" => {
+            let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            match resolve_target_path(raw_path, workspace_dir, sandbox_root, permission_mode) {
+                Ok(target) => {
+                    if !target.exists() {
+                        return BridgeExecutionResult {
+                            call_id: call_id.to_string(),
+                            status: "error".to_string(),
+                            exit_code: Some(1),
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            truncated: false,
+                            output: String::new(),
+                            stderr: format!("目录不存在: {}", target.display()),
+                            reason: "path_not_found".to_string(),
+                            cwd: None,
+                        };
+                    }
+                    if !target.is_dir() {
+                        return BridgeExecutionResult {
+                            call_id: call_id.to_string(),
+                            status: "error".to_string(),
+                            exit_code: Some(1),
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            truncated: false,
+                            output: String::new(),
+                            stderr: format!("目标路径不是目录: {}", target.display()),
+                            reason: "not_a_directory".to_string(),
+                            cwd: None,
+                        };
+                    }
+                    let cwd_canon = canonicalize_lexically(&target);
+                    let cwd_str = cwd_canon.to_string_lossy().to_string();
+                    let parent_str = cwd_canon
+                        .parent()
+                        .and_then(|p| {
+                            let ps = p.to_string_lossy().to_string();
+                            if ps.is_empty() || ps == cwd_str {
+                                return None;
+                            }
+                            resolve_target_path(&ps, workspace_dir, sandbox_root, permission_mode)
+                                .ok()
+                                .map(|okp| okp.to_string_lossy().to_string())
+                        })
+                        .unwrap_or_default();
+
+                    let mut raw_entries: Vec<(bool, String, u64, u64)> = Vec::new();
+                    if let Ok(rd) = fs::read_dir(&cwd_canon) {
+                        for item in rd.filter_map(|e| e.ok()) {
+                            let name = item.file_name().to_string_lossy().to_string();
+                            let meta = item.metadata().ok();
+                            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                            let size = if is_dir { 0 } else { meta.as_ref().map(|m| m.len()).unwrap_or(0) };
+                            let mtime_ms = meta
+                                .as_ref()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            raw_entries.push((is_dir, name, size, mtime_ms));
+                        }
+                    }
+                    raw_entries.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+                    });
+
+                    // Cap payload safely below 56 KB (valid JSON always!)
+                    let mut entries_json: Vec<Value> = Vec::new();
+                    let mut approx_bytes: usize = 512;
+                    let mut truncated_entries = false;
+                    for (is_dir, name, size, mtime_ms) in raw_entries.into_iter().take(600) {
+                        let est = name.len() + 72;
+                        if approx_bytes + est > 52_000 {
+                            truncated_entries = true;
+                            break;
+                        }
+                        approx_bytes += est;
+                        entries_json.push(json!({
+                            "name": name,
+                            "is_dir": is_dir,
+                            "size": size,
+                            "mtime_ms": mtime_ms,
+                        }));
+                    }
+
+                    let payload = json!({
+                        "cwd": cwd_str,
+                        "parent": parent_str,
+                        "sandbox_root": sanitize_workspace_dir(sandbox_root),
+                        "permission_mode": permission_mode.as_str(),
+                        "truncated_entries": truncated_entries,
+                        "entries": entries_json,
+                    });
+                    BridgeExecutionResult {
+                        call_id: call_id.to_string(),
+                        status: "ok".to_string(),
+                        exit_code: Some(0),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        truncated: truncated_entries,
+                        output: serde_json::to_string(&payload).unwrap_or_default(),
+                        stderr: String::new(),
+                        reason: String::new(),
+                        cwd: Some(cwd_str),
+                    }
+                }
+                Err(msg) => BridgeExecutionResult {
+                    call_id: call_id.to_string(),
+                    status: "denied".to_string(),
+                    exit_code: None,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    truncated: false,
+                    output: String::new(),
+                    stderr: msg.clone(),
+                    reason: msg,
+                    cwd: None,
                 },
             }
         }
@@ -747,6 +1006,7 @@ pub async fn execute_bridge_action_scoped(
                                 cur_ws
                             ),
                             reason: "path_not_found".to_string(),
+                            cwd: None,
                         };
                     }
                     let mut lines = Vec::new();
@@ -762,6 +1022,7 @@ pub async fn execute_bridge_action_scoped(
                         output: out_t,
                         stderr: String::new(),
                         reason: String::new(),
+                        cwd: None,
                     }
                 }
                 Err(msg) => BridgeExecutionResult {
@@ -773,6 +1034,7 @@ pub async fn execute_bridge_action_scoped(
                     output: String::new(),
                     stderr: msg.clone(),
                     reason: msg,
+                    cwd: None,
                 },
             }
         }
@@ -791,6 +1053,7 @@ pub async fn execute_bridge_action_scoped(
                         output: out_t,
                         stderr: String::new(),
                         reason: String::new(),
+                        cwd: None,
                     },
                     Err(e) => BridgeExecutionResult {
                         call_id: call_id.to_string(),
@@ -801,6 +1064,7 @@ pub async fn execute_bridge_action_scoped(
                         output: String::new(),
                         stderr: e,
                         reason: "fs_read_failed".to_string(),
+                        cwd: None,
                     },
                 },
                 Err(msg) => BridgeExecutionResult {
@@ -812,6 +1076,7 @@ pub async fn execute_bridge_action_scoped(
                     output: String::new(),
                     stderr: msg.clone(),
                     reason: msg,
+                    cwd: None,
                 },
             }
         }
@@ -844,6 +1109,7 @@ pub async fn execute_bridge_action_scoped(
                             output: format!("已写入 {} ({} bytes, mode={})", target.display(), content.len(), mode),
                             stderr: String::new(),
                             reason: String::new(),
+                            cwd: None,
                         },
                         Err(e) => BridgeExecutionResult {
                             call_id: call_id.to_string(),
@@ -854,6 +1120,7 @@ pub async fn execute_bridge_action_scoped(
                             output: String::new(),
                             stderr: format!("写入文件失败: {e}"),
                             reason: "fs_write_failed".to_string(),
+                            cwd: None,
                         },
                     }
                 }
@@ -866,6 +1133,7 @@ pub async fn execute_bridge_action_scoped(
                     output: String::new(),
                     stderr: msg.clone(),
                     reason: msg,
+                    cwd: None,
                 },
             }
         }
@@ -881,6 +1149,7 @@ pub async fn execute_bridge_action_scoped(
                     output: String::new(),
                     stderr: "缺少 command 参数".to_string(),
                     reason: "missing_command".to_string(),
+                    cwd: None,
                 };
             }
             let shell_kind = args.get("shell").and_then(|v| v.as_str()).unwrap_or("powershell");
@@ -900,7 +1169,22 @@ pub async fn execute_bridge_action_scoped(
                 Ok(None) => {
                     let clean_ws = sanitize_workspace_dir(workspace_dir);
                     if !clean_ws.is_empty() {
-                        Some(PathBuf::from(clean_ws))
+                        match resolve_target_path(&clean_ws, workspace_dir, sandbox_root, permission_mode) {
+                            Ok(p) => Some(p),
+                            Err(msg) => {
+                                return BridgeExecutionResult {
+                                    call_id: call_id.to_string(),
+                                    status: "denied".to_string(),
+                                    exit_code: None,
+                                    duration_ms: start.elapsed().as_millis() as u64,
+                                    truncated: false,
+                                    output: String::new(),
+                                    stderr: msg.clone(),
+                                    reason: msg,
+                                    cwd: None,
+                                };
+                            }
+                        }
                     } else {
                         None
                     }
@@ -915,12 +1199,22 @@ pub async fn execute_bridge_action_scoped(
                         output: String::new(),
                         stderr: msg.clone(),
                         reason: msg,
+                        cwd: None,
                     };
                 }
             };
 
-            let (status, exit_code, output, stderr, truncated, reason) =
+            let (status, exit_code, output, stderr, truncated, reason, observed_cwd) =
                 execute_shell_command(cmd_str, shell_kind, cwd_buf.as_deref(), timeout_sec).await;
+            // Persist updated cwd ONLY if it remains inside sandbox_root under workspace_standard / read_only!
+            let validated_cwd = observed_cwd
+                .and_then(|raw_c| {
+                    resolve_target_path(&raw_c, workspace_dir, sandbox_root, permission_mode)
+                        .ok()
+                        .filter(|p| p.is_dir())
+                        .map(|p| p.to_string_lossy().to_string())
+                })
+                .or_else(|| cwd_buf.as_ref().map(|p| p.to_string_lossy().to_string()));
             BridgeExecutionResult {
                 call_id: call_id.to_string(),
                 status,
@@ -930,6 +1224,7 @@ pub async fn execute_bridge_action_scoped(
                 output,
                 stderr,
                 reason,
+                cwd: validated_cwd,
             }
         }
         "open_app" => {
@@ -945,6 +1240,7 @@ pub async fn execute_bridge_action_scoped(
                     output: String::new(),
                     stderr: "缺少 target 参数".to_string(),
                     reason: "missing_target".to_string(),
+                    cwd: None,
                 };
             }
             let lower = target.to_ascii_lowercase();
@@ -965,6 +1261,7 @@ pub async fn execute_bridge_action_scoped(
                             output: String::new(),
                             stderr: msg.clone(),
                             reason: msg,
+                            cwd: None,
                         };
                     }
                 }
@@ -989,6 +1286,7 @@ pub async fn execute_bridge_action_scoped(
                     output: format!("已打开目标: {effective_target}"),
                     stderr: String::new(),
                     reason: String::new(),
+                    cwd: None,
                 },
                 Err(e) => BridgeExecutionResult {
                     call_id: call_id.to_string(),
@@ -999,6 +1297,7 @@ pub async fn execute_bridge_action_scoped(
                     output: String::new(),
                     stderr: format!("打开目标失败: {e}"),
                     reason: "open_app_failed".to_string(),
+                    cwd: None,
                 },
             }
         }
@@ -1011,6 +1310,7 @@ pub async fn execute_bridge_action_scoped(
             output: String::new(),
             stderr: format!("不支持的操作: {act}"),
             reason: "unsupported_action".to_string(),
+            cwd: None,
         },
     }
 }
@@ -1036,6 +1336,7 @@ mod tests {
                     output: format!("out_{i}"),
                     stderr: String::new(),
                     reason: String::new(),
+                    cwd: None,
                 },
             );
         }
@@ -1219,5 +1520,197 @@ mod tests {
         .await;
         assert_eq!(big_res.status, "ok", "big ps1 spill failed: {:?}", big_res);
         assert!(big_res.output.contains("BIG_PS1_SPILL_OK_中文"));
+    }
+
+    #[tokio::test]
+    async fn powershell_suppresses_clixml_for_write_host_and_progress_and_blocks_cwd_escape() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("sandbox");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let out_str = outside.to_string_lossy().to_string();
+
+        // Short -EncodedCommand path: Write-Progress + Write-Host MUST produce zero #< CLIXML noise
+        let res = execute_bridge_action_scoped(
+            "clixml_1",
+            "shell_exec",
+            &json!({
+                "command": "Write-Progress -Activity 'Checking' -Status 'Preparing' -PercentComplete 50; Write-Host '=== GPU ===' -ForegroundColor DarkYellow; Write-Output 'CLEAN_OUT_OK'"
+            }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(res.status, "ok", "clixml test failed: {:?}", res);
+        assert!(res.output.contains("CLEAN_OUT_OK"));
+        assert!(!res.stderr.contains("CLIXML"), "stderr leaked CLIXML: {}", res.stderr);
+        assert!(!res.stderr.contains("<Objs"), "stderr leaked XML Objs: {}", res.stderr);
+        assert!(!res.output.contains("CLIXML"), "stdout leaked CLIXML: {}", res.output);
+
+        // Long >2.5KB -File spill path: Write-Progress + Write-Host MUST also produce zero CLIXML
+        let long_cmd = format!(
+            "# {}\nWrite-Progress -Activity 'Long' -Status 'Step' -PercentComplete 80; Write-Host 'HOST_LINE'; Write-Output 'LONG_CLEAN_OK'",
+            "x".repeat(3000)
+        );
+        let res_long = execute_bridge_action_scoped(
+            "clixml_2",
+            "shell_exec",
+            &json!({ "command": long_cmd }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(res_long.status, "ok", "long clixml test failed: {:?}", res_long);
+        assert!(res_long.output.contains("LONG_CLEAN_OK"));
+        assert!(!res_long.stderr.contains("CLIXML"), "long stderr leaked CLIXML: {}", res_long.stderr);
+
+        // Out-of-sandbox default workspace_dir MUST be denied even when args.cwd is omitted
+        let escaped_cwd = execute_bridge_action_scoped(
+            "cwd_esc",
+            "shell_exec",
+            &json!({ "command": "Write-Output 'SHOULD_NOT_RUN'" }),
+            &PermissionMode::WorkspaceStandard,
+            &out_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(escaped_cwd.status, "denied", "expected denied for out-of-sandbox default cwd: {:?}", escaped_cwd);
+    }
+
+    #[tokio::test]
+    async fn persistent_cwd_tracks_cd_in_powershell_and_cmd_and_fs_list_detail_respects_sandbox() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("sandbox");
+        let sub = ws.join("sub_alpha");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(sub.join("photo.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(ws.join("readme.txt"), "中文测试").unwrap();
+
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // 1. PowerShell `cd sub_alpha` returns updated cwd inside sandbox
+        let ps_cd = execute_bridge_action_scoped(
+            "ps_cd_1",
+            "shell_exec",
+            &json!({ "command": "cd sub_alpha; Write-Output 'PS_CD_OK'", "shell": "powershell" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(ps_cd.status, "ok", "ps cd failed: {:?}", ps_cd);
+        assert!(ps_cd.output.contains("PS_CD_OK"));
+        let ps_new_cwd = ps_cd.cwd.clone().expect("expected cwd from PowerShell cd");
+        assert!(
+            ps_new_cwd.to_ascii_lowercase().ends_with("sub_alpha"),
+            "unexpected ps cwd: {ps_new_cwd}"
+        );
+
+        // 2. CMD `cd sub_alpha` with chcp 65001 UTF-8 returns updated cwd & Chinese output cleanly
+        let cmd_cd = execute_bridge_action_scoped(
+            "cmd_cd_1",
+            "shell_exec",
+            &json!({ "command": "cd sub_alpha && echo CMD中文OK", "shell": "cmd" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(cmd_cd.status, "ok", "cmd cd failed: {:?}", cmd_cd);
+        assert!(cmd_cd.output.contains("CMD中文OK"), "cmd output: {}", cmd_cd.output);
+        let cmd_new_cwd = cmd_cd.cwd.clone().expect("expected cwd from CMD cd");
+        assert!(
+            cmd_new_cwd.to_ascii_lowercase().ends_with("sub_alpha"),
+            "unexpected cmd cwd: {cmd_new_cwd}"
+        );
+
+        // 3. Attempting `cd ..` outside sandbox_root under workspace_standard MUST NOT persist outside cwd!
+        let ps_escape = execute_bridge_action_scoped(
+            "ps_cd_esc",
+            "shell_exec",
+            &json!({ "command": "cd ..", "shell": "powershell" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(ps_escape.status, "ok");
+        let kept_cwd = ps_escape.cwd.clone().unwrap_or_default();
+        assert!(
+            kept_cwd.to_ascii_lowercase().ends_with("sandbox"),
+            "sandbox escape leaked into cwd: {kept_cwd}"
+        );
+
+        // 4. fs_list_detail lists entries with is_dir, size, mtime_ms, omits parent at sandbox root, includes parent in subdir
+        let list_root = execute_bridge_action_scoped(
+            "list_1",
+            "fs_list_detail",
+            &json!({ "path": "." }),
+            &PermissionMode::ReadOnly,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(list_root.status, "ok", "fs_list_detail root failed: {:?}", list_root);
+        let root_json: Value = serde_json::from_str(&list_root.output).unwrap();
+        assert_eq!(root_json["parent"].as_str().unwrap_or(""), "");
+        let entries = root_json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "sub_alpha");
+        assert_eq!(entries[0]["is_dir"], true);
+        assert_eq!(entries[1]["name"], "readme.txt");
+        assert_eq!(entries[1]["is_dir"], false);
+
+        let list_sub = execute_bridge_action_scoped(
+            "list_2",
+            "fs_list_detail",
+            &json!({ "path": "sub_alpha" }),
+            &PermissionMode::ReadOnly,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(list_sub.status, "ok");
+        let sub_json: Value = serde_json::from_str(&list_sub.output).unwrap();
+        assert!(sub_json["parent"].as_str().unwrap_or("").to_ascii_lowercase().ends_with("sandbox"));
+        assert_eq!(sub_json["entries"][0]["name"], "photo.png");
+
+        // 5. fs_list_detail blocks ../ escape under workspace_standard
+        let list_esc = execute_bridge_action_scoped(
+            "list_esc",
+            "fs_list_detail",
+            &json!({ "path": "../outside" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(list_esc.status, "denied");
+
+        // 6. Helper sanity: guess_mime_type & sanitize_upload_filename
+        assert_eq!(guess_mime_type(Path::new("shot.PNG")), "image/png");
+        assert_eq!(guess_mime_type(Path::new("a.webp")), "image/webp");
+        assert_eq!(guess_mime_type(Path::new("archive.bin")), "application/octet-stream");
+        assert_eq!(sanitize_upload_filename("测试 截图.png").unwrap(), "测试 截图.png");
+        assert!(sanitize_upload_filename("../evil.txt").is_err());
+        assert!(sanitize_upload_filename("sub\\evil.txt").is_err());
+        assert!(sanitize_upload_filename("C:evil.txt").is_err());
+        assert!(sanitize_upload_filename("..").is_err());
+        assert!(sanitize_upload_filename("").is_err());
     }
 }

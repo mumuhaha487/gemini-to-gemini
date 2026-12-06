@@ -350,6 +350,7 @@ export function createOverlayManager({
     const cancelBtn = doc.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "gem-confirm-btn-cancel";
+    cancelBtn.setAttribute("data-overlay-action", "cancel");
     cancelBtn.textContent = cancelText;
     cancelBtn.style.cssText = [
       "height:38px",
@@ -370,6 +371,7 @@ export function createOverlayManager({
     const confirmBtn = doc.createElement("button");
     confirmBtn.type = "button";
     confirmBtn.className = danger ? "gem-confirm-btn-danger" : "gem-confirm-btn-primary";
+    confirmBtn.setAttribute("data-overlay-action", "confirm");
     confirmBtn.textContent = confirmText;
     confirmBtn.style.cssText = [
       "height:38px",

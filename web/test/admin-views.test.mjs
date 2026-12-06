@@ -468,6 +468,11 @@ function createMockAdminApi(overrides = {}) {
       );
       return { ok: true, slotId: id, reset: true };
     },
+    async deleteAdminSlot(id) {
+      record("deleteAdminSlot", [id]);
+      state.slots = state.slots.filter((s) => s.id !== id);
+      return { ok: true, id, deleted: true };
+    },
     async listAdminUsers() {
       record("listAdminUsers", []);
       return { ok: true, users: state.users.map((u) => ({ ...u })) };
@@ -1401,4 +1406,77 @@ test("8. M13 全量源码静态安全与合规校验（零 Stub、零离开拦�
   assert.equal(isStrictAdminUser({ role: "admin" }), true);
   assert.equal(isStrictAdminUser({ role: "user" }), false);
   assert.equal(formatProxyProbeResult({ ok: true, latencyMs: 18 }).message, "连通正常（延迟 18 毫秒）");
+});
+
+test("9. 账号槽位删除（M07 二次确认取消不触发、确认后调用 deleteAdminSlot 并移除槽位）与无闪屏持久外壳切换", async () => {
+  const { doc, win } = createFakeDom();
+  const store = createAppStore({ doc, win });
+  store.setUser({ id: "u-admin", username: "admin_owner", role: "admin" });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const api = createMockAdminApi();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+
+  const adminConsole = createAdminConsole({
+    container,
+    store,
+    overlays,
+    api,
+    doc,
+    win,
+  });
+
+  await adminConsole.mount();
+  const shellAfterMount = container.querySelector(".gem-admin-shell");
+  assert.ok(shellAfterMount, "挂载后必须渲染 .gem-admin-shell");
+
+  // 切换到账号槽位页签：外壳节点必须保持同一 DOM 引用（避免整页销毁白屏闪烁）
+  await adminConsole.setTab("slots");
+  const shellOnSlots = container.querySelector(".gem-admin-shell");
+  assert.equal(shellOnSlots, shellAfterMount, "切换页签不得销毁重建 .gem-admin-shell 外壳");
+
+  const delBtn = container.querySelector('[data-admin-slot-delete="slot-90c63123"]');
+  assert.ok(delBtn, "槽位卡片必须渲染删除按钮 [data-admin-slot-delete]");
+
+  // 1. 点击删除 -> 在 M07 确认框中点取消 -> 不得调用 deleteAdminSlot
+  const cancelP = adminConsole.deleteSlot("slot-90c63123");
+  await Promise.resolve();
+  const cancelBtn = doc.body.querySelector("[data-overlay-action='cancel']");
+  assert.ok(cancelBtn, "删除槽位必须弹出 M07 二次确认框");
+  cancelBtn.click();
+  await cancelP;
+  assert.equal(api.calls.filter((c) => c.name === "deleteAdminSlot").length, 0);
+  assert.equal(api.state.slots.length, 2);
+
+  // 2. 点击删除 -> 在 M07 确认框中点确认 -> 调用 deleteAdminSlot 并从页面移除
+  const confirmP = adminConsole.deleteSlot("slot-90c63123");
+  await Promise.resolve();
+  const okBtn = doc.body.querySelector("[data-overlay-action='confirm']");
+  assert.ok(okBtn, "M07 二次确认框必须存在确认按钮");
+  okBtn.click();
+  await confirmP;
+  assert.equal(api.calls.filter((c) => c.name === "deleteAdminSlot").length, 1);
+  assert.deepEqual(api.calls.find((c) => c.name === "deleteAdminSlot").args, ["slot-90c63123"]);
+  assert.equal(api.state.slots.length, 1);
+  assert.equal(container.querySelector('[data-admin-slot-delete="slot-90c63123"]'), null);
+
+  // 3. 连续切换多个管理页签：外壳始终保持零重建、无全局全屏淡入闪屏样式
+  await adminConsole.setTab("users");
+  assert.equal(container.querySelector(".gem-admin-shell"), shellAfterMount);
+  await adminConsole.setTab("relay");
+  assert.equal(container.querySelector(".gem-admin-shell"), shellAfterMount);
+  await adminConsole.setTab("overview");
+  assert.equal(container.querySelector(".gem-admin-shell"), shellAfterMount);
+
+  // 4. styles.css 不得对 .gem-admin-shell / .gem-admin-panel 绑定全局 opacity:0 动画
+  const stylesCss = fs.readFileSync(path.join(WEB_ROOT, "src/styles.css"), "utf8");
+  assert.equal(
+    /\.gem-admin-shell\s*,\s*\.gem-admin-panel[\s\S]{0,160}animation:\s*gemViewEnter/.test(stylesCss),
+    false,
+    "styles.css 不得在 .gem-admin-shell/.gem-admin-panel 上挂载全局 gemViewEnter 导致点击闪屏",
+  );
+
+  adminConsole.destroy();
+  overlays.destroy();
+  store.destroy();
 });

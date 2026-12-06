@@ -3,8 +3,8 @@ use crate::config::{
 };
 use crate::crypto::{canonicalize_json, compute_bridge_hmac, constant_time_eq, derive_mac_key};
 use crate::executor::{
-    execute_bridge_action_scoped, BridgeExecutionResult, CallIdempotencyCache,
-    IDEMPOTENCY_CACHE_CAPACITY,
+    execute_bridge_action_scoped, guess_mime_type, resolve_target_path, sanitize_upload_filename,
+    BridgeExecutionResult, CallIdempotencyCache, IDEMPOTENCY_CACHE_CAPACITY,
 };
 use chrono::Utc;
 use reqwest::Client;
@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify};
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 const POLL_HOLD_MS: u64 = 10_000;
@@ -156,6 +158,546 @@ pub fn build_http_client() -> Client {
         .expect("Failed to build reqwest client")
 }
 
+/// Dedicated HTTP client for zero-disk file streaming (no short total wall-clock cap; relies on connect + idle read timeouts).
+pub fn build_stream_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(120))
+        .build()
+        .expect("Failed to build streaming reqwest client")
+}
+
+/// Percent-encodes UTF-8 strings (e.g. Chinese filenames or spaces) to strict ASCII safe for HTTP headers.
+pub fn percent_encode_header(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        let ch = *b;
+        if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'~') {
+            out.push(ch as char);
+        } else {
+            out.push_str(&format!("%{ch:02X}"));
+        }
+    }
+    out
+}
+
+fn is_valid_stream_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+async fn report_download_stream_error(
+    client: &Client,
+    server_url: &str,
+    host_id: &str,
+    host_secret: &str,
+    stream_id: &str,
+    http_status: u16,
+    reason: &str,
+    error_msg: &str,
+) {
+    if !is_valid_stream_id(stream_id) {
+        return;
+    }
+    let url = format!(
+        "{}/api/bridge/internal/stream-download/{}",
+        server_url.trim_end_matches('/'),
+        stream_id
+    );
+    let _ = client
+        .post(&url)
+        .header("X-Bridge-Host-Id", host_id)
+        .header("X-Bridge-Host-Secret", host_secret)
+        .header("X-Bridge-Stream-Status", http_status.to_string())
+        .json(&json!({
+            "reason": reason,
+            "error": error_msg,
+        }))
+        .send()
+        .await;
+}
+
+async fn report_upload_stream_complete(
+    client: &Client,
+    server_url: &str,
+    host_id: &str,
+    host_secret: &str,
+    stream_id: &str,
+    payload: Value,
+) -> Result<(), String> {
+    if !is_valid_stream_id(stream_id) {
+        return Err("invalid_stream_id".to_string());
+    }
+    let url = format!(
+        "{}/api/bridge/internal/stream-upload/{}/complete",
+        server_url.trim_end_matches('/'),
+        stream_id
+    );
+    let resp = client
+        .post(&url)
+        .header("X-Bridge-Host-Id", host_id)
+        .header("X-Bridge-Host-Secret", host_secret)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("回传上传状态失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("上传完成回调返回 HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
+}
+
+/// Zero-disk reverse-channel file download streamer: reads local file via `ReaderStream` and streams straight
+/// to Master `POST /api/bridge/internal/stream-download/:streamId` (never loads whole file into RAM).
+pub async fn handle_file_download_stream(
+    stream_client: &Client,
+    server_url: &str,
+    host_id: &str,
+    host_secret: &str,
+    args: &Value,
+    eff_perm: &PermissionMode,
+    eff_ws: &str,
+    sandbox_root: &str,
+) -> (String, String) {
+    let stream_id = args
+        .get("stream_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !is_valid_stream_id(stream_id) {
+        return ("error".to_string(), "invalid_stream_id".to_string());
+    }
+    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let target = match resolve_target_path(raw_path, eff_ws, sandbox_root, eff_perm) {
+        Ok(p) => p,
+        Err(msg) => {
+            report_download_stream_error(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                403,
+                "sandbox_denied",
+                &msg,
+            )
+            .await;
+            return ("denied".to_string(), msg);
+        }
+    };
+
+    let meta = match tokio::fs::metadata(&target).await {
+        Ok(m) => m,
+        Err(_) => {
+            let msg = format!("文件不存在: {}", target.display());
+            report_download_stream_error(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                404,
+                "path_not_found",
+                &msg,
+            )
+            .await;
+            return ("error".to_string(), "path_not_found".to_string());
+        }
+    };
+    if !meta.is_file() {
+        let msg = format!("目标路径不是普通文件: {}", target.display());
+        report_download_stream_error(
+            stream_client,
+            server_url,
+            host_id,
+            host_secret,
+            stream_id,
+            400,
+            "not_a_file",
+            &msg,
+        )
+        .await;
+        return ("error".to_string(), "not_a_file".to_string());
+    }
+
+    let file = match tokio::fs::File::open(&target).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("打开文件失败: {e}");
+            report_download_stream_error(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                403,
+                "file_open_failed",
+                &msg,
+            )
+            .await;
+            return ("error".to_string(), msg);
+        }
+    };
+
+    let file_size = meta.len();
+    let file_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download.bin".to_string());
+    let mime = guess_mime_type(&target);
+    let reader_stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let body = reqwest::Body::wrap_stream(reader_stream);
+    let url = format!(
+        "{}/api/bridge/internal/stream-download/{}",
+        server_url.trim_end_matches('/'),
+        stream_id
+    );
+
+    match stream_client
+        .post(&url)
+        .header("X-Bridge-Host-Id", host_id)
+        .header("X-Bridge-Host-Secret", host_secret)
+        .header("X-Bridge-File-Name", percent_encode_header(&file_name))
+        .header("X-Bridge-File-Size", file_size.to_string())
+        .header("X-Bridge-Content-Type", mime)
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Length", file_size.to_string())
+        .body(body)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => (
+            "ok".to_string(),
+            format!("流式透传 {file_name} ({file_size} B)"),
+        ),
+        Ok(resp) => (
+            "error".to_string(),
+            format!("流式透传返回 HTTP {}", resp.status().as_u16()),
+        ),
+        Err(e) => ("error".to_string(), format!("流式透传网络中断: {e}")),
+    }
+}
+
+/// Zero-disk reverse-channel file upload streamer: pulls raw chunk stream from Master
+/// `GET /api/bridge/internal/stream-upload/:streamId` directly onto local target path after strict permission & sandbox validation.
+pub async fn handle_file_upload_stream(
+    stream_client: &Client,
+    server_url: &str,
+    host_id: &str,
+    host_secret: &str,
+    args: &Value,
+    eff_perm: &PermissionMode,
+    eff_ws: &str,
+    sandbox_root: &str,
+) -> (String, String) {
+    let stream_id = args
+        .get("stream_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !is_valid_stream_id(stream_id) {
+        return ("error".to_string(), "invalid_stream_id".to_string());
+    }
+
+    // Hard local ReadOnly enforcement (second line of defense beyond Master!)
+    if matches!(eff_perm, PermissionMode::ReadOnly) {
+        let _ = report_upload_stream_complete(
+            stream_client,
+            server_url,
+            host_id,
+            host_secret,
+            stream_id,
+            json!({
+                "status": "denied",
+                "reason": "read_only_mode_denied",
+                "error": "本机处于只读模式（read_only），禁止上传写入文件",
+            }),
+        )
+        .await;
+        return ("denied".to_string(), "read_only_mode_denied".to_string());
+    }
+
+    let raw_filename = args.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+    let clean_name = match sanitize_upload_filename(raw_filename) {
+        Ok(n) => n,
+        Err(msg) => {
+            let _ = report_upload_stream_complete(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                json!({
+                    "status": "denied",
+                    "reason": "invalid_filename",
+                    "error": msg,
+                }),
+            )
+            .await;
+            return ("denied".to_string(), "invalid_filename".to_string());
+        }
+    };
+
+    let raw_dir = args.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
+    let target_dir = match resolve_target_path(raw_dir, eff_ws, sandbox_root, eff_perm) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = report_upload_stream_complete(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                json!({
+                    "status": "denied",
+                    "reason": "sandbox_denied",
+                    "error": msg,
+                }),
+            )
+            .await;
+            return ("denied".to_string(), msg);
+        }
+    };
+
+    let joined_target = target_dir.join(&clean_name);
+    let final_target = match resolve_target_path(
+        &joined_target.to_string_lossy(),
+        eff_ws,
+        sandbox_root,
+        eff_perm,
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = report_upload_stream_complete(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                json!({
+                    "status": "denied",
+                    "reason": "sandbox_denied",
+                    "error": msg,
+                }),
+            )
+            .await;
+            return ("denied".to_string(), msg);
+        }
+    };
+
+    if let Some(parent) = final_target.parent() {
+        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+            let msg = format!("创建目标目录失败: {e}");
+            let _ = report_upload_stream_complete(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                json!({
+                    "status": "error",
+                    "reason": "mkdir_failed",
+                    "error": msg,
+                }),
+            )
+            .await;
+            return ("error".to_string(), msg);
+        }
+    }
+
+    let pull_url = format!(
+        "{}/api/bridge/internal/stream-upload/{}",
+        server_url.trim_end_matches('/'),
+        stream_id
+    );
+    let mut resp = match stream_client
+        .get(&pull_url)
+        .header("X-Bridge-Host-Id", host_id)
+        .header("X-Bridge-Host-Secret", host_secret)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            let msg = format!("拉取上传流返回 HTTP {}", r.status().as_u16());
+            let _ = report_upload_stream_complete(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                json!({
+                    "status": "error",
+                    "reason": "stream_pull_failed",
+                    "error": msg,
+                }),
+            )
+            .await;
+            return ("error".to_string(), msg);
+        }
+        Err(e) => {
+            let msg = format!("拉取上传流网络失败: {e}");
+            let _ = report_upload_stream_complete(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                json!({
+                    "status": "error",
+                    "reason": "stream_pull_failed",
+                    "error": msg,
+                }),
+            )
+            .await;
+            return ("error".to_string(), msg);
+        }
+    };
+
+    let tmp_name = format!(".g2g_upload_{}.tmp", Uuid::new_v4().simple());
+    let tmp_path = final_target
+        .parent()
+        .unwrap_or(&target_dir)
+        .join(&tmp_name);
+
+    let mut out_file = match tokio::fs::File::create(&tmp_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("创建临时写入文件失败: {e}");
+            let _ = report_upload_stream_complete(
+                stream_client,
+                server_url,
+                host_id,
+                host_secret,
+                stream_id,
+                json!({
+                    "status": "error",
+                    "reason": "file_create_failed",
+                    "error": msg,
+                }),
+            )
+            .await;
+            return ("error".to_string(), msg);
+        }
+    };
+
+    let mut bytes_written: u64 = 0;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if let Err(e) = out_file.write_all(&chunk).await {
+                    drop(out_file);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    let msg = format!("写入本机文件失败: {e}");
+                    let _ = report_upload_stream_complete(
+                        stream_client,
+                        server_url,
+                        host_id,
+                        host_secret,
+                        stream_id,
+                        json!({
+                            "status": "error",
+                            "reason": "file_write_failed",
+                            "error": msg,
+                        }),
+                    )
+                    .await;
+                    return ("error".to_string(), msg);
+                }
+                bytes_written += chunk.len() as u64;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(out_file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let msg = format!("读取上传流中断: {e}");
+                let _ = report_upload_stream_complete(
+                    stream_client,
+                    server_url,
+                    host_id,
+                    host_secret,
+                    stream_id,
+                    json!({
+                        "status": "error",
+                        "reason": "stream_read_failed",
+                        "error": msg,
+                    }),
+                )
+                .await;
+                return ("error".to_string(), msg);
+            }
+        }
+    }
+
+    if let Err(e) = out_file.flush().await {
+        drop(out_file);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let msg = format!("刷新文件缓冲失败: {e}");
+        let _ = report_upload_stream_complete(
+            stream_client,
+            server_url,
+            host_id,
+            host_secret,
+            stream_id,
+            json!({
+                "status": "error",
+                "reason": "file_flush_failed",
+                "error": msg,
+            }),
+        )
+        .await;
+        return ("error".to_string(), msg);
+    }
+    drop(out_file);
+
+    // On Windows, `rename` fails if destination already exists; remove old target first before atomic rename
+    if final_target.exists() {
+        let _ = tokio::fs::remove_file(&final_target).await;
+    }
+    if let Err(e) = tokio::fs::rename(&tmp_path, &final_target).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let msg = format!("落盘重命名目标文件失败: {e}");
+        let _ = report_upload_stream_complete(
+            stream_client,
+            server_url,
+            host_id,
+            host_secret,
+            stream_id,
+            json!({
+                "status": "error",
+                "reason": "file_rename_failed",
+                "error": msg,
+            }),
+        )
+        .await;
+        return ("error".to_string(), msg);
+    }
+
+    let final_path_str = final_target.to_string_lossy().to_string();
+    let _ = report_upload_stream_complete(
+        stream_client,
+        server_url,
+        host_id,
+        host_secret,
+        stream_id,
+        json!({
+            "status": "ok",
+            "path": final_path_str,
+            "filename": clean_name,
+            "bytes": bytes_written,
+        }),
+    )
+    .await;
+
+    (
+        "ok".to_string(),
+        format!("流式接收 {clean_name} ({bytes_written} B)"),
+    )
+}
+
 /// Syncs desktop UI config changes (device name / workspace / permission / transport) directly to Master.
 pub async fn sync_config_to_server(cfg: &DesktopConfig) -> Result<(), String> {
     if !cfg.credentials_match_server() {
@@ -265,6 +807,11 @@ async fn post_result_to_master(
     if !dispatch_id.is_empty() {
         body["dispatch_id"] = json!(dispatch_id);
     }
+    if let Some(ref cwd_val) = result.cwd {
+        if !cwd_val.trim().is_empty() {
+            body["cwd"] = json!(cwd_val);
+        }
+    }
 
     // ONLY attach HMAC fields when mac_key is configured so missing Secret Salt never triggers 401 missing_hmac_fields
     if !mac_key.is_empty() {
@@ -339,6 +886,23 @@ pub fn apply_server_poll_host_state(cfg: &mut DesktopConfig, host_val: &Value) -
 
 /// Spawns the resilient background HTTP Long-Polling & Heartbeat daemon.
 /// Runs continuously even when the desktop window is closed/minimized to the system tray!
+/// Returns the stricter (lower-privilege) of local config permission vs incoming call permission
+/// so a dispatched call can NEVER escalate beyond the local Windows client's permission ceiling.
+pub fn clamp_strictest_permission(local: &PermissionMode, incoming: &PermissionMode) -> PermissionMode {
+    fn rank(m: &PermissionMode) -> u8 {
+        match m {
+            PermissionMode::ReadOnly => 0,
+            PermissionMode::WorkspaceStandard => 1,
+            PermissionMode::FullUnrestricted => 2,
+        }
+    }
+    if rank(local) <= rank(incoming) {
+        local.clone()
+    } else {
+        incoming.clone()
+    }
+}
+
 pub fn spawn_bridge_worker(
     config_arc: Arc<Mutex<DesktopConfig>>,
     worker_arc: Arc<Mutex<BridgeWorkerState>>,
@@ -387,6 +951,7 @@ pub fn spawn_bridge_worker(
     // 2. Primary 25s HTTP Long-Polling command loop (auto-fallback from WSS, pure HTTPS proxy-friendly)
     tauri::async_runtime::spawn(async move {
         let client = build_http_client();
+        let stream_client = build_stream_http_client();
         let mut backoff_ms: u64 = 1000;
 
         loop {
@@ -564,30 +1129,62 @@ pub fn spawn_bridge_worker(
                                 }
                                 // Hard local pause guard: NEVER execute commands while locally paused (even if pause sync failed!)
                                 if live_cfg.paused {
-                                    let denied = BridgeExecutionResult {
-                                        call_id: call.call_id.clone(),
-                                        status: "denied".to_string(),
-                                        exit_code: None,
-                                        duration_ms: 0,
-                                        truncated: false,
-                                        output: String::new(),
-                                        stderr: "本机桥接当前处于暂停状态，已拒绝执行远端指令".to_string(),
-                                        reason: "host_paused_locally".to_string(),
-                                    };
+                                    let act_lower = call.action.trim().to_ascii_lowercase();
+                                    if act_lower == "file_download_stream" {
+                                        let sid = call.args.get("stream_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                        report_download_stream_error(
+                                            &stream_client,
+                                            &live_cfg.server_url,
+                                            live_cfg.host_id.trim(),
+                                            host_secret.trim(),
+                                            sid,
+                                            403,
+                                            "host_paused_locally",
+                                            "本机桥接当前处于暂停状态，已拒绝文件读取",
+                                        )
+                                        .await;
+                                    } else if act_lower == "file_upload_stream" {
+                                        let sid = call.args.get("stream_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                        let _ = report_upload_stream_complete(
+                                            &stream_client,
+                                            &live_cfg.server_url,
+                                            live_cfg.host_id.trim(),
+                                            host_secret.trim(),
+                                            sid,
+                                            json!({
+                                                "status": "denied",
+                                                "reason": "host_paused_locally",
+                                                "error": "本机桥接当前处于暂停状态，已拒绝文件上传",
+                                            }),
+                                        )
+                                        .await;
+                                    } else {
+                                        let denied = BridgeExecutionResult {
+                                            call_id: call.call_id.clone(),
+                                            status: "denied".to_string(),
+                                            exit_code: None,
+                                            duration_ms: 0,
+                                            truncated: false,
+                                            output: String::new(),
+                                            stderr: "本机桥接当前处于暂停状态，已拒绝执行远端指令".to_string(),
+                                            reason: "host_paused_locally".to_string(),
+                                            cwd: None,
+                                        };
+                                        let _ = post_result_to_master(
+                                            &client,
+                                            &live_cfg.server_url,
+                                            live_cfg.host_id.trim(),
+                                            host_secret.trim(),
+                                            &mac_key,
+                                            &call.dispatch_id,
+                                            &denied,
+                                        )
+                                        .await;
+                                    }
                                     {
                                         let mut w = worker_arc.lock().await;
                                         w.push_log(&call.call_id, &call.action, "denied", "本机已暂停接入，拒绝执行", 0);
                                     }
-                                    let _ = post_result_to_master(
-                                        &client,
-                                        &live_cfg.server_url,
-                                        live_cfg.host_id.trim(),
-                                        host_secret.trim(),
-                                        &mac_key,
-                                        &call.dispatch_id,
-                                        &denied,
-                                    )
-                                    .await;
                                     on_status_change();
                                     continue;
                                 }
@@ -637,37 +1234,142 @@ pub fn spawn_bridge_worker(
                                         &call.args,
                                     );
                                     if skew > HMAC_WINDOW_MS || !constant_time_eq(&expected, &call.signature) {
-                                        let denied = BridgeExecutionResult {
-                                            call_id: call.call_id.clone(),
-                                            status: "denied".to_string(),
-                                            exit_code: None,
-                                            duration_ms: 0,
-                                            truncated: false,
-                                            output: String::new(),
-                                            stderr: "Master 下发指令 HMAC 签名或时间戳校验失败".to_string(),
-                                            reason: "invalid_server_hmac".to_string(),
-                                        };
+                                        let act_lower = call.action.trim().to_ascii_lowercase();
+                                        if act_lower == "file_download_stream" {
+                                            let sid = call.args.get("stream_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                            report_download_stream_error(
+                                                &stream_client,
+                                                &live_cfg.server_url,
+                                                live_cfg.host_id.trim(),
+                                                host_secret.trim(),
+                                                sid,
+                                                403,
+                                                "invalid_server_hmac",
+                                                "Master 下发流式下载指令 HMAC 签名校验失败",
+                                            )
+                                            .await;
+                                        } else if act_lower == "file_upload_stream" {
+                                            let sid = call.args.get("stream_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                            let _ = report_upload_stream_complete(
+                                                &stream_client,
+                                                &live_cfg.server_url,
+                                                live_cfg.host_id.trim(),
+                                                host_secret.trim(),
+                                                sid,
+                                                json!({
+                                                    "status": "denied",
+                                                    "reason": "invalid_server_hmac",
+                                                    "error": "Master 下发流式上传指令 HMAC 签名校验失败",
+                                                }),
+                                            )
+                                            .await;
+                                        } else {
+                                            let denied = BridgeExecutionResult {
+                                                call_id: call.call_id.clone(),
+                                                status: "denied".to_string(),
+                                                exit_code: None,
+                                                duration_ms: 0,
+                                                truncated: false,
+                                                output: String::new(),
+                                                stderr: "Master 下发指令 HMAC 签名或时间戳校验失败".to_string(),
+                                                reason: "invalid_server_hmac".to_string(),
+                                                cwd: None,
+                                            };
+                                            if let Err(err) = post_result_to_master(
+                                                &client,
+                                                &live_cfg.server_url,
+                                                live_cfg.host_id.trim(),
+                                                host_secret.trim(),
+                                                &mac_key,
+                                                &call.dispatch_id,
+                                                &denied,
+                                            )
+                                            .await
+                                            {
+                                                let mut w = worker_arc.lock().await;
+                                                w.last_error = err;
+                                            }
+                                        }
                                         {
                                             let mut w = worker_arc.lock().await;
                                             w.push_log(&call.call_id, &call.action, "denied", "HMAC 验签失败", 0);
                                         }
-                                        if let Err(err) = post_result_to_master(
-                                            &client,
-                                            &live_cfg.server_url,
-                                            live_cfg.host_id.trim(),
-                                            host_secret.trim(),
-                                            &mac_key,
-                                            &call.dispatch_id,
-                                            &denied,
-                                        )
-                                        .await
-                                        {
-                                            let mut w = worker_arc.lock().await;
-                                            w.last_error = err;
-                                        }
                                         on_status_change();
                                         continue;
                                     }
+                                }
+
+                                // 2b. Zero-disk streaming file transfer actions run concurrently in dedicated tokio tasks so large files NEVER stall terminal commands!
+                                let act_lower = call.action.trim().to_ascii_lowercase();
+                                if act_lower == "file_download_stream" || act_lower == "file_upload_stream" {
+                                    let incoming_perm = if !call.permission_mode.is_empty() {
+                                        PermissionMode::from_wire(&call.permission_mode)
+                                    } else {
+                                        live_cfg.permission_mode.clone()
+                                    };
+                                    let eff_perm = clamp_strictest_permission(&live_cfg.permission_mode, &incoming_perm);
+                                    let eff_ws = if !call.workspace_dir.trim().is_empty() {
+                                        call.workspace_dir.clone()
+                                    } else {
+                                        live_cfg.workspace_dir.clone()
+                                    };
+                                    let sandbox_root = if !call.workspace_root.trim().is_empty() {
+                                        call.workspace_root.clone()
+                                    } else if !live_cfg.workspace_dir.trim().is_empty() {
+                                        live_cfg.workspace_dir.clone()
+                                    } else {
+                                        eff_ws.clone()
+                                    };
+                                    let sc = stream_client.clone();
+                                    let s_url = live_cfg.server_url.clone();
+                                    let s_hid = live_cfg.host_id.trim().to_string();
+                                    let s_sec = host_secret.trim().to_string();
+                                    let s_args = call.args.clone();
+                                    let s_cid = call.call_id.clone();
+                                    let s_act = act_lower.clone();
+                                    let w_arc = Arc::clone(&worker_arc);
+                                    let on_ch = Arc::clone(&on_status_change);
+                                    tokio::spawn(async move {
+                                        let started = std::time::Instant::now();
+                                        let (st, summary) = if s_act == "file_download_stream" {
+                                            handle_file_download_stream(
+                                                &sc,
+                                                &s_url,
+                                                &s_hid,
+                                                &s_sec,
+                                                &s_args,
+                                                &eff_perm,
+                                                &eff_ws,
+                                                &sandbox_root,
+                                            )
+                                            .await
+                                        } else {
+                                            handle_file_upload_stream(
+                                                &sc,
+                                                &s_url,
+                                                &s_hid,
+                                                &s_sec,
+                                                &s_args,
+                                                &eff_perm,
+                                                &eff_ws,
+                                                &sandbox_root,
+                                            )
+                                            .await
+                                        };
+                                        {
+                                            let mut w = w_arc.lock().await;
+                                            w.executed_count += 1;
+                                            w.push_log(
+                                                &s_cid,
+                                                &s_act,
+                                                &st,
+                                                &summary,
+                                                started.elapsed().as_millis() as u64,
+                                            );
+                                        }
+                                        on_ch();
+                                    });
+                                    continue;
                                 }
 
                                 // 3. Check local pause switch (transient denial — NEVER cached in idempotency cache)
@@ -682,15 +1384,17 @@ pub fn spawn_bridge_worker(
                                             output: String::new(),
                                             stderr: "本机已开启一键暂停接入".to_string(),
                                             reason: "host_paused".to_string(),
+                                            cwd: None,
                                         },
                                         false,
                                     )
                                 } else {
-                                    let eff_perm = if !call.permission_mode.is_empty() {
+                                    let incoming_perm = if !call.permission_mode.is_empty() {
                                         PermissionMode::from_wire(&call.permission_mode)
                                     } else {
                                         live_cfg.permission_mode.clone()
                                     };
+                                    let eff_perm = clamp_strictest_permission(&live_cfg.permission_mode, &incoming_perm);
                                     let eff_ws = if !call.workspace_dir.trim().is_empty() {
                                         call.workspace_dir.clone()
                                     } else {
@@ -835,5 +1539,224 @@ mod tests {
         assert_eq!(p2.calls.len(), 1);
         assert_eq!(p2.calls[0].timestamp, 1733456789999);
         assert!(p2.calls[0].dispatch_id.is_empty());
+    }
+
+    #[test]
+    fn clamp_strictest_permission_never_escalates_above_local_ceiling() {
+        assert_eq!(
+            clamp_strictest_permission(&PermissionMode::ReadOnly, &PermissionMode::FullUnrestricted),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            clamp_strictest_permission(&PermissionMode::ReadOnly, &PermissionMode::WorkspaceStandard),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            clamp_strictest_permission(&PermissionMode::WorkspaceStandard, &PermissionMode::FullUnrestricted),
+            PermissionMode::WorkspaceStandard
+        );
+        assert_eq!(
+            clamp_strictest_permission(&PermissionMode::WorkspaceStandard, &PermissionMode::ReadOnly),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            clamp_strictest_permission(&PermissionMode::FullUnrestricted, &PermissionMode::ReadOnly),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            clamp_strictest_permission(&PermissionMode::FullUnrestricted, &PermissionMode::WorkspaceStandard),
+            PermissionMode::WorkspaceStandard
+        );
+        assert_eq!(
+            clamp_strictest_permission(&PermissionMode::FullUnrestricted, &PermissionMode::FullUnrestricted),
+            PermissionMode::FullUnrestricted
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_download_and_upload_enforce_permissions_sandbox_and_byte_integrity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("sandbox");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // Write binary PNG-like payload with Chinese filename inside sandbox + secret outside sandbox
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0xFF, 0xFE];
+        std::fs::write(ws.join("测试截图.png"), &png_bytes).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"TOP_SECRET").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let upload_payload = b"STREAMED_UPLOAD_BINARY_\x00\x01\x02_\xE4\xB8\xAD\xE6\x96\x87".to_vec();
+        let upload_payload_srv = upload_payload.clone();
+
+        // Lightweight mock HTTP server capturing raw requests cleanly
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&captured_srv);
+                let up_bytes = upload_payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let first_line = hdr_str.lines().next().unwrap_or("").to_string();
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let low = l.to_ascii_lowercase();
+                            low.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[header_end..].to_vec();
+                    while body.len() < content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let is_pull = first_line.starts_with("GET /api/bridge/internal/stream-upload/");
+                    cap.lock().await.push((first_line, hdr_str, body));
+
+                    if is_pull {
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            up_bytes.len()
+                        );
+                        let _ = sock.write_all(resp_hdr.as_bytes()).await;
+                        let _ = sock.write_all(&up_bytes).await;
+                    } else {
+                        let ok_body = r#"{"ok":true}"#;
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ok_body.len(),
+                            ok_body
+                        );
+                        let _ = sock.write_all(resp_hdr.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let client = build_stream_http_client();
+
+        // 1. Valid streaming download of Chinese PNG inside sandbox (even in read_only!)
+        let (st1, _) = handle_file_download_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_dl_ok", "path": "测试截图.png" }),
+            &PermissionMode::ReadOnly,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st1, "ok");
+
+        // 2. Sandbox escape `../outside/secret.txt` MUST be denied with 403
+        let (st2, _) = handle_file_download_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_dl_esc", "path": "../outside/secret.txt" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st2, "denied");
+
+        // 3. Upload under ReadOnly MUST be denied immediately without touching disk
+        let (st3, reason3) = handle_file_upload_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_ul_ro", "dir": ".", "filename": "blocked.bin" }),
+            &PermissionMode::ReadOnly,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st3, "denied");
+        assert_eq!(reason3, "read_only_mode_denied");
+        assert!(!ws.join("blocked.bin").exists());
+
+        // 4. Upload escape `../outside` under WorkspaceStandard MUST be denied
+        let (st4, _) = handle_file_upload_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_ul_esc", "dir": "../outside", "filename": "evil.bin" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st4, "denied");
+        assert!(!outside.join("evil.bin").exists());
+
+        // 5. Valid streaming upload under WorkspaceStandard writes exact binary payload with Chinese filename!
+        let (st5, _) = handle_file_upload_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_ul_ok", "dir": "nested", "filename": "上传文件.bin" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st5, "ok");
+        let saved_bytes = std::fs::read(ws.join("nested").join("上传文件.bin")).unwrap();
+        assert_eq!(saved_bytes, upload_payload);
+
+        srv_task.abort();
+        let reqs = captured.lock().await;
+        let dl_ok = reqs
+            .iter()
+            .find(|(line, _, _)| line.contains("/stream-download/st_dl_ok"))
+            .expect("missing st_dl_ok request");
+        assert_eq!(dl_ok.2, png_bytes);
+        assert!(dl_ok.1.to_ascii_lowercase().contains("x-bridge-content-type: image/png"));
+        assert!(dl_ok.1.to_ascii_lowercase().contains("x-bridge-file-name: "));
+
+        let dl_esc = reqs
+            .iter()
+            .find(|(line, _, _)| line.contains("/stream-download/st_dl_esc"))
+            .expect("missing st_dl_esc request");
+        assert!(dl_esc.1.to_ascii_lowercase().contains("x-bridge-stream-status: 403"));
     }
 }

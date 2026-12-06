@@ -1,15 +1,20 @@
 import crypto from "node:crypto";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
   BRIDGE_ACTIONS,
   READ_ONLY_BRIDGE_ACTIONS,
   HOST_OFFLINE_THRESHOLD_MS,
   computeBridgeHmacSignature,
+  sanitizeUploadFilename,
+  validateBridgePath,
 } from "./bridge-store.mjs";
 
 export const DEFAULT_POLL_HOLD_MS = 10_000;
 export const DEFAULT_QUEUE_TIMEOUT_MS = 30_000;
 export const DEFAULT_EXEC_TIMEOUT_MS = 75_000;
 export const MAX_OUTPUT_BYTES = 16 * 1024; // 16KB output truncation rule
+export const MAX_FS_LIST_DETAIL_BYTES = 64 * 1024; // 64KB cap for structured fs_list_detail JSON
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -124,6 +129,85 @@ export function createBridgeGateway({
   const drainWaitersByConv = new Map();
   // Bounded recent completed results (idempotency on result retries)
   const completedResults = new Map();
+  // Active zero-disk streaming rendezvous maps (Master ONLY; ZERO server disk writes)
+  const activeDownloadStreams = new Map();
+  const activeUploadStreams = new Map();
+
+  const SAFE_MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}(?:\s*;\s*charset=[a-z0-9._-]+)?$/i;
+
+  function sanitizeMimeHeader(raw) {
+    const s = String(raw ?? "").trim();
+    return SAFE_MIME_RE.test(s) ? s : "application/octet-stream";
+  }
+
+  function decodeHeaderFilename(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s) return "download.bin";
+    try {
+      return decodeURIComponent(s).replace(/[\r\n\0]/g, "").trim() || "download.bin";
+    } catch {
+      return s.replace(/[\r\n\0]/g, "").trim() || "download.bin";
+    }
+  }
+
+  function buildContentDisposition(filename, inline = false) {
+    const clean = String(filename || "download.bin").replace(/[\r\n\0]/g, "").trim() || "download.bin";
+    const asciiFallback = clean.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "download.bin";
+    const encoded = encodeURIComponent(clean).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+    const kind = inline ? "inline" : "attachment";
+    return `${kind}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+  }
+
+  function readSmallStreamJson(req, maxBytes = 16 * 1024) {
+    return new Promise((resolve) => {
+      const chunks = [];
+      let total = 0;
+      req.on("data", (chunk) => {
+        if (total < maxBytes) {
+          const take = chunk.subarray(0, maxBytes - total);
+          chunks.push(take);
+          total += take.length;
+        }
+      });
+      req.on("end", () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        } catch {
+          resolve({});
+        }
+      });
+      req.on("error", () => resolve({}));
+    });
+  }
+
+  function cancelStreamsMatching(pred, reason = "cancelled") {
+    for (const [sid, entry] of Array.from(activeDownloadStreams.entries())) {
+      if (pred(entry)) {
+        entry.fail(
+          createGatewayError(
+            reason === "host_paused" || reason === "token_revoked" ? 403 : 503,
+            reason.toUpperCase(),
+            `流式文件下载已中止: ${reason}`,
+            { reason }
+          )
+        );
+        activeDownloadStreams.delete(sid);
+      }
+    }
+    for (const [sid, entry] of Array.from(activeUploadStreams.entries())) {
+      if (pred(entry)) {
+        entry.fail(
+          createGatewayError(
+            reason === "host_paused" || reason === "token_revoked" ? 403 : 503,
+            reason.toUpperCase(),
+            `流式文件上传已中止: ${reason}`,
+            { reason }
+          )
+        );
+        activeUploadStreams.delete(sid);
+      }
+    }
+  }
 
   function getOrCreateChannel(hostId) {
     const id = String(hostId || "").trim();
@@ -270,6 +354,7 @@ export function createBridgeGateway({
         }
       }
     }
+    cancelStreamsMatching((e) => e.hostId === cleanId, reason);
   }
 
   function disconnectHost(hostId, reason = "host_disconnected") {
@@ -306,6 +391,7 @@ export function createBridgeGateway({
   function cancelCallsForToken(tokenId, reason = "token_revoked") {
     const cleanTok = String(tokenId || "").trim();
     if (!cleanTok) return;
+    cancelStreamsMatching((e) => e.tokenId === cleanTok, reason);
     for (const ch of hostChannels.values()) {
       for (let i = ch.pendingQueue.length - 1; i >= 0; i -= 1) {
         const item = ch.pendingQueue[i];
@@ -488,6 +574,57 @@ export function createBridgeGateway({
     const sessionWs = getSessionWorkspace(cleanHostId, localConvId, tokenId);
     const effectiveWorkspaceRoot = String(workspaceRoot || "").trim() || String(workspaceDir || "").trim() || host.workspaceDir || "";
     const effectiveWorkspaceDir = sessionWs || String(workspaceDir || "").trim() || host.workspaceDir || "";
+
+    // Server-side `path.resolve` containment check BEFORE dispatching to EXE (dual-end enforcement!)
+    if (effectivePerm !== "full_unrestricted" && effectiveWorkspaceRoot) {
+      let pathToCheck = null;
+      if (["fs_list", "fs_list_detail", "fs_read", "fs_write"].includes(cleanAction)) {
+        pathToCheck = args?.path ?? ".";
+      } else if (cleanAction === "set_workspace") {
+        pathToCheck = args?.path ?? args?.workspace_dir ?? "";
+      } else if (cleanAction === "shell_exec") {
+        const reqCwd = typeof args?.cwd === "string" ? args.cwd.trim() : "";
+        pathToCheck = reqCwd || effectiveWorkspaceDir || ".";
+      } else if (cleanAction === "open_app") {
+        const rawTarget = String(args?.target ?? "").trim();
+        const low = rawTarget.toLowerCase();
+        if (rawTarget && !low.startsWith("http://") && !low.startsWith("https://") && !low.startsWith("mailto:")) {
+          pathToCheck = rawTarget;
+        }
+      }
+      if (pathToCheck !== null) {
+        const pathCheck = validateBridgePath({
+          rawPath: pathToCheck,
+          cwd: effectiveWorkspaceDir,
+          sandboxRoot: effectiveWorkspaceRoot,
+          permissionMode: effectivePerm,
+        });
+        if (!pathCheck.ok) {
+          bridgeStore.recordAuditLog({
+            callId: resolvedCallId,
+            hostId: cleanHostId,
+            tokenId,
+            callerUserId,
+            localConvId,
+            action: cleanAction,
+            status: "denied",
+            durationMs: 0,
+            reason: pathCheck.reason,
+          });
+          return {
+            call_id: resolvedCallId,
+            status: "denied",
+            exit_code: null,
+            duration_ms: 0,
+            truncated: false,
+            output: "",
+            stderr: pathCheck.error,
+            reason: pathCheck.reason,
+          };
+        }
+      }
+    }
+
     const command = signOutgoingCommand(cleanHostId, {
       dispatchId,
       callId: resolvedCallId,
@@ -625,13 +762,42 @@ export function createBridgeGateway({
     }
 
     const finalResult = await resultPromise;
-    if (cleanAction === "set_workspace" && finalResult?.status === "ok" && finalResult?.output) {
-      try {
-        const parsed = JSON.parse(finalResult.output);
-        if (parsed && typeof parsed.workspace_dir === "string" && parsed.workspace_dir.trim()) {
-          setSessionWorkspace(cleanHostId, parsed.workspace_dir.trim(), localConvId, tokenId);
-        }
-      } catch {}
+    let nextSessionCwd = "";
+    if (cleanAction === "set_workspace" && finalResult?.status === "ok") {
+      if (typeof finalResult.cwd === "string" && finalResult.cwd.trim()) {
+        nextSessionCwd = finalResult.cwd.trim();
+      } else if (finalResult.output) {
+        try {
+          const parsed = JSON.parse(finalResult.output);
+          if (parsed && typeof parsed.workspace_dir === "string" && parsed.workspace_dir.trim()) {
+            nextSessionCwd = parsed.workspace_dir.trim();
+          }
+        } catch {}
+      }
+    } else if (cleanAction === "shell_exec" && typeof finalResult?.cwd === "string" && finalResult.cwd.trim()) {
+      nextSessionCwd = finalResult.cwd.trim();
+    } else if (cleanAction === "fs_list_detail" && finalResult?.status === "ok" && args?.sync_cwd === true) {
+      if (typeof finalResult.cwd === "string" && finalResult.cwd.trim()) {
+        nextSessionCwd = finalResult.cwd.trim();
+      } else if (finalResult.output) {
+        try {
+          const parsed = JSON.parse(finalResult.output);
+          if (parsed && typeof parsed.cwd === "string" && parsed.cwd.trim()) {
+            nextSessionCwd = parsed.cwd.trim();
+          }
+        } catch {}
+      }
+    }
+    if (nextSessionCwd) {
+      const cwdCheck = validateBridgePath({
+        rawPath: nextSessionCwd,
+        cwd: effectiveWorkspaceDir,
+        sandboxRoot: effectiveWorkspaceRoot,
+        permissionMode: effectivePerm,
+      });
+      if (cwdCheck.ok) {
+        setSessionWorkspace(cleanHostId, nextSessionCwd, localConvId, tokenId);
+      }
     }
     return finalResult;
   }
@@ -742,21 +908,6 @@ export function createBridgeGateway({
       }
     }
 
-    const rawOut = truncateBridgeOutput(body.output ?? "", MAX_OUTPUT_BYTES);
-    const rawErr = truncateBridgeOutput(body.stderr ?? "", MAX_OUTPUT_BYTES);
-    const normalized = {
-      call_id: callId,
-      status: ["ok", "error", "timeout", "denied"].includes(String(body.status || "").toLowerCase())
-        ? String(body.status).toLowerCase()
-        : "ok",
-      exit_code: body.exit_code === null || body.exit_code === undefined ? null : Number(body.exit_code),
-      duration_ms: Math.max(0, Math.round(Number(body.duration_ms ?? body.durationMs ?? 0) || 0)),
-      truncated: Boolean(body.truncated || rawOut.truncated || rawErr.truncated),
-      output: rawOut.text,
-      stderr: rawErr.text,
-      reason: String(body.reason ?? "").slice(0, 240),
-    };
-
     const dispatchId = String(body.dispatch_id ?? body.dispatchId ?? "").trim();
     let entry = dispatchId ? inFlightCalls.get(`${cleanHostId}:${dispatchId}`) : null;
     if (!entry) {
@@ -768,6 +919,25 @@ export function createBridgeGateway({
         }
       }
     }
+
+    const outByteLimit = entry?.action === "fs_list_detail" ? MAX_FS_LIST_DETAIL_BYTES : MAX_OUTPUT_BYTES;
+    const rawOut = truncateBridgeOutput(body.output ?? "", outByteLimit);
+    const rawErr = truncateBridgeOutput(body.stderr ?? "", MAX_OUTPUT_BYTES);
+    const reportedCwd = typeof body.cwd === "string" ? body.cwd.trim().slice(0, 500) : "";
+    const normalized = {
+      call_id: callId,
+      status: ["ok", "error", "timeout", "denied"].includes(String(body.status || "").toLowerCase())
+        ? String(body.status).toLowerCase()
+        : "ok",
+      exit_code: body.exit_code === null || body.exit_code === undefined ? null : Number(body.exit_code),
+      duration_ms: Math.max(0, Math.round(Number(body.duration_ms ?? body.durationMs ?? 0) || 0)),
+      truncated: Boolean(body.truncated || rawOut.truncated || rawErr.truncated),
+      output: rawOut.text,
+      stderr: rawErr.text,
+      reason: String(body.reason ?? "").slice(0, 240),
+      ...(reportedCwd ? { cwd: reportedCwd } : {}),
+    };
+
     const completedKey = dispatchId ? `${cleanHostId}:${dispatchId}` : `${cleanHostId}:${callId}`;
     if (!entry) {
       // Idempotent acknowledgement if already completed earlier
@@ -806,6 +976,589 @@ export function createBridgeGateway({
 
     entry.resolve(normalized);
     return { ok: true, accepted: true, duplicate: false };
+  }
+
+  // ==================== ZERO-DISK STREAMING RENDEZVOUS (DOWNLOAD & UPLOAD) ====================
+
+  function assertHostOnlineForStream(host) {
+    if (!host) {
+      throw createGatewayError(404, "NOT_FOUND", "目标桥接主机不存在", { reason: "host_not_found" });
+    }
+    if (host.paused) {
+      throw createGatewayError(403, "FORBIDDEN", "目标桥接主机已暂停接入", { reason: "host_paused" });
+    }
+    if (!host.online) {
+      const ch = hostChannels.get(host.hostId);
+      const hasLive = Boolean(ch && (ch.pollWaiters.length > 0 || (ch.wsSocket && !ch.wsSocket.destroyed)));
+      if (!hasLive) {
+        throw createGatewayError(503, "HOST_OFFLINE", "本地桥接主机当前离线", { reason: "host_offline" });
+      }
+    }
+  }
+
+  /**
+   * Opens a zero-disk streaming download rendezvous (`GET /api/bridge/v1/file`):
+   * dispatches `file_download_stream` to EXE, and pipes EXE's reverse POST body straight into `browserRes`.
+   */
+  async function openDownloadStream({
+    hostId,
+    tokenId = "",
+    callerUserId = "",
+    localConvId = "",
+    rawPath = "",
+    permissionMode = "",
+    workspaceDir = "",
+    workspaceRoot = "",
+    inline = false,
+    browserRes,
+    connectTimeoutMs = 30_000,
+  } = {}) {
+    if (!isMaster) {
+      throw createGatewayError(400, "FORBIDDEN", "从节点不支持本地桥接文件流式转发");
+    }
+    const cleanHostId = String(hostId ?? "").trim();
+    const host = bridgeStore.getHostById(cleanHostId);
+    assertHostOnlineForStream(host);
+
+    const effectivePerm = permissionMode || host.permissionMode || "workspace_standard";
+    const sessionWs = getSessionWorkspace(cleanHostId, localConvId, tokenId);
+    const effectiveRoot = String(workspaceRoot || "").trim() || String(workspaceDir || "").trim() || host.workspaceDir || "";
+    const effectiveWs = String(workspaceDir || "").trim() || sessionWs || host.workspaceDir || "";
+
+    const pathStr = String(rawPath ?? "").trim();
+    if (!pathStr) {
+      throw createGatewayError(400, "FORBIDDEN", "缺少目标文件路径 path", { reason: "missing_path" });
+    }
+
+    const pathCheck = validateBridgePath({
+      rawPath: pathStr,
+      cwd: effectiveWs,
+      sandboxRoot: effectiveRoot,
+      permissionMode: effectivePerm,
+    });
+    if (!pathCheck.ok) {
+      bridgeStore.recordAuditLog({
+        callId: "dl_denied",
+        hostId: cleanHostId,
+        tokenId,
+        callerUserId,
+        localConvId,
+        action: "file_download_stream",
+        status: "denied",
+        durationMs: 0,
+        reason: pathCheck.reason,
+      });
+      throw createGatewayError(403, "FORBIDDEN", pathCheck.error, { reason: pathCheck.reason });
+    }
+
+    const streamId = `st_dl_${crypto.randomBytes(12).toString("hex")}`;
+    const callId = `dl_${crypto.randomBytes(6).toString("hex")}`;
+    const dispatchId = `dsp_${crypto.randomBytes(8).toString("hex")}`;
+    const startedAt = now();
+
+    let resolveDone;
+    let rejectDone;
+    const donePromise = new Promise((resolve, reject) => {
+      resolveDone = resolve;
+      rejectDone = reject;
+    });
+
+    const entry = {
+      streamId,
+      callId,
+      hostId: cleanHostId,
+      tokenId: String(tokenId || ""),
+      callerUserId: String(callerUserId || ""),
+      localConvId: String(localConvId || ""),
+      inline: Boolean(inline),
+      browserRes,
+      hostReq: null,
+      startedAt,
+      connected: false,
+      settled: false,
+      connectTimer: null,
+      onResClose: null,
+      cleanup() {
+        clearTimeout(entry.connectTimer);
+        if (entry.onResClose) {
+          browserRes.off("close", entry.onResClose);
+          entry.onResClose = null;
+        }
+        activeDownloadStreams.delete(streamId);
+      },
+      succeed(info = {}) {
+        if (entry.settled) return;
+        entry.settled = true;
+        entry.cleanup();
+        resolveDone(info);
+      },
+      fail(err) {
+        if (entry.settled) return;
+        entry.settled = true;
+        entry.cleanup();
+        try {
+          entry.hostReq?.destroy?.();
+        } catch {}
+        rejectDone(err);
+      },
+    };
+
+    entry.onResClose = () => {
+      if (!browserRes.writableEnded && !entry.settled) {
+        entry.fail(createGatewayError(499, "CLIENT_ABORTED", "浏览器已中断文件下载", { reason: "client_aborted" }));
+      }
+    };
+    browserRes.once("close", entry.onResClose);
+
+    entry.connectTimer = setTimeout(() => {
+      bridgeStore.recordAuditLog({
+        callId,
+        hostId: cleanHostId,
+        tokenId,
+        callerUserId,
+        localConvId,
+        action: "file_download_stream",
+        status: "timeout",
+        durationMs: Math.max(0, now() - startedAt),
+        reason: "stream_connect_timeout",
+      });
+      entry.fail(createGatewayError(504, "STREAM_TIMEOUT", "等待本机回传文件流超时", { reason: "stream_connect_timeout" }));
+    }, Math.max(2000, Number(connectTimeoutMs) || 30_000));
+    entry.connectTimer.unref?.();
+
+    activeDownloadStreams.set(streamId, entry);
+
+    const command = signOutgoingCommand(cleanHostId, {
+      dispatchId,
+      callId,
+      tokenId: String(tokenId || ""),
+      action: "file_download_stream",
+      args: { stream_id: streamId, path: pathStr },
+      permissionMode: effectivePerm,
+      workspaceDir: effectiveWs,
+      workspaceRoot: effectiveRoot,
+    });
+
+    try {
+      await deliverCommandToHost(cleanHostId, command, { maxQueueWaitMs: Math.min(queueTimeoutMs, connectTimeoutMs) });
+    } catch (err) {
+      entry.fail(err);
+    }
+
+    return donePromise;
+  }
+
+  /**
+   * Handles EXE outbound `POST /api/bridge/internal/stream-download/:streamId`:
+   * pipes raw bytes straight into waiting browser response (ZERO disk writes on server).
+   */
+  async function handleHostDownloadStreamPush(streamId, hostId, hostReq, hostRes) {
+    const cleanId = String(streamId || "").trim();
+    const entry = activeDownloadStreams.get(cleanId);
+    if (!entry || entry.hostId !== String(hostId || "").trim() || entry.connected || entry.settled) {
+      hostReq.resume();
+      return hostRes.status(404).json({ ok: false, code: "NOT_FOUND", error: "文件下载流会话不存在或已结束" });
+    }
+
+    entry.connected = true;
+    clearTimeout(entry.connectTimer);
+    entry.hostReq = hostReq;
+
+    const errStatusHdr = Number(hostReq.headers["x-bridge-stream-status"] || 0);
+    if (errStatusHdr >= 400 && errStatusHdr < 600) {
+      const errBody = await readSmallStreamJson(hostReq);
+      const reason = String(errBody?.reason || "file_stream_error");
+      const message = String(errBody?.error || "本机拒绝或无法读取该文件");
+      const dur = Math.max(0, now() - entry.startedAt);
+      bridgeStore.recordAuditLog({
+        callId: entry.callId,
+        hostId: entry.hostId,
+        tokenId: entry.tokenId,
+        callerUserId: entry.callerUserId,
+        localConvId: entry.localConvId,
+        action: "file_download_stream",
+        status: errStatusHdr === 403 ? "denied" : "error",
+        durationMs: dur,
+        reason,
+      });
+      if (!hostRes.writableEnded && !hostRes.destroyed) {
+        hostRes.status(200).json({ ok: true, forwardedError: true });
+      }
+      entry.fail(
+        createGatewayError(errStatusHdr, errStatusHdr === 403 ? "FORBIDDEN" : "NOT_FOUND", message, { reason })
+      );
+      return;
+    }
+
+    const fileName = decodeHeaderFilename(hostReq.headers["x-bridge-file-name"]);
+    const mimeType = sanitizeMimeHeader(hostReq.headers["x-bridge-content-type"]);
+    const rawSize = hostReq.headers["x-bridge-file-size"] ?? hostReq.headers["content-length"];
+    const sizeNum = rawSize !== undefined && rawSize !== "" ? Number(rawSize) : NaN;
+
+    const browserRes = entry.browserRes;
+    if (browserRes.headersSent || browserRes.writableEnded || browserRes.destroyed) {
+      hostReq.destroy();
+      entry.fail(createGatewayError(499, "CLIENT_ABORTED", "浏览器连接已关闭", { reason: "client_aborted" }));
+      return;
+    }
+
+    browserRes.status(200);
+    browserRes.setHeader("Content-Type", mimeType);
+    browserRes.setHeader("Content-Disposition", buildContentDisposition(fileName, entry.inline));
+    browserRes.setHeader("X-Content-Type-Options", "nosniff");
+    browserRes.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+    browserRes.setHeader("Pragma", "no-cache");
+    browserRes.setHeader("X-Accel-Buffering", "no");
+    browserRes.setHeader(
+      "Content-Security-Policy",
+      "sandbox; default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'"
+    );
+    if (Number.isInteger(sizeNum) && sizeNum >= 0) {
+      browserRes.setHeader("Content-Length", String(sizeNum));
+    }
+
+    try {
+      await pipeline(hostReq, browserRes);
+      const dur = Math.max(0, now() - entry.startedAt);
+      bridgeStore.recordAuditLog({
+        callId: entry.callId,
+        hostId: entry.hostId,
+        tokenId: entry.tokenId,
+        callerUserId: entry.callerUserId,
+        localConvId: entry.localConvId,
+        action: "file_download_stream",
+        status: "ok",
+        exitCode: 0,
+        durationMs: dur,
+      });
+      if (!hostRes.writableEnded && !hostRes.destroyed) {
+        hostRes.status(200).json({ ok: true, streamed: true });
+      }
+      entry.succeed({ streamed: true, fileName, mimeType });
+    } catch (pipeErr) {
+      const dur = Math.max(0, now() - entry.startedAt);
+      bridgeStore.recordAuditLog({
+        callId: entry.callId,
+        hostId: entry.hostId,
+        tokenId: entry.tokenId,
+        callerUserId: entry.callerUserId,
+        localConvId: entry.localConvId,
+        action: "file_download_stream",
+        status: "error",
+        durationMs: dur,
+        reason: String(pipeErr?.code || "stream_pipe_error"),
+      });
+      if (!hostRes.writableEnded && !hostRes.destroyed) {
+        hostRes.status(499).json({ ok: false, code: "STREAM_ABORTED", error: String(pipeErr?.message || "流转发中断") });
+      }
+      entry.fail(pipeErr);
+    }
+  }
+
+  /**
+   * Opens a zero-disk streaming upload rendezvous (`POST /api/bridge/v1/upload`):
+   * dispatches `file_upload_stream` to EXE, then pipes `sourceStream` directly into EXE's GET pull response.
+   */
+  async function openUploadStream({
+    hostId,
+    tokenId = "",
+    callerUserId = "",
+    localConvId = "",
+    targetDir = ".",
+    filename = "",
+    sourceStream,
+    contentLength = null,
+    permissionMode = "",
+    workspaceDir = "",
+    workspaceRoot = "",
+    browserRes = null,
+    connectTimeoutMs = 30_000,
+  } = {}) {
+    if (!isMaster) {
+      throw createGatewayError(400, "FORBIDDEN", "从节点不支持本地桥接文件上传");
+    }
+    const cleanHostId = String(hostId ?? "").trim();
+    const host = bridgeStore.getHostById(cleanHostId);
+    assertHostOnlineForStream(host);
+
+    const effectivePerm = permissionMode || host.permissionMode || "workspace_standard";
+    if (effectivePerm === "read_only") {
+      bridgeStore.recordAuditLog({
+        callId: "ul_denied",
+        hostId: cleanHostId,
+        tokenId,
+        callerUserId,
+        localConvId,
+        action: "file_upload_stream",
+        status: "denied",
+        durationMs: 0,
+        reason: "read_only_mode_denied",
+      });
+      throw createGatewayError(403, "FORBIDDEN", "只读模式（read_only）禁止上传或写入文件", {
+        reason: "read_only_mode_denied",
+      });
+    }
+
+    const nameCheck = sanitizeUploadFilename(filename);
+    if (!nameCheck.ok) {
+      throw createGatewayError(400, "FORBIDDEN", nameCheck.error, { reason: nameCheck.reason });
+    }
+    const cleanName = nameCheck.filename;
+
+    const sessionWs = getSessionWorkspace(cleanHostId, localConvId, tokenId);
+    const effectiveRoot = String(workspaceRoot || "").trim() || String(workspaceDir || "").trim() || host.workspaceDir || "";
+    const effectiveWs = String(workspaceDir || "").trim() || sessionWs || host.workspaceDir || "";
+    const cleanDir = String(targetDir ?? "").trim() || ".";
+
+    const dirCheck = validateBridgePath({
+      rawPath: cleanDir,
+      cwd: effectiveWs,
+      sandboxRoot: effectiveRoot,
+      permissionMode: effectivePerm,
+    });
+    if (!dirCheck.ok) {
+      bridgeStore.recordAuditLog({
+        callId: "ul_denied",
+        hostId: cleanHostId,
+        tokenId,
+        callerUserId,
+        localConvId,
+        action: "file_upload_stream",
+        status: "denied",
+        durationMs: 0,
+        reason: dirCheck.reason,
+      });
+      throw createGatewayError(403, "FORBIDDEN", dirCheck.error, { reason: dirCheck.reason });
+    }
+
+    const isWinRoot = /^[A-Za-z]:[\\/]/.test(effectiveRoot) || /^\\\\/.test(effectiveRoot);
+    const joinedTarget = isWinRoot
+      ? path.win32.join(dirCheck.resolved || cleanDir, cleanName)
+      : path.posix.join(dirCheck.resolved || cleanDir, cleanName);
+    const targetCheck = validateBridgePath({
+      rawPath: joinedTarget,
+      cwd: effectiveWs,
+      sandboxRoot: effectiveRoot,
+      permissionMode: effectivePerm,
+    });
+    if (!targetCheck.ok) {
+      bridgeStore.recordAuditLog({
+        callId: "ul_denied",
+        hostId: cleanHostId,
+        tokenId,
+        callerUserId,
+        localConvId,
+        action: "file_upload_stream",
+        status: "denied",
+        durationMs: 0,
+        reason: targetCheck.reason,
+      });
+      throw createGatewayError(403, "FORBIDDEN", targetCheck.error, { reason: targetCheck.reason });
+    }
+
+    const streamId = `st_ul_${crypto.randomBytes(12).toString("hex")}`;
+    const callId = `ul_${crypto.randomBytes(6).toString("hex")}`;
+    const dispatchId = `dsp_${crypto.randomBytes(8).toString("hex")}`;
+    const startedAt = now();
+
+    let resolveDone;
+    let rejectDone;
+    const donePromise = new Promise((resolve, reject) => {
+      resolveDone = resolve;
+      rejectDone = reject;
+    });
+
+    const entry = {
+      streamId,
+      callId,
+      hostId: cleanHostId,
+      tokenId: String(tokenId || ""),
+      callerUserId: String(callerUserId || ""),
+      localConvId: String(localConvId || ""),
+      filename: cleanName,
+      sourceStream,
+      contentLength:
+        contentLength !== null &&
+        contentLength !== undefined &&
+        String(contentLength).trim() !== "" &&
+        Number.isInteger(Number(contentLength)) &&
+        Number(contentLength) >= 0
+          ? Number(contentLength)
+          : null,
+      exeRes: null,
+      startedAt,
+      pulled: false,
+      settled: false,
+      connectTimer: null,
+      completeTimer: null,
+      onResClose: null,
+      cleanup() {
+        clearTimeout(entry.connectTimer);
+        clearTimeout(entry.completeTimer);
+        if (browserRes && entry.onResClose) {
+          browserRes.off("close", entry.onResClose);
+          entry.onResClose = null;
+        }
+        activeUploadStreams.delete(streamId);
+      },
+      succeed(result) {
+        if (entry.settled) return;
+        entry.settled = true;
+        entry.cleanup();
+        resolveDone(result);
+      },
+      fail(err) {
+        if (entry.settled) return;
+        entry.settled = true;
+        entry.cleanup();
+        try {
+          entry.exeRes?.destroy?.();
+        } catch {}
+        try {
+          if (sourceStream && !sourceStream.destroyed) {
+            if (sourceStream.socket) {
+              // Never destroy IncomingMessage socket before Express writes the 403/500 JSON error response!
+              sourceStream.resume?.();
+            } else {
+              sourceStream.destroy();
+            }
+          }
+        } catch {}
+        rejectDone(err);
+      },
+    };
+
+    if (browserRes) {
+      entry.onResClose = () => {
+        if (!browserRes.writableEnded && !entry.settled) {
+          entry.fail(createGatewayError(499, "CLIENT_ABORTED", "浏览器已中断文件上传", { reason: "client_aborted" }));
+        }
+      };
+      browserRes.once("close", entry.onResClose);
+    }
+
+    entry.connectTimer = setTimeout(() => {
+      bridgeStore.recordAuditLog({
+        callId,
+        hostId: cleanHostId,
+        tokenId,
+        callerUserId,
+        localConvId,
+        action: "file_upload_stream",
+        status: "timeout",
+        durationMs: Math.max(0, now() - startedAt),
+        reason: "stream_connect_timeout",
+      });
+      entry.fail(createGatewayError(504, "STREAM_TIMEOUT", "等待本机拉取上传文件流超时", { reason: "stream_connect_timeout" }));
+    }, Math.max(2000, Number(connectTimeoutMs) || 30_000));
+    entry.connectTimer.unref?.();
+
+    activeUploadStreams.set(streamId, entry);
+
+    const command = signOutgoingCommand(cleanHostId, {
+      dispatchId,
+      callId,
+      tokenId: String(tokenId || ""),
+      action: "file_upload_stream",
+      args: { stream_id: streamId, dir: cleanDir, filename: cleanName },
+      permissionMode: effectivePerm,
+      workspaceDir: effectiveWs,
+      workspaceRoot: effectiveRoot,
+    });
+
+    try {
+      await deliverCommandToHost(cleanHostId, command, { maxQueueWaitMs: Math.min(queueTimeoutMs, connectTimeoutMs) });
+    } catch (err) {
+      entry.fail(err);
+    }
+
+    return donePromise;
+  }
+
+  /**
+   * Handles EXE outbound `GET /api/bridge/internal/stream-upload/:streamId`:
+   * pipes browser's upload stream straight into EXE response (ZERO disk writes on server).
+   */
+  async function handleHostUploadStreamPull(streamId, hostId, _hostReq, hostRes) {
+    const cleanId = String(streamId || "").trim();
+    const entry = activeUploadStreams.get(cleanId);
+    if (!entry || entry.hostId !== String(hostId || "").trim() || entry.pulled || entry.settled) {
+      return hostRes.status(404).json({ ok: false, code: "NOT_FOUND", error: "上传流会话不存在或已结束" });
+    }
+
+    entry.pulled = true;
+    clearTimeout(entry.connectTimer);
+    entry.exeRes = hostRes;
+
+    hostRes.status(200);
+    hostRes.setHeader("Content-Type", "application/octet-stream");
+    hostRes.setHeader("Cache-Control", "private, no-store");
+    hostRes.setHeader("X-Accel-Buffering", "no");
+    if (entry.contentLength !== null) {
+      hostRes.setHeader("Content-Length", String(entry.contentLength));
+    }
+
+    try {
+      await pipeline(entry.sourceStream, hostRes);
+      if (!entry.settled) {
+        entry.completeTimer = setTimeout(() => {
+          entry.fail(createGatewayError(504, "STREAM_TIMEOUT", "等待本机确认文件落盘超时", { reason: "upload_complete_timeout" }));
+        }, 30_000);
+        entry.completeTimer.unref?.();
+      }
+    } catch (pipeErr) {
+      if (!entry.settled) {
+        entry.fail(
+          createGatewayError(502, "STREAM_ABORTED", `上传流转发中断: ${pipeErr?.message || "pipe error"}`, {
+            reason: String(pipeErr?.code || "upload_pipe_error"),
+          })
+        );
+      }
+    }
+  }
+
+  /**
+   * Handles EXE outbound `POST /api/bridge/internal/stream-upload/:streamId/complete`:
+   * settles the waiting browser `POST /api/bridge/v1/upload` response.
+   */
+  function completeHostUploadStream(streamId, hostId, body = {}) {
+    const cleanId = String(streamId || "").trim();
+    const entry = activeUploadStreams.get(cleanId);
+    if (!entry || entry.hostId !== String(hostId || "").trim()) {
+      return { ok: true, accepted: false };
+    }
+    const status = String(body.status || "error").toLowerCase();
+    const dur = Math.max(0, now() - entry.startedAt);
+    const reason = String(body.reason || "");
+
+    bridgeStore.recordAuditLog({
+      callId: entry.callId,
+      hostId: entry.hostId,
+      tokenId: entry.tokenId,
+      callerUserId: entry.callerUserId,
+      localConvId: entry.localConvId,
+      action: "file_upload_stream",
+      status: status === "ok" ? "ok" : status === "denied" ? "denied" : "error",
+      exitCode: status === "ok" ? 0 : 1,
+      durationMs: dur,
+      reason,
+    });
+
+    if (status === "ok") {
+      entry.succeed({
+        ok: true,
+        path: String(body.path || ""),
+        filename: String(body.filename || entry.filename),
+        bytes: Math.max(0, Number(body.bytes || 0)),
+        durationMs: dur,
+      });
+    } else {
+      const httpStatus = status === "denied" ? 403 : 500;
+      const errCode = status === "denied" ? "FORBIDDEN" : "UPLOAD_FAILED";
+      const errMsg = String(body.error || reason || "本机写入上传文件失败");
+      entry.fail(createGatewayError(httpStatus, errCode, errMsg, { reason: reason || "upload_failed" }));
+    }
+    return { ok: true, accepted: true };
   }
 
   /**
@@ -973,6 +1726,7 @@ export function createBridgeGateway({
     for (const entry of inFlightCalls.values()) {
       clearTimeout(entry.timer);
     }
+    cancelStreamsMatching(() => true, "gateway_disposed");
     inFlightCalls.clear();
     inFlightByConv.clear();
     drainWaitersByConv.clear();
@@ -983,6 +1737,11 @@ export function createBridgeGateway({
     dispatchCall,
     pollCommandsForHost,
     submitHostResult,
+    openDownloadStream,
+    handleHostDownloadStreamPush,
+    openUploadStream,
+    handleHostUploadStreamPull,
+    completeHostUploadStream,
     handleWebSocketUpgrade,
     hasInFlightCallsForConv,
     waitForInFlightDrain,

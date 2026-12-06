@@ -468,6 +468,22 @@ export function createBridgeSettingsView({
           });
         });
 
+        const openConsoleBtn = doc.createElement("button");
+        openConsoleBtn.type = "button";
+        openConsoleBtn.className = "gem-bridge-btn gem-bridge-btn--outline";
+        openConsoleBtn.setAttribute("data-action", "open-bridge-console");
+        openConsoleBtn.textContent = "打开网页中转台 (/bridge-console)";
+        openConsoleBtn.addEventListener("click", () => {
+          const base = getCurrentOrigin();
+          const url = `${base}/bridge-console?token=${encodeURIComponent(plaintextToken)}`;
+          if (typeof win?.open === "function") {
+            win.open(url, "_blank", "noopener,noreferrer");
+          } else {
+            void copyTextSafe(url, win, doc);
+            overlays?.toast?.("已复制网页中转台链接到剪贴板", { type: "success" });
+          }
+        });
+
         const doneBtn = doc.createElement("button");
         doneBtn.type = "button";
         doneBtn.className = "gem-bridge-btn gem-bridge-btn--subtle";
@@ -476,6 +492,7 @@ export function createBridgeSettingsView({
 
         btnRow.appendChild(copyTokBtn);
         btnRow.appendChild(copyPromptBtn);
+        btnRow.appendChild(openConsoleBtn);
         btnRow.appendChild(doneBtn);
         body.appendChild(btnRow);
       },
@@ -927,7 +944,8 @@ export function createBridgeSettingsView({
 
   function render() {
     if (!containerEl || destroyed || !doc || typeof doc.createElement !== "function") return;
-    containerEl.innerHTML = "";
+    const prevScrollTop = typeof containerEl.scrollTop === "number" ? containerEl.scrollTop : 0;
+    const frag = typeof doc.createDocumentFragment === "function" ? doc.createDocumentFragment() : null;
 
     const page = doc.createElement("div");
     page.className = "gem-bridge-page";
@@ -1497,7 +1515,17 @@ export function createBridgeSettingsView({
     }
 
     page.appendChild(layout);
-    containerEl.appendChild(page);
+    if (frag) {
+      frag.appendChild(page);
+      containerEl.innerHTML = "";
+      containerEl.appendChild(frag);
+    } else {
+      containerEl.innerHTML = "";
+      containerEl.appendChild(page);
+    }
+    if (typeof containerEl.scrollTop === "number") {
+      containerEl.scrollTop = prevScrollTop;
+    }
   }
 
   async function mount(el) {

@@ -248,6 +248,12 @@ function createAppController() {
   let dom = null;
   let unsubscribeWorkspaceStore = null;
   let scheduledUnreadPollTimer = null;
+  let workspaceEventSource = null;
+  let workspaceEventReconnectTimer = null;
+  let workspaceSyncDebounceTimer = null;
+  let workspaceFocusSyncCleanup = null;
+  let lastFocusSyncAt = 0;
+  let lastVisibleTopView = "";
 
   // Chat streaming & conversation load state
   let activeChatStream = null; // { handle, requestId, cid, modelTurnIndex, prompt, lastPayload }
@@ -638,6 +644,8 @@ function createAppController() {
       clearInterval(scheduledUnreadPollTimer);
       scheduledUnreadPollTimer = null;
     }
+    stopWorkspaceEventSync();
+    lastVisibleTopView = "";
     sidebarCtrl = null;
     turnRenderer = null;
     canvasDrawer = null;
@@ -654,6 +662,117 @@ function createAppController() {
     lastRenderedMobileAvatarUrl = null;
     chatErrorState = null;
     lastFailedSubmitPayload = null;
+  }
+
+  function stopWorkspaceEventSync() {
+    if (workspaceEventReconnectTimer) {
+      clearTimeout(workspaceEventReconnectTimer);
+      workspaceEventReconnectTimer = null;
+    }
+    if (workspaceSyncDebounceTimer) {
+      clearTimeout(workspaceSyncDebounceTimer);
+      workspaceSyncDebounceTimer = null;
+    }
+    if (workspaceEventSource) {
+      try {
+        workspaceEventSource.close();
+      } catch {}
+      workspaceEventSource = null;
+    }
+    if (typeof workspaceFocusSyncCleanup === "function") {
+      try {
+        workspaceFocusSyncCleanup();
+      } catch {}
+      workspaceFocusSyncCleanup = null;
+    }
+  }
+
+  function scheduleSilentCrossDeviceSync(ev = {}) {
+    if (currentMode !== "workspace" || !dom) return;
+    if (workspaceSyncDebounceTimer) clearTimeout(workspaceSyncDebounceTimer);
+    workspaceSyncDebounceTimer = setTimeout(() => {
+      workspaceSyncDebounceTimer = null;
+      if (currentMode !== "workspace" || !dom) return;
+      void sidebarCtrl?.loadConversations?.({ silent: true, force: false });
+      const st = appStore.getState();
+      const targetCid = String(ev?.cid || "").trim();
+      const eventReqId = String(ev?.requestId || "").trim();
+      if (ev?.reason === "conversation_deleted" && targetCid && st.cid === targetCid) {
+        resetToNewChat({ fromHistory: true });
+        return;
+      }
+      if (
+        st.view === "chat" &&
+        !st.isTemporary &&
+        targetCid &&
+        st.cid === targetCid &&
+        !convLoading &&
+        (!activeChatStream || (eventReqId && activeChatStream.requestId !== eventReqId))
+      ) {
+        if (!activeChatStream) {
+          void openConversation(st.cid, { fromHistory: true });
+        }
+      }
+    }, 220);
+  }
+
+  function startWorkspaceEventSync() {
+    stopWorkspaceEventSync();
+    if (serverNodeType === "slave" || currentMode !== "workspace") return;
+
+    const triggerFocusSync = () => {
+      if (currentMode !== "workspace" || !dom) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 5000) return;
+      lastFocusSyncAt = now;
+      void sidebarCtrl?.loadConversations?.({ silent: true, force: false });
+    };
+    if (typeof window !== "undefined" && typeof document !== "undefined") {
+      window.addEventListener("focus", triggerFocusSync);
+      document.addEventListener("visibilitychange", triggerFocusSync);
+      workspaceFocusSyncCleanup = () => {
+        window.removeEventListener("focus", triggerFocusSync);
+        document.removeEventListener("visibilitychange", triggerFocusSync);
+      };
+    }
+
+    if (typeof EventSource !== "function") return;
+    const connect = () => {
+      if (currentMode !== "workspace" || serverNodeType === "slave") return;
+      if (workspaceEventSource) {
+        try {
+          workspaceEventSource.close();
+        } catch {}
+        workspaceEventSource = null;
+      }
+      try {
+        const es = new EventSource("/api/gemini/events", { withCredentials: true });
+        workspaceEventSource = es;
+        es.addEventListener("workspace_sync", (msg) => {
+          try {
+            const payload = JSON.parse(String(msg?.data || "{}"));
+            scheduleSilentCrossDeviceSync(payload);
+          } catch {
+            scheduleSilentCrossDeviceSync({});
+          }
+        });
+        es.onerror = () => {
+          if (workspaceEventSource !== es) return;
+          try {
+            es.close();
+          } catch {}
+          workspaceEventSource = null;
+          if (currentMode === "workspace" && !workspaceEventReconnectTimer) {
+            workspaceEventReconnectTimer = setTimeout(() => {
+              workspaceEventReconnectTimer = null;
+              connect();
+            }, 3500);
+          }
+        };
+      } catch {}
+    };
+    connect();
   }
 
   function handleSessionExpired() {
@@ -1774,6 +1893,32 @@ function createAppController() {
     dom.personalizationHostEl.hidden = !isPersonal;
     if (dom.bridgeHostEl) dom.bridgeHostEl.hidden = !isBridgeView;
     dom.adminHostEl.hidden = !isAdminView;
+
+    // Trigger smooth one-shot enter animation ONLY on actual top-level view switches (zero white flash!)
+    if (lastVisibleTopView !== view) {
+      const targetEl = isChat
+        ? dom.workspaceSplitEl
+        : isSecondary
+          ? dom.secondaryHostEl
+          : isPersonal
+            ? dom.personalizationHostEl
+            : isBridgeView
+              ? dom.bridgeHostEl
+              : isAdminView
+                ? dom.adminHostEl
+                : null;
+      if (targetEl && lastVisibleTopView) {
+        targetEl.classList.remove("gem-view-enter");
+        void targetEl.offsetWidth;
+        targetEl.classList.add("gem-view-enter");
+        targetEl.addEventListener(
+          "animationend",
+          () => targetEl.classList.remove("gem-view-enter"),
+          { once: true },
+        );
+      }
+      lastVisibleTopView = view;
+    }
 
     if (dom.chatPaneEl) {
       dom.chatPaneEl.setAttribute("data-mode", mode);
@@ -3920,6 +4065,7 @@ function createAppController() {
           }),
         );
       }
+      startWorkspaceEventSync();
       void Promise.allSettled(initTasks);
     }
 
