@@ -67,30 +67,34 @@ jobs:
 
       - name: Ensure NSIS (makensis) is installed
         run: |
-          $candidates = @(
-            (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
-            "C:\Program Files (x86)\NSIS\makensis.exe",
-            "C:\Program Files\NSIS\makensis.exe"
-          ) | Where-Object { $_ -and (Test-Path $_) }
+          function Find-Makensis {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) { return $cmd.Source }
+            foreach ($p in @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe"
+            )) {
+              if (Test-Path $p) { return $p }
+            }
+            return $null
+          }
 
-          if (-not $candidates) {
+          $makensis = Find-Makensis
+          if (-not $makensis) {
             Write-Host "NSIS not found; installing via Chocolatey..."
             choco install nsis -y --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $candidates = @(
-              "C:\Program Files (x86)\NSIS\makensis.exe",
-              "C:\Program Files\NSIS\makensis.exe"
-            ) | Where-Object { Test-Path $_ }
+            $makensis = Find-Makensis
           }
 
-          if (-not $candidates) {
+          if (-not $makensis) {
             throw "makensis.exe still not found after installation."
           }
 
-          $nsisDir = Split-Path -Parent $candidates[0]
-          Write-Host "Using NSIS from: $($candidates[0])"
+          $nsisDir = Split-Path -Parent $makensis
+          Write-Host "Using NSIS from: $makensis"
           $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          & $candidates[0] /VERSION
+          & $makensis /VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run desktop JS and NSIS process-guard tests
