@@ -63,6 +63,21 @@ export function normalizePermissionMode(raw, fallback = "workspace_standard") {
   return fallback;
 }
 
+/**
+ * Clamps effective permission to the strictest (lowest-privilege) of host ceiling vs token override
+ * so a token override can narrow privileges (e.g. read_only token on a full host) but can NEVER
+ * escalate above the host's live permission ceiling.
+ */
+export function clampStrictestPermission(hostMode, tokenOverride) {
+  const hostNorm = normalizePermissionMode(hostMode, "workspace_standard");
+  if (tokenOverride === null || tokenOverride === undefined || String(tokenOverride).trim() === "") {
+    return hostNorm;
+  }
+  const tokNorm = normalizePermissionMode(tokenOverride, hostNorm);
+  const rank = (m) => (m === "read_only" ? 0 : m === "workspace_standard" ? 1 : 2);
+  return rank(hostNorm) <= rank(tokNorm) ? hostNorm : tokNorm;
+}
+
 export function normalizeAccessScope(raw, fallback = "owner_only") {
   const v = String(raw ?? "").trim().toLowerCase();
   if (BRIDGE_ACCESS_SCOPES.includes(v)) return v;
@@ -111,12 +126,19 @@ export function canonicalizeArgs(args) {
   return canonicalizeValue(args);
 }
 
-function sanitizeWorkspaceDir(raw) {
+function stripPathQuotes(raw) {
   let s = String(raw ?? "").trim();
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+  while (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+  ) {
     s = s.slice(1, -1).trim();
   }
-  return s.slice(0, 500);
+  return s;
+}
+
+function sanitizeWorkspaceDir(raw) {
+  return stripPathQuotes(raw).slice(0, 500);
 }
 
 /**
@@ -172,12 +194,18 @@ export function validateBridgePath({
   permissionMode = "workspace_standard",
 } = {}) {
   const rawStr = String(rawPath ?? "");
-  if (rawStr.includes("\0")) {
+  const cwdStr = String(cwd ?? "");
+  const rootStr = String(sandboxRoot ?? "");
+  if (rawStr.includes("\0") || cwdStr.includes("\0") || rootStr.includes("\0")) {
     return { ok: false, reason: "invalid_path", error: "非法路径（包含 NUL 字节）" };
   }
-  const cleanRaw = sanitizeWorkspaceDir(rawStr);
-  const cleanCwd = sanitizeWorkspaceDir(cwd);
-  const cleanRoot = sanitizeWorkspaceDir(sandboxRoot);
+  if (rawStr.length > 4096 || cwdStr.length > 4096 || rootStr.length > 4096) {
+    return { ok: false, reason: "invalid_path", error: "非法路径（长度超过 4096 字符上限）" };
+  }
+  // Never truncate rawPath before path.resolve (prevents 500-char padding bypasses) and match Rust's quote-stripping loop.
+  const cleanRaw = stripPathQuotes(rawStr);
+  const cleanCwd = stripPathQuotes(cwdStr);
+  const cleanRoot = stripPathQuotes(rootStr);
   const mode = normalizePermissionMode(permissionMode, "workspace_standard");
 
   if (mode === "full_unrestricted" || !cleanRoot) {
@@ -190,7 +218,7 @@ export function validateBridgePath({
     const cwdWin = cleanCwd ? cleanCwd.replace(/\//g, "\\") : "";
     const rawWin = cleanRaw ? cleanRaw.replace(/\//g, "\\") : "";
 
-    if (rawWin && /^[A-Za-z]:(?![\\])/.test(rawWin)) {
+    if ((rawWin && /^[A-Za-z]:(?![\\])/.test(rawWin)) || (cwdWin && /^[A-Za-z]:(?![\\])/.test(cwdWin))) {
       return {
         ok: false,
         reason: "sandbox_denied",
@@ -807,7 +835,10 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
       }
     } catch {}
 
-    const effectivePermissionMode = tokenRow.permission_mode_override || hostRow.permission_mode;
+    const effectivePermissionMode = clampStrictestPermission(
+      hostRow.permission_mode,
+      tokenRow.permission_mode_override
+    );
     const effectiveAccessScope = tokenRow.access_scope_override || hostRow.access_scope;
 
     if (effectiveAccessScope === "owner_only") {
@@ -860,7 +891,10 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
     return {
       token: formatTokenRow(row),
       host: formatHostRow(hostRow),
-      effectivePermissionMode: row.permission_mode_override || hostRow.permission_mode,
+      effectivePermissionMode: clampStrictestPermission(
+        hostRow.permission_mode,
+        row.permission_mode_override
+      ),
       effectiveAccessScope: row.access_scope_override || hostRow.access_scope,
       tokenWorkspaceDir: row.workspace_dir || "",
       effectiveWorkspaceDir: row.workspace_dir || hostRow.workspace_dir || "",

@@ -1356,6 +1356,15 @@ export function createBridgeGateway({
       throw createGatewayError(403, "FORBIDDEN", targetCheck.error, { reason: targetCheck.reason });
     }
 
+    if (sourceStream?.errored) {
+      throw sourceStream.errored;
+    }
+    if (sourceStream?.destroyed && !sourceStream.readableEnded) {
+      throw createGatewayError(400, "STREAM_ABORTED", "上传数据流已提前终止", {
+        reason: "source_stream_destroyed",
+      });
+    }
+
     const streamId = `st_ul_${crypto.randomBytes(12).toString("hex")}`;
     const callId = `ul_${crypto.randomBytes(6).toString("hex")}`;
     const dispatchId = `dsp_${crypto.randomBytes(8).toString("hex")}`;
@@ -1392,12 +1401,17 @@ export function createBridgeGateway({
       connectTimer: null,
       completeTimer: null,
       onResClose: null,
+      onSourceError: null,
       cleanup() {
         clearTimeout(entry.connectTimer);
         clearTimeout(entry.completeTimer);
         if (browserRes && entry.onResClose) {
           browserRes.off("close", entry.onResClose);
           entry.onResClose = null;
+        }
+        if (sourceStream && entry.onSourceError) {
+          sourceStream.off?.("error", entry.onSourceError);
+          entry.onSourceError = null;
         }
         activeUploadStreams.delete(streamId);
       },
@@ -1435,6 +1449,21 @@ export function createBridgeGateway({
         }
       };
       browserRes.once("close", entry.onResClose);
+    }
+
+    if (sourceStream && typeof sourceStream.on === "function") {
+      entry.onSourceError = (streamErr) => {
+        if (!entry.settled) {
+          entry.fail(
+            streamErr && Number.isInteger(streamErr.status)
+              ? streamErr
+              : createGatewayError(400, "STREAM_ABORTED", String(streamErr?.message || "上传数据流异常中断"), {
+                  reason: String(streamErr?.code || "source_stream_error"),
+                })
+          );
+        }
+      };
+      sourceStream.on("error", entry.onSourceError);
     }
 
     entry.connectTimer = setTimeout(() => {

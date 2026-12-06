@@ -95,14 +95,38 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// Resolves a path by canonicalizing its deepest existing ancestor and lexically collapsing
-/// remaining segments (`..`, `.`) without allowing escape above the root.
-fn canonicalize_lexically(path: &Path) -> PathBuf {
-    // First collapse lexical `.` / `..` cleanly on an absolute or relative path
-    let mut existing = path.to_path_buf();
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(normalized.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    normalized.pop();
+                } else if !normalized.has_root()
+                    && !matches!(normalized.components().next(), Some(Component::Prefix(_)))
+                {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn canonicalize_lexically_depth(path: &Path, depth: u8) -> PathBuf {
+    // Step 1: Collapse lexical `.` / `..` BEFORE walking ancestors so paths like
+    // `junction/nonexistent/../secret.txt` never stop `file_name()` on a trailing `..` and skip `fs::canonicalize`.
+    let mut existing = normalize_lexical(path);
     let mut tail_rev: Vec<std::ffi::OsString> = Vec::new();
 
     while !existing.exists() {
+        // Also stop at dangling symlinks / NTFS junctions so their target is resolved & checked!
+        if fs::read_link(&existing).is_ok() {
+            break;
+        }
         match existing.file_name() {
             Some(name) => {
                 tail_rev.push(name.to_os_string());
@@ -118,6 +142,21 @@ fn canonicalize_lexically(path: &Path) -> PathBuf {
         fs::canonicalize(&existing)
             .map(|p| strip_verbatim_prefix(&p))
             .unwrap_or_else(|_| strip_verbatim_prefix(&existing))
+    } else if depth < 16 {
+        if let Ok(link_target) = fs::read_link(&existing) {
+            let clean_target = strip_verbatim_prefix(&link_target);
+            let resolved_link = if clean_target.is_absolute() {
+                clean_target
+            } else {
+                existing
+                    .parent()
+                    .map(|p| p.join(&clean_target))
+                    .unwrap_or(clean_target)
+            };
+            canonicalize_lexically_depth(&resolved_link, depth + 1)
+        } else {
+            strip_verbatim_prefix(&existing)
+        }
     } else {
         strip_verbatim_prefix(&existing)
     };
@@ -130,18 +169,13 @@ fn canonicalize_lexically(path: &Path) -> PathBuf {
         rebuilt.push(seg);
     }
 
-    // Final strict lexical normalization handling any remaining `.` or `..`
-    let mut normalized = PathBuf::new();
-    for comp in rebuilt.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
+    normalize_lexical(&rebuilt)
+}
+
+/// Resolves a path by lexically normalizing `.`/`..`, canonicalizing its deepest existing ancestor
+/// (and resolving dangling symlinks/NTFS junctions), and re-appending remaining segments.
+fn canonicalize_lexically(path: &Path) -> PathBuf {
+    canonicalize_lexically_depth(path, 0)
 }
 
 fn path_starts_with_ci(child: &Path, base: &Path) -> bool {
@@ -182,7 +216,20 @@ pub fn resolve_target_path(
         let r = sanitize_workspace_dir(sandbox_root);
         if r.is_empty() { clean_ws.clone() } else { r }
     };
-    let ws = PathBuf::from(&clean_ws);
+    let ws = if clean_ws.is_empty() {
+        dirs::home_dir()
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    PathBuf::from(r"C:\")
+                } else {
+                    PathBuf::from("/")
+                }
+            })
+    } else {
+        PathBuf::from(&clean_ws)
+    };
     let candidate = if trimmed.is_empty() || trimmed == "." {
         ws.clone()
     } else {
@@ -246,15 +293,17 @@ pub fn guess_mime_type(path: &Path) -> &'static str {
 }
 
 pub fn sanitize_upload_filename(raw_name: &str) -> Result<String, String> {
-    let trimmed = raw_name.trim().replace('\0', "");
+    let trimmed = raw_name.trim().to_string();
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
+        || trimmed.len() > 255
+        || trimmed.chars().any(|c| (c as u32) < 0x20)
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains(':')
     {
-        return Err("非法文件名（禁止包含路径分隔符或相对目录跳转）".to_string());
+        return Err("非法文件名（禁止包含路径分隔符、控制字符或相对目录跳转）".to_string());
     }
     Ok(trimmed)
 }
@@ -486,7 +535,7 @@ async fn execute_shell_command(
 ) -> (String, Option<i32>, String, String, bool, String, Option<String>) {
     let clamped_sec = timeout_sec.clamp(1, MAX_SHELL_TIMEOUT_SEC);
     let clean_cmd = command_str.replace('\0', "");
-    let mut temp_script_path: Option<PathBuf> = None;
+    let mut temp_script_paths: Vec<PathBuf> = Vec::new();
     let cwd_sentinel_path = std::env::temp_dir().join(format!(
         "g2g_cwd_{}_{}.txt",
         std::process::id(),
@@ -496,15 +545,21 @@ async fn execute_shell_command(
 
     let mut cmd = if cfg!(windows) {
         if shell_kind.eq_ignore_ascii_case("cmd") {
-            let tmp_file = std::env::temp_dir().join(format!(
-                "g2g_bridge_{}_{}.cmd",
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ));
-            let cmd_script = format!(
-                "@echo off\r\nchcp 65001 >nul\r\n{clean_cmd}\r\nset \"_g2g_ec=%ERRORLEVEL%\"\r\ncd > \"{cwd_sentinel_str}\"\r\nexit /b %_g2g_ec%\r\n"
+            // Normalize LF -> CRLF and invoke user commands via `call "<user_cmd>"` from an outer wrapper so:
+            // 1. Calling other `.cmd`/`.bat` tools (`npm`, `npx`, `yarn`, `mvn`, `code`) returns cleanly to capture `cwd` & `%ERRORLEVEL%`!
+            // 2. Explicit `exit /b N` in user commands still persists `cwd` and returns exact exit code `N`!
+            let uid = uuid::Uuid::new_v4().simple().to_string();
+            let user_file = std::env::temp_dir().join(format!("g2g_cmd_user_{}_{}.cmd", std::process::id(), uid));
+            let wrapper_file = std::env::temp_dir().join(format!("g2g_cmd_wrap_{}_{}.cmd", std::process::id(), uid));
+            let cmd_crlf = clean_cmd.replace("\r\n", "\n").replace('\n', "\r\n");
+            let user_body = format!("{cmd_crlf}\r\n");
+            let user_file_str = user_file.to_string_lossy().to_string();
+            let wrapper_body = format!(
+                "@echo off\r\nchcp 65001 >nul\r\ncall \"{user_file_str}\"\r\nset \"_g2g_ec=%ERRORLEVEL%\"\r\ncd > \"{cwd_sentinel_str}\"\r\nexit /b %_g2g_ec%\r\n"
             );
-            if let Err(e) = fs::write(&tmp_file, cmd_script.as_bytes()) {
+            if let Err(e) = fs::write(&user_file, user_body.as_bytes()).and_then(|_| fs::write(&wrapper_file, wrapper_body.as_bytes())) {
+                let _ = fs::remove_file(&user_file);
+                let _ = fs::remove_file(&wrapper_file);
                 return (
                     "error".to_string(),
                     None,
@@ -515,14 +570,15 @@ async fn execute_shell_command(
                     None,
                 );
             }
-            temp_script_path = Some(tmp_file.clone());
+            temp_script_paths.push(user_file);
+            temp_script_paths.push(wrapper_file.clone());
             let mut c = Command::new("cmd.exe");
-            c.args(["/D", "/C", &tmp_file.to_string_lossy()]);
+            c.args(["/D", "/C", &wrapper_file.to_string_lossy()]);
             c
         } else {
             let ps_cwd_escaped = cwd_sentinel_str.replace('\'', "''");
             let utf8_wrapped = format!(
-                "$ProgressPreference = 'SilentlyContinue'; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\ntry {{\n{clean_cmd}\n}} finally {{\n  try {{ $loc = Get-Location; $p = if ($loc.ProviderPath) {{ $loc.ProviderPath }} else {{ $loc.Path }}; [System.IO.File]::WriteAllText('{ps_cwd_escaped}', $p, [System.Text.Encoding]::UTF8) }} catch {{}}\n}}\n"
+                "$ProgressPreference = 'SilentlyContinue'; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $global:LASTEXITCODE = 0; $_g2g_ok = $true;\ntry {{\n{clean_cmd}\n$_g2g_ok = $?\n}} finally {{\n  try {{ $loc = Get-Location; $p = if ($loc.ProviderPath) {{ $loc.ProviderPath }} else {{ $loc.Path }}; [System.IO.File]::WriteAllText('{ps_cwd_escaped}', $p, [System.Text.Encoding]::UTF8) }} catch {{}}\n}}\nif (-not $_g2g_ok) {{ if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\n"
             );
             // Always execute via an isolated UTF-8 BOM temp `.ps1` file (`-File`) instead of `-EncodedCommand`:
             // 1. Eliminates Windows PowerShell 5.1's forced `#< CLIXML ...>` XML serialization on stderr for Write-Host / Progress / Information records.
@@ -546,7 +602,7 @@ async fn execute_shell_command(
                     None,
                 );
             }
-            temp_script_path = Some(tmp_file.clone());
+            temp_script_paths.push(tmp_file.clone());
             let mut c = Command::new("powershell.exe");
             c.args([
                 "-NoProfile",
@@ -585,7 +641,7 @@ async fn execute_shell_command(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            if let Some(ref p) = temp_script_path {
+            for p in &temp_script_paths {
                 let _ = fs::remove_file(p);
             }
             let _ = fs::remove_file(&cwd_sentinel_path);
@@ -688,7 +744,7 @@ async fn execute_shell_command(
         }
     };
 
-    if let Some(ref p) = temp_script_path {
+    for p in &temp_script_paths {
         let _ = fs::remove_file(p);
     }
     let _ = fs::remove_file(&cwd_sentinel_path);
@@ -1712,5 +1768,205 @@ mod tests {
         assert!(sanitize_upload_filename("C:evil.txt").is_err());
         assert!(sanitize_upload_filename("..").is_err());
         assert!(sanitize_upload_filename("").is_err());
+        assert!(sanitize_upload_filename("bad\nname.txt").is_err());
+    }
+
+    #[tokio::test]
+    async fn cmd_batch_subcall_and_powershell_exit_codes_preserve_cwd_and_status() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("sandbox");
+        let sub = ws.join("sub_beta");
+        fs::create_dir_all(&sub).unwrap();
+        // Create a local helper `.cmd` file to mimic `npm.cmd` / `yarn.cmd` batch-to-batch chaining!
+        let helper_cmd = sub.join("helper_tool.cmd");
+        fs::write(&helper_cmd, "@echo HELPER_BATCH_RAN\r\n@exit /b 0\r\n").unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // 1. CMD calling another `.cmd` without `call` MUST still persist `cwd` via outer wrapper!
+        let cmd_batch = execute_bridge_action_scoped(
+            "cmd_batch_1",
+            "shell_exec",
+            &json!({ "command": "cd sub_beta && helper_tool.cmd", "shell": "cmd" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(cmd_batch.status, "ok", "cmd batch failed: {:?}", cmd_batch);
+        assert!(cmd_batch.output.contains("HELPER_BATCH_RAN"));
+        assert!(
+            cmd_batch
+                .cwd
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with("sub_beta"),
+            "CMD lost persistent cwd after invoking .cmd tool: {:?}",
+            cmd_batch.cwd
+        );
+
+        // 2. CMD LF-only multiline with explicit `exit /b 5` MUST preserve both exit_code=5 and updated cwd!
+        let cmd_exit = execute_bridge_action_scoped(
+            "cmd_exit_5",
+            "shell_exec",
+            &json!({ "command": "cd sub_beta\nexit /b 5", "shell": "cmd" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(cmd_exit.status, "error");
+        assert_eq!(cmd_exit.exit_code, Some(5));
+        assert!(
+            cmd_exit
+                .cwd
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with("sub_beta"),
+            "CMD lost cwd on exit /b 5: {:?}",
+            cmd_exit.cwd
+        );
+
+        // 3. PowerShell failing native command `cmd /c exit 7` MUST propagate exit_code=7 and status=error while keeping cwd!
+        let ps_native_err = execute_bridge_action_scoped(
+            "ps_exit_7",
+            "shell_exec",
+            &json!({ "command": "cd sub_beta; cmd /c exit 7", "shell": "powershell" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(ps_native_err.status, "error", "expected error on native exit 7: {:?}", ps_native_err);
+        assert_eq!(ps_native_err.exit_code, Some(7));
+        assert!(
+            ps_native_err
+                .cwd
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with("sub_beta"),
+            "PS lost cwd on native exit 7: {:?}",
+            ps_native_err.cwd
+        );
+
+        // 4. PowerShell non-terminating cmdlet error MUST propagate non-zero exit code (not green ok)!
+        let ps_cmdlet_err = execute_bridge_action_scoped(
+            "ps_cmdlet_err",
+            "shell_exec",
+            &json!({ "command": "Get-Item nonexistent_bridge_target_xyz_999", "shell": "powershell" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(ps_cmdlet_err.status, "error", "expected error on failed cmdlet: {:?}", ps_cmdlet_err);
+        assert_eq!(ps_cmdlet_err.exit_code, Some(1));
+
+        // 5. Empty workspace_dir under FullUnrestricted MUST resolve "." to a valid existing directory!
+        let empty_ws_list = execute_bridge_action_scoped(
+            "list_empty_ws",
+            "fs_list_detail",
+            &json!({ "path": "." }),
+            &PermissionMode::FullUnrestricted,
+            "",
+            "",
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(empty_ws_list.status, "ok", "empty workspace_dir list failed: {:?}", empty_ws_list);
+        assert!(empty_ws_list.cwd.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ntfs_junction_and_trailing_dotdot_escape_are_strictly_blocked() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("sandbox");
+        let outside = dir.path().join("outside");
+        let dangling_target = dir.path().join("will_be_deleted");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dangling_target).unwrap();
+        fs::write(outside.join("secret.txt"), "TOP_SECRET_OUTSIDE").unwrap();
+
+        let junc = ws.join("junc_out");
+        let dangling_junc = ws.join("junc_dangling");
+        let st1 = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &junc.to_string_lossy(), &outside.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(st1.success(), "mklink /J failed");
+        let st2 = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &dangling_junc.to_string_lossy(), &dangling_target.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(st2.success(), "mklink /J dangling failed");
+        fs::remove_dir(&dangling_target).unwrap();
+
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // Direct read via junction -> MUST be denied
+        let r1 = execute_bridge_action_scoped(
+            "j1",
+            "fs_read",
+            &json!({ "path": "junc_out/secret.txt" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(r1.status, "denied", "junction direct read should be denied: {:?}", r1);
+
+        // Trailing `..` bypass `junc_out/nonexistent/../secret.txt` -> MUST be denied!
+        let r2 = execute_bridge_action_scoped(
+            "j2",
+            "fs_read",
+            &json!({ "path": "junc_out/nonexistent/../secret.txt" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(r2.status, "denied", "junction nonexistent/.. read bypass must be denied: {:?}", r2);
+
+        // Write via `junc_out/nonexistent/../pwned.txt` -> MUST be denied and file MUST NOT exist in outside!
+        let w1 = execute_bridge_action_scoped(
+            "j3",
+            "fs_write",
+            &json!({ "path": "junc_out/nonexistent/../pwned.txt", "content": "hacked" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(w1.status, "denied", "junction write bypass must be denied: {:?}", w1);
+        assert!(!outside.join("pwned.txt").exists());
+
+        // Dangling junction pointing outside sandbox -> MUST be denied!
+        let w2 = execute_bridge_action_scoped(
+            "j4",
+            "fs_write",
+            &json!({ "path": "junc_dangling/escaped.txt", "content": "hacked" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(w2.status, "denied", "dangling junction write must be denied: {:?}", w2);
+        assert!(!dangling_target.join("escaped.txt").exists());
+
+        // Clean up junctions before tempdir drops
+        let _ = std::process::Command::new("cmd").args(["/C", "rmdir", &junc.to_string_lossy()]).status();
+        let _ = std::process::Command::new("cmd").args(["/C", "rmdir", &dangling_junc.to_string_lossy()]).status();
     }
 }

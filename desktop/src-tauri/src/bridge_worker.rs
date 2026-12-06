@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -342,13 +342,17 @@ pub async fn handle_file_download_stream(
         }
     };
 
-    let file_size = meta.len();
+    let file_size = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .unwrap_or_else(|_| meta.len());
     let file_name = target
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "download.bin".to_string());
     let mime = guess_mime_type(&target);
-    let reader_stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let reader_stream = ReaderStream::with_capacity(file.take(file_size), 64 * 1024);
     let body = reqwest::Body::wrap_stream(reader_stream);
     let url = format!(
         "{}/api/bridge/internal/stream-download/{}",
@@ -487,6 +491,28 @@ pub async fn handle_file_upload_stream(
             return ("denied".to_string(), msg);
         }
     };
+
+    if tokio::fs::metadata(&final_target)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        let msg = format!("目标路径已存在同名目录，无法覆盖写入: {}", final_target.display());
+        let _ = report_upload_stream_complete(
+            stream_client,
+            server_url,
+            host_id,
+            host_secret,
+            stream_id,
+            json!({
+                "status": "error",
+                "reason": "target_is_directory",
+                "error": msg,
+            }),
+        )
+        .await;
+        return ("error".to_string(), "target_is_directory".to_string());
+    }
 
     if let Some(parent) = final_target.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {
@@ -1222,8 +1248,8 @@ pub fn spawn_bridge_worker(
                                     continue;
                                 }
 
-                                // 2. Verify incoming server HMAC-SHA256 & ±30s timestamp when salt is configured
-                                if !mac_key.is_empty() && !call.signature.is_empty() {
+                                // 2. Verify incoming server HMAC-SHA256 & ±30s timestamp whenever salt/mac_key is configured
+                                if !mac_key.is_empty() {
                                     let skew = (now_ms() - call.timestamp).abs();
                                     let expected = compute_bridge_hmac(
                                         &mac_key,
@@ -1233,7 +1259,10 @@ pub fn spawn_bridge_worker(
                                         &call.action,
                                         &call.args,
                                     );
-                                    if skew > HMAC_WINDOW_MS || !constant_time_eq(&expected, &call.signature) {
+                                    if call.signature.is_empty()
+                                        || skew > HMAC_WINDOW_MS
+                                        || !constant_time_eq(&expected, &call.signature)
+                                    {
                                         let act_lower = call.action.trim().to_ascii_lowercase();
                                         if act_lower == "file_download_stream" {
                                             let sid = call.args.get("stream_id").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1758,5 +1787,482 @@ mod tests {
             .find(|(line, _, _)| line.contains("/stream-download/st_dl_esc"))
             .expect("missing st_dl_esc request");
         assert!(dl_esc.1.to_ascii_lowercase().contains("x-bridge-stream-status: 403"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn streaming_blocks_ntfs_junction_escape_existing_dir_overwrite_and_handles_empty_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("sandbox");
+        let outside = dir.path().join("outside");
+        let existing_sub = ws.join("existing_dir");
+        std::fs::create_dir_all(&existing_sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"OUTSIDE_SECRET").unwrap();
+        std::fs::write(ws.join("empty.bin"), b"").unwrap();
+
+        let junc = ws.join("junc_out");
+        let st_mk = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &junc.to_string_lossy(), &outside.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(st_mk.success());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let first_line = hdr_str.lines().next().unwrap_or("").to_string();
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let low = l.to_ascii_lowercase();
+                            low.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[header_end..].to_vec();
+                    while body.len() < content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+                    cap.lock().await.push((first_line, hdr_str, body));
+                    let ok_body = r#"{"ok":true}"#;
+                    let resp_hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    );
+                    let _ = sock.write_all(resp_hdr.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = build_stream_http_client();
+        let ws_str = ws.to_string_lossy().to_string();
+
+        // 1. Junction + nonexistent/.. download escape -> denied (403)
+        let (st_dl_j, _) = handle_file_download_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_junc_dl", "path": "junc_out/nonexistent/../secret.txt" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st_dl_j, "denied");
+
+        // 2. Junction + nonexistent/.. upload escape -> denied (403)
+        let (st_ul_j, _) = handle_file_upload_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_junc_ul", "dir": "junc_out/nonexistent/..", "filename": "pwn.txt" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st_ul_j, "denied");
+        assert!(!outside.join("pwn.txt").exists());
+
+        // 3. Uploading over an existing directory fails fast with target_is_directory WITHOUT calling GET pull!
+        let (st_dir, reason_dir) = handle_file_upload_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_ul_dir", "dir": ".", "filename": "existing_dir" }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st_dir, "error");
+        assert_eq!(reason_dir, "target_is_directory");
+
+        // 4. Zero-byte file streaming download succeeds cleanly with 0 bytes!
+        let (st_empty, _) = handle_file_download_stream(
+            &client,
+            &server_url,
+            "host_1",
+            "sec_1",
+            &json!({ "stream_id": "st_dl_empty", "path": "empty.bin" }),
+            &PermissionMode::ReadOnly,
+            &ws_str,
+            &ws_str,
+        )
+        .await;
+        assert_eq!(st_empty, "ok");
+
+        srv_task.abort();
+        let reqs = captured.lock().await;
+        assert!(
+            !reqs.iter().any(|(line, _, _)| line.starts_with("GET /api/bridge/internal/stream-upload/st_ul_dir")),
+            "Must NOT pull upload stream when target is already a directory"
+        );
+        let dl_empty = reqs
+            .iter()
+            .find(|(line, _, _)| line.contains("/stream-download/st_dl_empty"))
+            .expect("missing st_dl_empty request");
+        assert_eq!(dl_empty.2.len(), 0);
+
+        let _ = std::process::Command::new("cmd").args(["/C", "rmdir", &junc.to_string_lossy()]).status();
+    }
+
+    #[tokio::test]
+    async fn live_rust_worker_paired_with_real_nodejs_bridge_server_e2e() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        // Locate repo's `server/` directory relative to CARGO_MANIFEST_DIR (`desktop/src-tauri`)
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let server_dir = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("server"))
+            .unwrap_or_default();
+        if !server_dir.join("node_modules").exists() {
+            // Skip gracefully in isolated Cargo-only builds without Node deps installed
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("sandbox");
+        let sub = ws.join("sub_live");
+        std::fs::create_dir_all(&sub).unwrap();
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x01, 0x02, 0x03, 0xFF, 0xFE,
+        ];
+        std::fs::write(sub.join("测试截图.png"), &png_bytes).unwrap();
+        std::fs::write(sub.join("empty.bin"), b"").unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+
+        let node_script = r#"
+import http from "node:http";
+import express from "express";
+import { DatabaseSync } from "node:sqlite";
+import { ensureBridgeAndMigrationSchema } from "./src/db.mjs";
+import { createBridgeStore } from "./src/bridge-store.mjs";
+import { createBridgeGateway } from "./src/bridge-gateway.mjs";
+import { createBridgeRouter } from "./src/bridge-routes.mjs";
+
+const ws = process.env.TEST_WS;
+const db = new DatabaseSync(":memory:");
+ensureBridgeAndMigrationSchema(db);
+const store = createBridgeStore(db);
+const gw = createBridgeGateway({ bridgeStore: store, nodeType: "master" });
+const bound = store.registerOrBindHost({
+  ownerUserId: "u_live",
+  deviceName: "WIN-REAL-RUST",
+  osVersion: "Windows 11",
+  workspaceDir: ws,
+  permissionMode: "workspace_standard",
+});
+store.touchHostHeartbeat(bound.host.hostId);
+const tok = store.createAccessToken({
+  hostId: bound.host.hostId,
+  ownerUserId: "u_live",
+  tokenType: "tmp",
+  ttlMs: 3600_000,
+});
+const app = express();
+app.use(createBridgeRouter({ bridgeStore: store, bridgeGateway: gw, requireAuth: (_q, _s, n) => n(), nodeType: "master" }));
+const srv = http.createServer(app);
+srv.listen(0, "127.0.0.1", () => {
+  const { port } = srv.address();
+  process.stdout.write(JSON.stringify({
+    baseUrl: `http://127.0.0.1:${port}`,
+    hostId: bound.host.hostId,
+    hostSecret: bound.hostSecret,
+    hostSecretSalt: bound.hostSecretSalt,
+    token: tok.plaintextToken,
+  }) + "\n");
+});
+process.stdin.resume();
+process.stdin.on("end", () => {
+  gw.dispose();
+  srv.closeAllConnections?.();
+  srv.close(() => process.exit(0));
+});
+"#;
+
+        let mut node_child = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", node_script])
+            .current_dir(&server_dir)
+            .env("TEST_WS", &ws_str)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn real Node.js bridge server");
+
+        let mut ready_line = String::new();
+        {
+            let mut reader = BufReader::new(node_child.stdout.take().unwrap());
+            reader.read_line(&mut ready_line).unwrap();
+        }
+        let info: Value = serde_json::from_str(ready_line.trim())
+            .unwrap_or_else(|e| panic!("invalid Node bootstrap JSON ({e}): {ready_line}"));
+        let base_url = info["baseUrl"].as_str().unwrap().to_string();
+        let host_id = info["hostId"].as_str().unwrap().to_string();
+        let host_secret = info["hostSecret"].as_str().unwrap().to_string();
+        let host_salt = info["hostSecretSalt"].as_str().unwrap().to_string();
+        let token = info["token"].as_str().unwrap().to_string();
+        let mac_key = derive_mac_key(&host_salt, &host_secret);
+
+        // Spawn real Rust worker poll loop using exact production functions & HMAC verification!
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop_flag);
+        let w_base = base_url.clone();
+        let w_hid = host_id.clone();
+        let w_sec = host_secret.clone();
+        let w_mac = mac_key.clone();
+        let w_ws = ws_str.clone();
+        let worker_task = tokio::spawn(async move {
+            let client = build_http_client();
+            let stream_client = build_stream_http_client();
+            while !stop_w.load(std::sync::atomic::Ordering::Relaxed) {
+                let resp = match client
+                    .post(format!("{w_base}/api/bridge/poll"))
+                    .header("X-Bridge-Host-Id", &w_hid)
+                    .header("X-Bridge-Host-Secret", &w_sec)
+                    .json(&json!({ "hold_ms": 300, "max": 4, "workspace_dir": w_ws }))
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r,
+                    _ => break,
+                };
+                let parsed: PollResponse = match resp.json().await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                for call in parsed.calls {
+                    // Verify real server HMAC-SHA256 signature end-to-end!
+                    let expected = compute_bridge_hmac(
+                        &w_mac,
+                        &call.call_id,
+                        &call.timestamp.to_string(),
+                        &call.nonce,
+                        &call.action,
+                        &call.args,
+                    );
+                    assert!(
+                        !call.signature.is_empty() && constant_time_eq(&expected, &call.signature),
+                        "Real server HMAC mismatch for action {}",
+                        call.action
+                    );
+                    let eff_perm = clamp_strictest_permission(
+                        &PermissionMode::WorkspaceStandard,
+                        &PermissionMode::from_wire(&call.permission_mode),
+                    );
+                    let eff_ws = if !call.workspace_dir.trim().is_empty() {
+                        call.workspace_dir.clone()
+                    } else {
+                        w_ws.clone()
+                    };
+                    let root = if !call.workspace_root.trim().is_empty() {
+                        call.workspace_root.clone()
+                    } else {
+                        w_ws.clone()
+                    };
+                    let act = call.action.to_ascii_lowercase();
+                    if act == "file_download_stream" {
+                        let sc = stream_client.clone();
+                        let u = w_base.clone();
+                        let h = w_hid.clone();
+                        let s = w_sec.clone();
+                        let a = call.args.clone();
+                        tokio::spawn(async move {
+                            handle_file_download_stream(&sc, &u, &h, &s, &a, &eff_perm, &eff_ws, &root).await;
+                        });
+                    } else if act == "file_upload_stream" {
+                        let sc = stream_client.clone();
+                        let u = w_base.clone();
+                        let h = w_hid.clone();
+                        let s = w_sec.clone();
+                        let a = call.args.clone();
+                        tokio::spawn(async move {
+                            handle_file_upload_stream(&sc, &u, &h, &s, &a, &eff_perm, &eff_ws, &root).await;
+                        });
+                    } else {
+                        let res = execute_bridge_action_scoped(
+                            &call.call_id,
+                            &call.action,
+                            &call.args,
+                            &eff_perm,
+                            &eff_ws,
+                            &root,
+                            "WIN-REAL-RUST",
+                        )
+                        .await;
+                        post_result_to_master(&client, &w_base, &w_hid, &w_sec, &w_mac, &call.dispatch_id, &res)
+                            .await
+                            .expect("post_result_to_master with real HMAC failed");
+                    }
+                }
+            }
+        });
+
+        let api = build_stream_http_client();
+
+        // 1. PowerShell `cd sub_live` + UTF-8 Chinese output -> persists cwd on real Master!
+        let r1: Value = api
+            .post(format!("{base_url}/api/bridge/v1/exec"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "command": "cd sub_live; Write-Output 'LIVE_PS_中文成功'", "shell": "powershell" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1["ok"], true, "r1 failed: {r1}");
+        assert!(r1["result"]["output"].as_str().unwrap_or("").contains("LIVE_PS_中文成功"));
+        assert!(r1["cwd"].as_str().unwrap_or("").to_ascii_lowercase().ends_with("sub_live"));
+
+        // 2. CMD inherits persistent `sub_live` cwd with chcp 65001 UTF-8!
+        let r2: Value = api
+            .post(format!("{base_url}/api/bridge/v1/exec"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "command": "cd && echo LIVE_CMD_中文成功", "shell": "cmd" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r2["ok"], true, "r2 failed: {r2}");
+        let r2_out = r2["result"]["output"].as_str().unwrap_or("");
+        assert!(r2_out.to_ascii_lowercase().contains("sub_live"), "CMD did not inherit cwd: {r2_out}");
+        assert!(r2_out.contains("LIVE_CMD_中文成功"), "CMD UTF-8 failed: {r2_out}");
+
+        // 3. PowerShell failing native exit code 9 propagates cleanly through Master!
+        let r3: Value = api
+            .post(format!("{base_url}/api/bridge/v1/exec"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "command": "cmd /c exit 9", "shell": "powershell" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r3["ok"], false);
+        assert_eq!(r3["result"]["status"], "error");
+        assert_eq!(r3["result"]["exit_code"], 9);
+
+        // 4. Real Rust ReaderStream -> Real Node.js pipeline -> Client inline PNG + 0-byte download!
+        let dl_png = api
+            .get(format!(
+                "{base_url}/api/bridge/v1/file?token={}&path={}&inline=1",
+                percent_encode_header(&token),
+                percent_encode_header("测试截图.png")
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl_png.status().as_u16(), 200);
+        assert_eq!(dl_png.headers().get("content-type").unwrap().to_str().unwrap(), "image/png");
+        assert!(dl_png.headers().get("content-disposition").unwrap().to_str().unwrap().starts_with("inline;"));
+        assert_eq!(dl_png.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+
+        let dl_zero = api
+            .get(format!(
+                "{base_url}/api/bridge/v1/file?token={}&path=empty.bin",
+                percent_encode_header(&token)
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl_zero.status().as_u16(), 200);
+        assert_eq!(dl_zero.bytes().await.unwrap().len(), 0);
+
+        // 5. Real Client -> Real Node.js pipeline -> Real Rust upload: package.json + 2MB binary!
+        let pkg_body = r#"{"name":"real-rust-node-e2e","version":"1.5.2"}"#;
+        let up_json: Value = api
+            .post(format!("{base_url}/api/bridge/v1/upload?dir=.&filename=package.json"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/octet-stream")
+            .header("X-Bridge-Upload-Mode", "raw")
+            .body(pkg_body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(up_json["ok"], true, "up_json failed: {up_json}");
+        assert_eq!(std::fs::read_to_string(sub.join("package.json")).unwrap(), pkg_body);
+
+        let big_2mb: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let up_big: Value = api
+            .post(format!(
+                "{base_url}/api/bridge/v1/upload?dir=.&filename={}",
+                percent_encode_header("大文件_2mb.bin")
+            ))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/octet-stream")
+            .header("X-Bridge-Upload-Mode", "raw")
+            .body(big_2mb.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(up_big["ok"], true, "up_big failed: {up_big}");
+        assert_eq!(up_big["bytes"].as_u64(), Some(big_2mb.len() as u64));
+        assert_eq!(std::fs::read(sub.join("大文件_2mb.bin")).unwrap(), big_2mb);
+
+        // Verify ZERO leftover .g2g_upload_*.tmp files in sub_live!
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&sub)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".g2g_upload_"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover temp files: {:?}", leftover_tmps);
+
+        stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(node_child.stdin.take());
+        let _ = worker_task.await;
+        let _ = node_child.wait();
     }
 }

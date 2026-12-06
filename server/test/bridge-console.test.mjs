@@ -4,10 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import express from "express";
 import { ensureBridgeAndMigrationSchema } from "../src/db.mjs";
 import {
+  clampStrictestPermission,
   createBridgeStore,
   sanitizeUploadFilename,
   validateBridgePath,
@@ -179,16 +181,24 @@ function startSimulatedExeWorker({
             continue;
           }
           const finalTarget = path.join(dirRes.target, nameCheck.filename);
-          const pullResp = await fetch(`${baseUrl}/api/bridge/internal/stream-upload/${sid}`, {
-            headers: {
-              "X-Bridge-Host-Id": hostId,
-              "X-Bridge-Host-Secret": hostSecret,
-            },
-          });
-          const bytes = Buffer.from(await pullResp.arrayBuffer());
-          fs.mkdirSync(path.dirname(finalTarget), { recursive: true });
-          fs.writeFileSync(finalTarget, bytes);
-          await postComplete({ status: "ok", path: finalTarget, filename: nameCheck.filename, bytes: bytes.length });
+          try {
+            const pullResp = await fetch(`${baseUrl}/api/bridge/internal/stream-upload/${sid}`, {
+              headers: {
+                "X-Bridge-Host-Id": hostId,
+                "X-Bridge-Host-Secret": hostSecret,
+              },
+            });
+            if (!pullResp.ok) {
+              await postComplete({ status: "error", reason: "stream_pull_failed", error: `HTTP ${pullResp.status}` });
+              continue;
+            }
+            const bytes = Buffer.from(await pullResp.arrayBuffer());
+            fs.mkdirSync(path.dirname(finalTarget), { recursive: true });
+            fs.writeFileSync(finalTarget, bytes);
+            await postComplete({ status: "ok", path: finalTarget, filename: nameCheck.filename, bytes: bytes.length });
+          } catch (err) {
+            await postComplete({ status: "error", reason: "stream_read_failed", error: String(err?.message || err) }).catch(() => {});
+          }
           continue;
         }
 
@@ -317,6 +327,39 @@ test("server-side validateBridgePath & sanitizeUploadFilename enforce Windows/PO
     validateBridgePath({ rawPath: "D:relative_drive.txt", cwd: "D:\\work\\app", sandboxRoot: "D:\\work\\app", permissionMode: "workspace_standard" }).ok,
     false
   );
+  // >500-char padding bypass, nested quotes differential, and drive-relative cwd MUST all be rejected!
+  assert.equal(
+    validateBridgePath({
+      rawPath: "./".repeat(260) + "../../outside/secret.txt",
+      cwd: "D:\\work\\app",
+      sandboxRoot: "D:\\work\\app",
+      permissionMode: "workspace_standard",
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateBridgePath({
+      rawPath: '""../outside/secret.txt""',
+      cwd: "D:\\work\\app",
+      sandboxRoot: "D:\\work\\app",
+      permissionMode: "workspace_standard",
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateBridgePath({
+      rawPath: ".",
+      cwd: "D:relative_cwd",
+      sandboxRoot: "D:\\work\\app",
+      permissionMode: "workspace_standard",
+    }).ok,
+    false
+  );
+  // Permission ceiling clamping: token override can narrow, NEVER escalate above host ceiling
+  assert.equal(clampStrictestPermission("read_only", "full_unrestricted"), "read_only");
+  assert.equal(clampStrictestPermission("workspace_standard", "full_unrestricted"), "workspace_standard");
+  assert.equal(clampStrictestPermission("full_unrestricted", "read_only"), "read_only");
+  assert.equal(clampStrictestPermission("full_unrestricted", null), "full_unrestricted");
   // full_unrestricted permits arbitrary paths
   assert.equal(
     validateBridgePath({ rawPath: "C:\\Windows\\System32", cwd: "D:\\work\\app", sandboxRoot: "D:\\work\\app", permissionMode: "full_unrestricted" }).ok,
@@ -598,6 +641,95 @@ test("bridge v1 APIs enforce dual-end permissions, persistent cwd, sandbox trave
     assert.equal(mpUp.status, 200);
     assert.deepEqual(fs.readFileSync(path.join(subDir, "mp_shot.png")), VALID_1X1_PNG);
 
+    // 5b. Uploading arbitrary `.json` file (package.json) via raw mode OR Content-Type: application/json MUST preserve exact bytes (never wiped to 0)!
+    const pkgJsonText = JSON.stringify({ name: "demo-app", version: "1.5.2", scripts: { test: "node --test" } });
+    const rawJsonUp = await fetch(`${srv.baseUrl}/api/bridge/v1/upload?dir=.&filename=package.json`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.plaintextToken}`,
+        "Content-Type": "application/octet-stream",
+        "X-Bridge-Upload-Mode": "raw",
+        "X-Bridge-Filename": "package.json",
+      },
+      body: pkgJsonText,
+    });
+    assert.equal(rawJsonUp.status, 200);
+    assert.equal(fs.readFileSync(path.join(subDir, "package.json"), "utf8"), pkgJsonText);
+
+    const directJsonCtUp = await fetch(`${srv.baseUrl}/api/bridge/v1/upload?dir=.&filename=tsconfig.json`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.plaintextToken}`,
+        "Content-Type": "application/json",
+      },
+      body: pkgJsonText,
+    });
+    assert.equal(directJsonCtUp.status, 200);
+    assert.equal(fs.readFileSync(path.join(subDir, "tsconfig.json"), "utf8"), pkgJsonText);
+
+    // 5c. Filenames containing literal `%25` / `%20` MUST NOT be double-URL-decoded!
+    const pctName = "50%25_off%20sale.txt";
+    const pctUp = await fetch(`${srv.baseUrl}/api/bridge/v1/upload?dir=.&filename=${encodeURIComponent(pctName)}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.plaintextToken}`,
+        "Content-Type": "application/octet-stream",
+        "X-Bridge-Upload-Mode": "raw",
+      },
+      body: "EXACT_PERCENT_NAME",
+    });
+    assert.equal(pctUp.status, 200);
+    assert.equal(fs.readFileSync(path.join(subDir, pctName), "utf8"), "EXACT_PERCENT_NAME");
+
+    // 5d. Truncated multipart upload (missing closing `--boundary`) MUST be rejected and NOT save partial file!
+    const truncMpPayload = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="truncated.bin"\r\n\r\nPARTIAL_DATA_NO_CLOSING_BOUNDARY`
+    );
+    const truncMpRes = await fetch(`${srv.baseUrl}/api/bridge/v1/upload?dir=.`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.plaintextToken}`,
+        "Content-Type": `multipart/form-data; boundary=${boundary}`,
+      },
+      body: truncMpPayload,
+    });
+    assert.ok(truncMpRes.status >= 400, `expected 4xx/5xx on truncated multipart, got ${truncMpRes.status}`);
+    assert.equal(fs.existsSync(path.join(subDir, "truncated.bin")), false);
+
+    // 5e. Aborted multipart upload mid-headers via raw TCP disconnect MUST settle cleanly without hanging!
+    await new Promise((resolve) => {
+      const port = Number(new URL(srv.baseUrl).port);
+      const sock = net.connect(port, "127.0.0.1", () => {
+        sock.write(
+          `POST /api/bridge/v1/upload?dir=. HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${tok.plaintextToken}\r\nContent-Type: multipart/form-data; boundary=${boundary}\r\nContent-Length: 5000\r\n\r\n--${boundary}\r\nContent-Dispos`
+        );
+        setTimeout(() => {
+          sock.destroy();
+          resolve();
+        }, 40);
+      });
+      sock.on("error", () => resolve());
+    });
+
+    // 5f. Server permission ceiling clamp: token with permissionModeOverride="full_unrestricted" MUST clamp to host's read_only!
+    const fullTok = store.createAccessToken({
+      hostId: bound.host.hostId,
+      ownerUserId: "u_owner",
+      tokenType: "tmp",
+      ttlMs: 3600_000,
+      permissionModeOverride: "full_unrestricted",
+    });
+    const clampedOnStd = await fetch(`${srv.baseUrl}/api/bridge/v1/status?token=${encodeURIComponent(fullTok.plaintextToken)}`);
+    assert.equal((await clampedOnStd.json()).permissionMode, "workspace_standard");
+
+    // 5g. Server-side >500-char padding bypass MUST be rejected BEFORE dispatching to EXE!
+    const dispatchesBeforePad = dispatchedToExe.length;
+    const padEsc = await fetch(
+      `${srv.baseUrl}/api/bridge/v1/file?token=${encodeURIComponent(tok.plaintextToken)}&path=${encodeURIComponent("./".repeat(260) + "../../outside/secret.txt")}`
+    );
+    assert.equal(padEsc.status, 403);
+    assert.equal(dispatchedToExe.length, dispatchesBeforePad);
+
     // 6. Dual-end ReadOnly enforcement:
     // (a) EXE local ceiling = read_only while server still thinks workspace_standard -> EXE rejects upload with 403!
     worker.setLocalCeiling("read_only");
@@ -746,6 +878,17 @@ test("real Chromium E2E: /bridge-console auto-auth, PowerShell/CMD terminal with
     await page.click("#paste-upload-btn");
     await page.waitForFunction(() => (document.getElementById("upload-status")?.textContent || "").includes("上传成功"));
     assert.equal(fs.readFileSync(path.join(mediaDir, "note.txt"), "utf8"), "Uploaded via Chromium E2E");
+
+    // 6b. Real file-picker upload of a `.json` file (browser sets File.type = "application/json") MUST preserve exact JSON bytes!
+    const jsonUploadSample = JSON.stringify({ app: "bridge-e2e", ok: true, count: 42 });
+    await page.setInputFiles("#upload-file-input", {
+      name: "package.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(jsonUploadSample, "utf8"),
+    });
+    await page.click("#upload-btn");
+    await page.waitForFunction(() => (document.getElementById("upload-status")?.textContent || "").includes("package.json"));
+    assert.equal(fs.readFileSync(path.join(mediaDir, "package.json"), "utf8"), jsonUploadSample);
 
     // 7. ReadOnly mode automatically disables terminal & upload controls in UI
     store.updateHostConfig(bound.host.hostId, "u_e2e", { permissionMode: "read_only" });

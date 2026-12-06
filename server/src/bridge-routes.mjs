@@ -7,6 +7,7 @@ import {
   DEFAULT_TMP_TOKEN_TTL_MS,
   MAX_TMP_TOKEN_TTL_MS,
   HOST_OFFLINE_THRESHOLD_MS,
+  clampStrictestPermission,
 } from "./bridge-store.mjs";
 import { renderLocalBridgeInitPrompt } from "./bridge-protocol.mjs";
 import { renderBridgeConsoleHtml } from "./bridge-console-page.mjs";
@@ -66,6 +67,20 @@ function readBoundedStreamBuffer(req, maxBytes = 16 * 1024 * 1024) {
       if (done) return;
       done = true;
       resolve(Buffer.concat(chunks));
+    });
+    req.on("aborted", () => {
+      const err = new Error("上传请求被客户端提前中断");
+      err.status = 499;
+      err.code = "CLIENT_ABORTED";
+      finishErr(err);
+    });
+    req.on("close", () => {
+      if (!done && !req.complete) {
+        const err = new Error("上传请求连接提前关闭");
+        err.status = 499;
+        err.code = "CLIENT_ABORTED";
+        finishErr(err);
+      }
     });
     req.on("error", finishErr);
     req.resume();
@@ -164,6 +179,8 @@ function parseMultipartSingleFileStream(req, boundary) {
           if (currentFilename) {
             mode = "file";
             fileStream = new PassThrough();
+            // Prevent uncaught 'error' event if req aborts/truncates before openUploadStream/pipeline attaches!
+            fileStream.on("error", () => {});
             if (!resolved) {
               resolved = true;
               resolve({ filename: currentFilename, dir: parsedDir, fileStream });
@@ -232,11 +249,22 @@ function parseMultipartSingleFileStream(req, boundary) {
       processBuffer();
     });
     req.on("end", () => {
-      if (mode === "file" && fileStream && !fileStream.destroyed) {
-        if (buf.length > 0) fileStream.write(buf);
-        fileStream.end();
-      } else if (!resolved) {
+      if (mode === "done") return;
+      if (mode === "file") {
+        // Closing `--boundary` never arrived -> truncated multipart body MUST fail, never silently save partial file!
+        fail(400, "multipart 上传流缺少结束边界，文件传输不完整");
+      } else {
         fail(400, "multipart 上传流提前结束，未检测到文件数据");
+      }
+    });
+    req.on("aborted", () => {
+      if (mode !== "done") {
+        fail(499, "multipart 上传流被客户端提前中断");
+      }
+    });
+    req.on("close", () => {
+      if (mode !== "done" && !req.complete) {
+        fail(499, "multipart 上传连接提前关闭");
       }
     });
     req.on("error", (err) => fail(400, `读取 multipart 流失败: ${err?.message || err}`));
@@ -440,35 +468,66 @@ export function createBridgeRouter({
     let sourceStream = req;
     try {
       const contentType = String(req.headers["content-type"] || "").toLowerCase();
-      let targetDir = decodeMaybeUriComponent(req.query?.dir ?? req.headers["x-bridge-dir"] ?? "") || activeWs || ".";
-      let filename = decodeMaybeUriComponent(req.query?.filename ?? req.headers["x-bridge-filename"] ?? "");
+      const uploadMode = String(req.headers["x-bridge-upload-mode"] || "").trim().toLowerCase();
+      // Express already URL-decodes req.query; only percent-decode ASCII-encoded custom HTTP headers!
+      const queryDir = req.query?.dir !== undefined ? String(req.query.dir).trim() : "";
+      const headerDir = decodeMaybeUriComponent(req.headers["x-bridge-dir"] ?? "");
+      let targetDir = queryDir || headerDir || activeWs || ".";
+      const queryFilename = req.query?.filename !== undefined ? String(req.query.filename).trim() : "";
+      const headerFilename = decodeMaybeUriComponent(req.headers["x-bridge-filename"] ?? "");
+      let filename = queryFilename || headerFilename;
       let contentLength =
         req.headers["content-length"] !== undefined && req.headers["content-length"] !== ""
           ? Number(req.headers["content-length"])
           : null;
 
-      if (contentType.includes("application/json")) {
+      if (uploadMode !== "raw" && contentType.includes("application/json")) {
         const rawBuf = await readBoundedStreamBuffer(req, 16 * 1024 * 1024);
-        let parsed = {};
+        let parsed = null;
         try {
           parsed = JSON.parse(rawBuf.toString("utf8") || "{}");
         } catch {
-          return res.status(400).json({ ok: false, code: "FORBIDDEN", error: "JSON 上传请求体格式无效" });
+          if (filename) {
+            // Raw JSON/JSONC file sent with Content-Type: application/json -> preserve exact bytes!
+            sourceStream = Readable.from([rawBuf]);
+            contentLength = rawBuf.length;
+          } else {
+            return res.status(400).json({ ok: false, code: "FORBIDDEN", error: "JSON 上传请求体格式无效" });
+          }
         }
-        if (parsed.dir !== undefined && String(parsed.dir).trim()) {
-          targetDir = String(parsed.dir).trim();
+        if (parsed !== null) {
+          const isPasteEnvelope =
+            Boolean(parsed) &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            typeof parsed.content === "string";
+          if (isPasteEnvelope) {
+            if (parsed.dir !== undefined && String(parsed.dir).trim()) {
+              targetDir = String(parsed.dir).trim();
+            }
+            if (parsed.filename !== undefined && String(parsed.filename).trim()) {
+              filename = String(parsed.filename).trim();
+            }
+            const encoding = String(parsed.encoding || "utf8").toLowerCase();
+            const payloadBuf =
+              encoding === "base64"
+                ? Buffer.from(parsed.content, "base64")
+                : Buffer.from(parsed.content, "utf8");
+            sourceStream = Readable.from([payloadBuf]);
+            contentLength = payloadBuf.length;
+          } else if (filename) {
+            // Arbitrary JSON file (e.g. package.json / config.json) uploaded with Content-Type: application/json!
+            sourceStream = Readable.from([rawBuf]);
+            contentLength = rawBuf.length;
+          } else {
+            return res.status(400).json({
+              ok: false,
+              code: "FORBIDDEN",
+              error: "JSON 文本上传必须提供 filename 与字符串类型 content 字段",
+            });
+          }
         }
-        if (parsed.filename !== undefined && String(parsed.filename).trim()) {
-          filename = String(parsed.filename).trim();
-        }
-        const encoding = String(parsed.encoding || "utf8").toLowerCase();
-        const payloadBuf =
-          encoding === "base64"
-            ? Buffer.from(String(parsed.content || ""), "base64")
-            : Buffer.from(String(parsed.content ?? ""), "utf8");
-        sourceStream = Readable.from([payloadBuf]);
-        contentLength = payloadBuf.length;
-      } else if (contentType.includes("multipart/form-data")) {
+      } else if (uploadMode !== "raw" && contentType.includes("multipart/form-data")) {
         const boundaryMatch = String(req.headers["content-type"] || "").match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
         const boundary = boundaryMatch ? (boundaryMatch[1] || boundaryMatch[2] || "").trim() : "";
         if (!boundary) {
@@ -1114,7 +1173,10 @@ export function createBridgeRouter({
         isAdmin: req.user.role === "admin",
       });
       const sessionId = String(body.bridgeSessionId ?? body.sessionId ?? "").trim() || `br_${crypto.randomBytes(6).toString("hex")}`;
-      const effectivePerm = created.token.permissionModeOverride || created.host.permissionMode;
+      const effectivePerm = clampStrictestPermission(
+        created.host.permissionMode,
+        created.token.permissionModeOverride
+      );
       const effectiveWorkspace = created.token.workspaceDir || created.host.workspaceDir || "";
       const { serverUrl, publicIp } = await resolvePublicEndpointInfo(req, body);
       const initPrompt = renderLocalBridgeInitPrompt({

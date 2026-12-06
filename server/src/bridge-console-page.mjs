@@ -614,11 +614,13 @@ export function renderBridgeConsoleHtml() {
       accessScope: "",
       sandboxRoot: "",
       cwd: "",
+      initialUrlCwd: "",
       parentDir: "",
       currentImagePath: "",
       currentImageInlineUrl: "",
       pollTimer: null,
       busy: false,
+      uploading: false,
     };
 
     function showAuthError(msg) {
@@ -690,13 +692,16 @@ export function renderBridgeConsoleHtml() {
       return hdrs;
     }
 
-    function updateCwdUi(nextCwd) {
+    function updateCwdUi(nextCwd, forceInput) {
+      const prevCwd = state.cwd;
       const clean = String(nextCwd || "").trim();
       if (clean) {
         state.cwd = clean;
       }
       el.cwdDisplay.textContent = state.cwd || "（未指定）";
-      el.cwdInput.value = state.cwd || "";
+      if (forceInput || document.activeElement !== el.cwdInput || clean !== prevCwd) {
+        el.cwdInput.value = state.cwd || "";
+      }
     }
 
     function applyPermissionUi() {
@@ -715,11 +720,11 @@ export function renderBridgeConsoleHtml() {
       el.shellSelect.disabled = disableWrite;
       el.cmdInput.disabled = disableWrite;
       el.runBtn.disabled = disableWrite || offline || state.busy;
-      el.uploadFileInput.disabled = disableWrite;
-      el.uploadBtn.disabled = disableWrite || offline;
-      el.pasteFilename.disabled = disableWrite;
-      el.pasteContent.disabled = disableWrite;
-      el.pasteUploadBtn.disabled = disableWrite || offline;
+      el.uploadFileInput.disabled = disableWrite || state.uploading;
+      el.uploadBtn.disabled = disableWrite || offline || state.uploading;
+      el.pasteFilename.disabled = disableWrite || state.uploading;
+      el.pasteContent.disabled = disableWrite || state.uploading;
+      el.pasteUploadBtn.disabled = disableWrite || offline || state.uploading;
       el.uploadDropzone.setAttribute("aria-disabled", disableWrite ? "true" : "false");
       if (disableWrite) el.uploadDropzone.classList.add("is-disabled");
       else el.uploadDropzone.classList.remove("is-disabled");
@@ -749,6 +754,7 @@ export function renderBridgeConsoleHtml() {
 
     async function fetchStatus(silent) {
       if (!state.token) return false;
+      const wasOnline = state.online;
       try {
         const q = state.session ? "?session=" + encodeURIComponent(state.session) : "";
         const resp = await fetch("/api/bridge/v1/status" + q, {
@@ -759,8 +765,9 @@ export function renderBridgeConsoleHtml() {
         if (!resp.ok || !data.ok) {
           state.connected = false;
           state.online = false;
-          el.hostStatus.textContent = "鉴权失败";
-          el.hostStatus.className = "badge err";
+          const isPaused = data && data.reason === "host_paused";
+          el.hostStatus.textContent = isPaused ? "已暂停" : "鉴权失败";
+          el.hostStatus.className = "badge " + (isPaused ? "warn" : "err");
           el.hostStatus.setAttribute("data-online", "false");
           showAuthError(data.error || ("令牌校验失败 (HTTP " + resp.status + ")"));
           applyPermissionUi();
@@ -773,7 +780,9 @@ export function renderBridgeConsoleHtml() {
         state.accessScope = String(data.accessScope || "");
         state.sandboxRoot = String(data.workspaceRoot || "");
         if (data.session) state.session = String(data.session);
-        if (data.cwd) updateCwdUi(data.cwd);
+        if (data.cwd && !state.initialUrlCwd) {
+          updateCwdUi(data.cwd, false);
+        }
 
         const devName = (data.host && data.host.deviceName) || (data.host && data.host.hostId) || "Windows-Host";
         const osVer = (data.host && data.host.osVersion) ? " (" + data.host.osVersion + ")" : "";
@@ -785,6 +794,18 @@ export function renderBridgeConsoleHtml() {
         el.disconnectBtn.style.display = "inline-block";
 
         applyPermissionUi();
+        if (!state.online && !el.fileList.querySelector("button")) {
+          el.fileList.textContent = "";
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 4;
+          td.className = "muted";
+          td.textContent = "主机离线，等待重连...";
+          tr.appendChild(td);
+          el.fileList.appendChild(tr);
+        } else if (silent && !wasOnline && state.online) {
+          void loadDirectory(state.cwd || ".", false);
+        }
         return true;
       } catch (err) {
         if (!silent) {
@@ -808,6 +829,7 @@ export function renderBridgeConsoleHtml() {
     }
 
     async function runCommand() {
+      if (state.busy) return;
       if (!state.connected || !state.token) {
         showAuthError("请先输入有效访问令牌并连接");
         return;
@@ -858,7 +880,7 @@ export function renderBridgeConsoleHtml() {
 
         const nextCwd = data.cwd || res.cwd || data.workspaceDir;
         if (nextCwd && nextCwd !== state.cwd) {
-          updateCwdUi(nextCwd);
+          updateCwdUi(nextCwd, true);
         }
         if (st === "ok" && state.online) {
           void loadDirectory(state.cwd || ".", false);
@@ -981,7 +1003,7 @@ export function renderBridgeConsoleHtml() {
           return;
         }
         showAuthError("");
-        if (data.cwd) updateCwdUi(data.cwd);
+        if (data.cwd) updateCwdUi(data.cwd, Boolean(syncCwd));
         state.parentDir = String(data.parent || "");
         el.parentDirBtn.disabled = !state.parentDir;
         renderFileRows(data.entries || []);
@@ -1078,6 +1100,10 @@ export function renderBridgeConsoleHtml() {
     }
 
     async function streamUploadSingle(fileOrBlob, filename) {
+      if (state.uploading) {
+        el.uploadStatus.textContent = "已有上传任务进行中，请稍候...";
+        return false;
+      }
       if (!state.connected || !state.online) {
         el.uploadStatus.textContent = "主机未在线，无法上传";
         return false;
@@ -1091,16 +1117,21 @@ export function renderBridgeConsoleHtml() {
         el.uploadStatus.textContent = "请提供有效文件名";
         return false;
       }
+      state.uploading = true;
+      applyPermissionUi();
       el.uploadStatus.textContent = "正在零落盘流式上传 " + cleanName + "...";
       try {
         const params = new URLSearchParams();
         params.set("dir", state.cwd || ".");
         params.set("filename", cleanName);
         if (state.session) params.set("session", state.session);
+        // Always use application/octet-stream + X-Bridge-Upload-Mode: raw so uploaded .json / .multipart files
+        // stream raw bytes zero-disk without ever being intercepted by JSON paste-text or multipart parsers!
         const resp = await fetch("/api/bridge/v1/upload?" + params.toString(), {
           method: "POST",
           headers: authHeaders({
-            "Content-Type": (fileOrBlob && fileOrBlob.type) || "application/octet-stream",
+            "Content-Type": "application/octet-stream",
+            "X-Bridge-Upload-Mode": "raw",
             "X-Bridge-Filename": encodeURIComponent(cleanName),
           }),
           body: fileOrBlob,
@@ -1116,6 +1147,9 @@ export function renderBridgeConsoleHtml() {
       } catch (err) {
         el.uploadStatus.textContent = "上传中断：" + String(err && err.message || err);
         return false;
+      } finally {
+        state.uploading = false;
+        applyPermissionUi();
       }
     }
 
@@ -1132,8 +1166,10 @@ export function renderBridgeConsoleHtml() {
         if (el.terminalOutput.textContent === "等待连接访问令牌...") {
           el.terminalOutput.textContent = "已连接，等待输入命令...";
         }
+        const startCwd = state.initialUrlCwd || state.cwd || ".";
+        state.initialUrlCwd = "";
         if (state.online) {
-          await loadDirectory(state.cwd || ".", true);
+          await loadDirectory(startCwd, true);
         }
         if (state.pollTimer) clearInterval(state.pollTimer);
         state.pollTimer = setInterval(() => void fetchStatus(true), 15000);
@@ -1279,7 +1315,10 @@ export function renderBridgeConsoleHtml() {
       const urlShell = sp.get("shell");
       if (urlShell === "cmd" || urlShell === "powershell") el.shellSelect.value = urlShell;
       const urlCwd = sp.get("cwd");
-      if (urlCwd) state.cwd = urlCwd.trim();
+      if (urlCwd && urlCwd.trim()) {
+        state.cwd = urlCwd.trim();
+        state.initialUrlCwd = urlCwd.trim();
+      }
       const urlToken = sp.get("token");
       if (urlToken && urlToken.trim()) {
         void handleConnect(urlToken.trim());
