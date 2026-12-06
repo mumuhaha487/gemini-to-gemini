@@ -75,15 +75,18 @@
       els.statusPill.textContent = "桥接在线 · HTTP长轮询";
       els.statusPill.className = "status-pill is-online";
       els.btnPause.textContent = "暂停接入";
+    } else if (cfg.has_host_secret) {
+      els.statusPill.textContent = "桥接重连中";
+      els.statusPill.className = "status-pill is-paused";
+      els.btnPause.textContent = "暂停接入";
     } else {
-      els.statusPill.textContent = cfg.has_host_secret ? "桥接重连中" : "未绑定主机";
-      els.statusPill.className = "status-pill is-offline";
+      els.statusPill.textContent = "未绑定本机 · 点此配置";
+      els.statusPill.className = "status-pill is-unbound";
       els.btnPause.textContent = "暂停接入";
     }
 
-    if (!formHydrated) {
+    if (!formHydrated || !formDirty) {
       formHydrated = true;
-      formDirty = false;
       els.inpServerUrl.value = cfg.server_url || "";
       els.inpHostId.value = cfg.host_id || "";
       els.inpDeviceName.value = cfg.device_name || "";
@@ -112,6 +115,12 @@
       }
     }
   }
+
+  els.statusPill.addEventListener("click", async () => {
+    if (!invoke) return;
+    const snap = await invoke("set_drawer_open", { open: true });
+    applyState(snap);
+  });
 
   els.btnSettings.addEventListener("click", async () => {
     if (!invoke) return;
@@ -170,52 +179,101 @@
     });
   }
 
-  els.btnParseJson.addEventListener("click", () => {
-    const raw = els.inpImportJson.value.trim();
-    if (!raw) {
-      setFeedback("请先粘贴网页端导出的绑定配置 JSON", "err");
-      return;
-    }
-    try {
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        setFeedback("JSON 顶层必须是对象（请直接复制网页端绑定配置 JSON）", "err");
-        return;
-      }
-      const serverUrl = parsed.serverUrl || parsed.server_url || "";
-      const hostId = parsed.hostId || parsed.host_id || "";
-      const hostSecret = parsed.hostSecret || parsed.host_secret || "";
-      const hostSecretSalt = parsed.hostSecretSalt || parsed.host_secret_salt || "";
-      const deviceName = parsed.deviceName || parsed.device_name || "";
-      const workspaceDir = parsed.workspaceDir || parsed.workspace_dir || "";
-      const permMode = parsed.permissionMode || parsed.permission_mode || "";
+  function parseBindingInputText(rawText) {
+    const raw = String(rawText || "").trim();
+    if (!raw) return { ok: false, empty: true, error: "请先粘贴网页端导出的绑定配置 JSON 或密钥文本" };
 
-      if (!serverUrl && !hostId && !hostSecret && !hostSecretSalt) {
-        setFeedback("未在 JSON 中识别到有效的 hostId / hostSecret / serverUrl 字段", "err");
-        return;
-      }
-      if (serverUrl && !els.inpServerUrl.value.trim()) els.inpServerUrl.value = String(serverUrl);
-      else if (serverUrl) els.inpServerUrl.value = String(serverUrl);
-      if (hostId) els.inpHostId.value = String(hostId);
-      if (hostSecret) els.inpHostSecret.value = String(hostSecret);
-      if (hostSecretSalt) els.inpHostSalt.value = String(hostSecretSalt);
-      if (deviceName) els.inpDeviceName.value = String(deviceName);
-      if (workspaceDir) els.inpWorkspaceDir.value = String(workspaceDir);
-      if (["read_only", "workspace_standard", "full_unrestricted"].includes(permMode)) {
-        els.selPerm.value = permMode;
-      }
-      formDirty = true;
-      setFeedback("已解析绑定配置，请点击「保存并加密应用」", "ok");
-    } catch {
-      setFeedback("JSON 格式无效，请检查粘贴内容是否完整", "err");
+    // 1. Try JSON (full string or extracted {...} block)
+    const jsonCandidates = [raw];
+    const braceStart = raw.indexOf("{");
+    const braceEnd = raw.lastIndexOf("}");
+    if (braceStart >= 0 && braceEnd > braceStart) {
+      jsonCandidates.push(raw.slice(braceStart, braceEnd + 1));
     }
+    for (const cand of jsonCandidates) {
+      try {
+        const parsed = JSON.parse(cand);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const data = {
+            serverUrl: String(parsed.serverUrl || parsed.server_url || "").trim(),
+            hostId: String(parsed.hostId || parsed.host_id || "").trim(),
+            hostSecret: String(parsed.hostSecret || parsed.host_secret || "").trim(),
+            hostSecretSalt: String(parsed.hostSecretSalt || parsed.host_secret_salt || "").trim(),
+            deviceName: String(parsed.deviceName || parsed.device_name || "").trim(),
+            workspaceDir: String(parsed.workspaceDir || parsed.workspace_dir || "").trim(),
+            permMode: String(parsed.permissionMode || parsed.permission_mode || "").trim(),
+          };
+          if (data.serverUrl || data.hostId || data.hostSecret || data.hostSecretSalt) {
+            return { ok: true, data };
+          }
+        }
+      } catch {}
+    }
+
+    // 2. Fallback: support plain key-value text copied directly from the Host Secret modal (`Host ID: ...`)
+    const pick = (re) => {
+      const m = raw.match(re);
+      return m ? String(m[1] || "").trim() : "";
+    };
+    const kv = {
+      serverUrl: pick(/Server\s*URL\s*[:：]\s*(\S+)/i),
+      hostId: pick(/Host\s*ID\s*[:：]\s*(\S+)/i),
+      hostSecret: pick(/Host\s*Secret\s*[:：]\s*(\S+)/i),
+      hostSecretSalt: pick(/Secret\s*Salt\s*[:：]\s*(\S+)/i),
+      deviceName: pick(/(?:Device|Device\s*Name)\s*[:：]\s*([^\r\n]+)/i),
+      workspaceDir: pick(/(?:Workspace(?:\s*Dir)?|授权工作目录)\s*[:：]\s*([^\r\n]+)/i),
+      permMode: pick(/Permission\s*Mode\s*[:：]\s*(\S+)/i),
+    };
+    if (kv.hostId || kv.hostSecret || kv.hostSecretSalt) {
+      return { ok: true, data: kv };
+    }
+    return { ok: false, error: "未识别到有效的绑定配置 JSON 或 Host ID / Host Secret 字段，请检查粘贴内容" };
+  }
+
+  function applyParsedBindingToForm(rawText, { silentEmpty = false } = {}) {
+    const res = parseBindingInputText(rawText);
+    if (!res.ok) {
+      if (!(silentEmpty && res.empty)) setFeedback(res.error, "err");
+      return false;
+    }
+    const d = res.data;
+    if (d.serverUrl) els.inpServerUrl.value = d.serverUrl;
+    if (d.hostId) els.inpHostId.value = d.hostId;
+    if (d.hostSecret) els.inpHostSecret.value = d.hostSecret;
+    if (d.hostSecretSalt) els.inpHostSalt.value = d.hostSecretSalt;
+    if (d.deviceName) els.inpDeviceName.value = d.deviceName;
+    if (d.workspaceDir) els.inpWorkspaceDir.value = d.workspaceDir;
+    if (["read_only", "workspace_standard", "full_unrestricted"].includes(d.permMode)) {
+      els.selPerm.value = d.permMode;
+    }
+    formDirty = true;
+    setFeedback("已自动解析绑定配置，请点击「保存并加密应用」立即上线", "ok");
+    return true;
+  }
+
+  els.btnParseJson.addEventListener("click", () => {
+    applyParsedBindingToForm(els.inpImportJson.value);
+  });
+
+  // Auto-parse immediately when user pastes binding JSON or Host ID/Secret text into the box!
+  els.inpImportJson.addEventListener("paste", () => {
+    setTimeout(() => {
+      if (els.inpImportJson.value.trim()) {
+        applyParsedBindingToForm(els.inpImportJson.value, { silentEmpty: true });
+      }
+    }, 20);
   });
 
   els.btnSave.addEventListener("click", async () => {
     if (!invoke || busySave) return;
+    // If user pasted binding JSON/text directly and clicked Save without clicking "解析填充", parse it automatically first!
+    if (els.inpImportJson.value.trim()) {
+      const okParsed = applyParsedBindingToForm(els.inpImportJson.value, { silentEmpty: true });
+      if (!okParsed) return;
+    }
     busySave = true;
     els.btnSave.disabled = true;
-    setFeedback("正在通过 Windows DPAPI 加密保存…");
+    setFeedback("正在保存配置并验证本机桥接连通性…");
     try {
       const snap = await invoke("save_desktop_settings", {
         payload: {
@@ -229,12 +287,24 @@
           transport_mode: els.selTransport.value,
         },
       });
+      els.inpImportJson.value = "";
       els.inpHostSecret.value = "";
       els.inpHostSalt.value = "";
       formHydrated = false;
       formDirty = false;
       applyState(snap);
-      setFeedback("配置已保存，根密钥已由 Windows DPAPI 加密保护", "ok");
+
+      const hasCreds = Boolean(snap?.config?.host_id && snap?.config?.has_host_secret);
+      if (!hasCreds) {
+        setFeedback("已保存服务器地址，但尚未绑定主机根密钥（进入工作台绑定本机后将自动同步上线，或粘贴绑定 JSON 后保存）", "err");
+      } else {
+        try {
+          const hbMsg = await invoke("test_bridge_heartbeat");
+          setFeedback(`根密钥已由 DPAPI 加密保存 · ${String(hbMsg)}`, "ok");
+        } catch (hbErr) {
+          setFeedback(`配置已保存，但连通性探测失败：${String(hbErr)}`, "err");
+        }
+      }
     } catch (e) {
       setFeedback(String(e), "err");
     } finally {

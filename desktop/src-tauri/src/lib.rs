@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod dpapi;
 pub mod executor;
 
+use crate::crypto::constant_time_eq;
 use bridge_worker::{
     send_heartbeat_once, spawn_bridge_worker, sync_config_to_server, sync_pause_to_server,
     BridgeWorkerState, WorkerStatusSnapshot,
@@ -13,15 +14,19 @@ use config::{
     DesktopConfig, PermissionMode, PublicConfigDto,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::WebviewBuilder;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify};
 use url::Url;
+use uuid::Uuid;
 
 const TOPBAR_HEIGHT_PX: f64 = 44.0;
 const MAIN_TRAY_ID: &str = "gemini-main-tray";
@@ -52,7 +57,11 @@ pub struct AppState {
     pub reload_notify: Arc<Notify>,
     pub config_path: PathBuf,
     pub drawer_open: Arc<Mutex<bool>>,
+    pub configured_flag: Arc<AtomicBool>,
+    pub drawer_open_flag: Arc<AtomicBool>,
     pub mounted_origin: Arc<Mutex<String>>,
+    pub auto_bind_port: Arc<Mutex<u16>>,
+    pub auto_bind_nonce: String,
 }
 
 impl AppState {
@@ -113,24 +122,336 @@ fn layout_webviews(app: &AppHandle, configured: bool, drawer_open: bool) {
     }
 }
 
+fn build_auto_bind_init_script(expected_origin: &str, port: u16, nonce: &str) -> String {
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_string());
+    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function(){{
+  try {{
+    var expected = {origin_json};
+    if (!expected || window.location.origin !== expected) return;
+    if (window.__GEMINI_DESKTOP_BRIDGE__) return;
+    var base = "http://127.0.0.1:{port}";
+    var nonce = {nonce_json};
+    Object.defineProperty(window, "__GEMINI_DESKTOP_BRIDGE__", {{
+      configurable: false,
+      enumerable: false,
+      value: Object.freeze({{
+        version: "1.5.0",
+        autoBind: function(payload) {{
+          return fetch(base + "/auto-bind", {{
+            method: "POST",
+            headers: {{
+              "Content-Type": "application/json",
+              "X-Desktop-Bind-Nonce": nonce
+            }},
+            body: JSON.stringify(payload || {{}})
+          }}).then(function(resp) {{ return resp.json(); }});
+        }},
+        openSettings: function() {{
+          return fetch(base + "/open-settings", {{
+            method: "POST",
+            headers: {{
+              "Content-Type": "application/json",
+              "X-Desktop-Bind-Nonce": nonce
+            }},
+            body: "{{}}"
+          }}).then(function(resp) {{ return resp.json(); }});
+        }}
+      }})
+    }});
+  }} catch (_e) {{}}
+}})();"#
+    )
+}
+
+async fn write_loopback_http(
+    socket: &mut tokio::net::TcpStream,
+    status_line: &str,
+    origin: &str,
+    body: &str,
+) {
+    let cors_origin = if origin.is_empty() { "null" } else { origin };
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Access-Control-Allow-Origin: {cors_origin}\r\n\
+         Access-Control-Allow-Methods: POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type, X-Desktop-Bind-Nonce\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
+         Vary: Origin\r\n\
+         Cache-Control: no-store\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+fn spawn_auto_bind_loopback_server(app: AppHandle, std_listener: std::net::TcpListener) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+            return;
+        };
+        loop {
+            let Ok((mut socket, _peer)) = listener.accept().await else {
+                continue;
+            };
+            let ah = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+
+                let read_ok = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.len() > 65_536 {
+                            return false;
+                        }
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().unwrap_or(0).min(65_536);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            if buf.len() >= hend + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    true
+                })
+                .await
+                .unwrap_or(false);
+
+                if !read_ok {
+                    return;
+                }
+                let Some(hend) = header_end else {
+                    return;
+                };
+                let hdr_text = String::from_utf8_lossy(&buf[..hend - 4]).to_string();
+                let mut lines = hdr_text.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let mut origin = String::new();
+                let mut req_nonce = String::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("origin") {
+                            origin = v.trim().to_string();
+                        } else if k.trim().eq_ignore_ascii_case("x-desktop-bind-nonce") {
+                            req_nonce = v.trim().to_string();
+                        }
+                    }
+                }
+
+                let st = ah.state::<AppState>();
+                let expected_origin = st.config.lock().await.server_url.trim_end_matches('/').to_string();
+                let origin_ok = !expected_origin.is_empty()
+                    && origin.trim_end_matches('/').eq_ignore_ascii_case(&expected_origin);
+
+                if method.eq_ignore_ascii_case("OPTIONS") {
+                    if !origin_ok {
+                        write_loopback_http(&mut socket, "403 Forbidden", "", r#"{"ok":false,"error":"origin_mismatch"}"#).await;
+                        return;
+                    }
+                    write_loopback_http(&mut socket, "204 No Content", &origin, "").await;
+                    return;
+                }
+
+                if !origin_ok || !constant_time_eq(&req_nonce, &st.auto_bind_nonce) {
+                    write_loopback_http(&mut socket, "403 Forbidden", &origin, r#"{"ok":false,"error":"unauthorized"}"#).await;
+                    return;
+                }
+
+                if method.eq_ignore_ascii_case("POST") && path == "/open-settings" {
+                    {
+                        let mut d = st.drawer_open.lock().await;
+                        *d = true;
+                        st.drawer_open_flag.store(true, Ordering::SeqCst);
+                    }
+                    let configured = st.configured_flag.load(Ordering::SeqCst);
+                    layout_webviews(&ah, configured, true);
+                    emit_snapshot(&ah, &st).await;
+                    write_loopback_http(&mut socket, "200 OK", &origin, r#"{"ok":true}"#).await;
+                    return;
+                }
+
+                if method.eq_ignore_ascii_case("POST") && path == "/auto-bind" {
+                    let body_bytes = &buf[hend..buf.len().min(hend + content_len)];
+                    let parsed: Value = match serde_json::from_slice(body_bytes) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            write_loopback_http(&mut socket, "400 Bad Request", &origin, r#"{"ok":false,"error":"invalid_json"}"#).await;
+                            return;
+                        }
+                    };
+                    let host_id = parsed
+                        .get("hostId")
+                        .or_else(|| parsed.get("host_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let host_secret = parsed
+                        .get("hostSecret")
+                        .or_else(|| parsed.get("host_secret"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let host_salt = parsed
+                        .get("hostSecretSalt")
+                        .or_else(|| parsed.get("host_secret_salt"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let device_name = parsed
+                        .get("deviceName")
+                        .or_else(|| parsed.get("device_name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let workspace_dir = parsed
+                        .get("workspaceDir")
+                        .or_else(|| parsed.get("workspace_dir"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let perm_mode = parsed
+                        .get("permissionMode")
+                        .or_else(|| parsed.get("permission_mode"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+
+                    if host_id.is_empty() || host_secret.is_empty() {
+                        write_loopback_http(
+                            &mut socket,
+                            "400 Bad Request",
+                            &origin,
+                            r#"{"ok":false,"error":"missing_host_id_or_secret"}"#,
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let cfg_clone = {
+                        let mut cfg = st.config.lock().await;
+                        cfg.host_id = host_id.clone();
+                        if let Err(e) = cfg.set_host_secret_plaintext(&host_secret) {
+                            let err_json = json!({ "ok": false, "error": e }).to_string();
+                            drop(cfg);
+                            write_loopback_http(&mut socket, "500 Internal Server Error", &origin, &err_json).await;
+                            return;
+                        }
+                        if !host_salt.is_empty() {
+                            cfg.host_secret_salt = host_salt;
+                        }
+                        if !device_name.is_empty() {
+                            cfg.device_name = device_name;
+                        }
+                        if !workspace_dir.is_empty() {
+                            cfg.workspace_dir = sanitize_workspace_dir(&workspace_dir);
+                        }
+                        if !perm_mode.is_empty() {
+                            cfg.permission_mode = PermissionMode::from_wire(&perm_mode);
+                        }
+                        cfg.paused = false;
+                        if let Err(e) = save_config(&st.config_path, &cfg) {
+                            let err_json = json!({ "ok": false, "error": e }).to_string();
+                            drop(cfg);
+                            write_loopback_http(&mut socket, "500 Internal Server Error", &origin, &err_json).await;
+                            return;
+                        }
+                        cfg.clone()
+                    };
+
+                    // Immediately wake long-poll worker AND send an immediate online heartbeat!
+                    st.reload_notify.notify_waiters();
+                    let hb_res = send_heartbeat_once(&cfg_clone).await;
+                    let online_now = hb_res.is_ok();
+                    {
+                        let mut w = st.worker.lock().await;
+                        if online_now {
+                            w.connected = true;
+                            w.last_error.clear();
+                            w.push_log("auto_bind", "auto_bind", "ok", "已从网页端自动加密绑定并上线", 0);
+                        } else if let Err(ref e) = hb_res {
+                            w.connected = false;
+                            w.last_error = e.clone();
+                            w.push_log("auto_bind", "auto_bind", "error", e, 0);
+                        }
+                    }
+                    emit_snapshot(&ah, &st).await;
+                    let ok_json = json!({
+                        "ok": true,
+                        "online": online_now,
+                        "hostId": cfg_clone.host_id,
+                        "workspaceDir": cfg_clone.workspace_dir,
+                        "error": hb_res.err().unwrap_or_default(),
+                    })
+                    .to_string();
+                    write_loopback_http(&mut socket, "200 OK", &origin, &ok_json).await;
+                    return;
+                }
+
+                write_loopback_http(&mut socket, "404 Not Found", &origin, r#"{"ok":false,"error":"not_found"}"#).await;
+            });
+        }
+    });
+}
+
 async fn ensure_remote_webview(app: &AppHandle, state: &AppState, force_nav: bool) -> Result<(), String> {
     let cfg = state.config.lock().await.clone();
     let drawer = *state.drawer_open.lock().await;
-    if !cfg.has_server_url() {
+    let configured = cfg.has_server_url();
+    state.configured_flag.store(configured, Ordering::SeqCst);
+    state.drawer_open_flag.store(drawer, Ordering::SeqCst);
+    if !configured {
         layout_webviews(app, false, drawer);
         return Ok(());
     }
     let url = Url::parse(&cfg.server_url).map_err(|e| format!("服务器地址无效: {e}"))?;
     let mut prev_origin = state.mounted_origin.lock().await;
+    let origin_changed = *prev_origin != cfg.server_url;
 
     if let Some(existing) = app.get_webview("gemini") {
-        if force_nav || *prev_origin != cfg.server_url {
-            existing.navigate(url).map_err(|e| format!("跳转服务器失败: {e}"))?;
-            *prev_origin = cfg.server_url.clone();
+        if origin_changed {
+            // Recreate child WebView when server origin changed so initialization_script binds strictly to the new origin
+            let _ = existing.close();
+        } else {
+            if force_nav {
+                existing.navigate(url).map_err(|e| format!("跳转服务器失败: {e}"))?;
+            }
+            drop(prev_origin);
+            layout_webviews(app, true, drawer);
+            return Ok(());
         }
-        drop(prev_origin);
-        layout_webviews(app, true, drawer);
-        return Ok(());
     }
 
     let main_win = app.get_window("main").ok_or_else(|| "主窗口未就绪".to_string())?;
@@ -138,8 +459,13 @@ async fn ensure_remote_webview(app: &AppHandle, state: &AppState, force_nav: boo
     let scale = main_win.scale_factor().unwrap_or(1.0).max(0.5);
     let total_w = (phys.width as f64 / scale).max(360.0);
     let total_h = (phys.height as f64 / scale).max(260.0);
+    let bind_port = *state.auto_bind_port.lock().await;
+    let init_js = build_auto_bind_init_script(&cfg.server_url, bind_port, &state.auto_bind_nonce);
 
-    let builder = WebviewBuilder::new("gemini", WebviewUrl::External(url)).auto_resize();
+    // Do NOT attach .auto_resize() on the child "gemini" WebView — our synchronous WindowEvent::Resized
+    // handler keeps it strictly below the 44px topbar so topbar buttons are NEVER covered!
+    let builder = WebviewBuilder::new("gemini", WebviewUrl::External(url))
+        .initialization_script(&init_js);
     let _child = main_win
         .add_child(
             builder,
@@ -167,8 +493,10 @@ async fn set_drawer_open(
     {
         let mut d = state.drawer_open.lock().await;
         *d = open;
+        state.drawer_open_flag.store(open, Ordering::SeqCst);
     }
     let configured = state.config.lock().await.has_server_url();
+    state.configured_flag.store(configured, Ordering::SeqCst);
     layout_webviews(&app, configured, open);
     let snap = state.snapshot().await;
     let _ = app.emit_to("shell", "desktop:state", &snap);
@@ -312,6 +640,7 @@ async fn navigate_remote_path(
     {
         let mut d = state.drawer_open.lock().await;
         *d = false;
+        state.drawer_open_flag.store(false, Ordering::SeqCst);
     }
     let full = format!("{}/{}", base.trim_end_matches('/'), hash_path.trim_start_matches('/'));
     let parsed = Url::parse(&full).map_err(|e| e.to_string())?;
@@ -329,6 +658,7 @@ fn acquire_single_instance_guard() -> Option<isize> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
     #[link(name = "kernel32")]
     extern "system" {
@@ -356,6 +686,7 @@ fn acquire_single_instance_guard() -> Option<isize> {
         let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
         if hwnd != 0 {
             unsafe {
+                ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             }
@@ -376,13 +707,21 @@ pub fn run() {
     let initial_cfg = load_config(&config_path);
     let initially_configured = initial_cfg.has_server_url();
 
+    let bind_nonce = Uuid::new_v4().simple().to_string();
+    let configured_flag = Arc::new(AtomicBool::new(initially_configured));
+    let drawer_open_flag = Arc::new(AtomicBool::new(!initially_configured));
+
     let state = AppState {
         config: Arc::new(Mutex::new(initial_cfg)),
         worker: Arc::new(Mutex::new(BridgeWorkerState::default())),
         reload_notify: Arc::new(Notify::new()),
         config_path,
         drawer_open: Arc::new(Mutex::new(!initially_configured)),
+        configured_flag: Arc::clone(&configured_flag),
+        drawer_open_flag: Arc::clone(&drawer_open_flag),
         mounted_origin: Arc::new(Mutex::new(String::new())),
+        auto_bind_port: Arc::new(Mutex::new(0)),
+        auto_bind_nonce: bind_nonce,
     };
 
     tauri::Builder::default()
@@ -397,7 +736,7 @@ pub fn run() {
             navigate_remote_path,
             pick_workspace_dir,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let main_win = tauri::window::WindowBuilder::new(app, "main")
                 .title("Gemini Desktop")
                 .inner_size(1280.0, 840.0)
@@ -409,13 +748,25 @@ pub fn run() {
             let w = (phys.width as f64 / scale).max(360.0);
             let h = (phys.height as f64 / scale).max(260.0);
 
-            let shell_builder =
-                WebviewBuilder::new("shell", WebviewUrl::App("index.html".into())).auto_resize();
+            let shell_builder = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()));
             main_win.add_child(
                 shell_builder,
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(w, h),
             )?;
+
+            // Bind ephemeral loopback auto-bind server BEFORE mounting remote WebView so port is immediately ready
+            if let Ok(std_listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+                if let Ok(addr) = std_listener.local_addr() {
+                    let _ = std_listener.set_nonblocking(true);
+                    let port = addr.port();
+                    let st_port = app.state::<AppState>();
+                    if let Ok(mut guard) = st_port.auto_bind_port.try_lock() {
+                        *guard = port;
+                    }
+                    spawn_auto_bind_loopback_server(app.handle().clone(), std_listener);
+                }
+            }
 
             // Build System Tray with one-click Pause / Resume / Show / Quit
             let open_item = MenuItem::with_id(app, "tray_open", "打开 Gemini 主界面", true, None::<&str>)?;
@@ -489,17 +840,15 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            // Keep window resize synchronized across dual webviews & hide to tray on close
+            // Keep window resize synchronously aligned across dual webviews (never hiding 44px topbar) & hide to tray on close
             let handle_for_win = app.handle().clone();
+            let cfg_flag_win = Arc::clone(&configured_flag);
+            let drw_flag_win = Arc::clone(&drawer_open_flag);
             main_win.on_window_event(move |event| match event {
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                    let ah = handle_for_win.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let st = ah.state::<AppState>();
-                        let configured = st.config.lock().await.has_server_url();
-                        let drawer = *st.drawer_open.lock().await;
-                        layout_webviews(&ah, configured, drawer);
-                    });
+                    let configured = cfg_flag_win.load(Ordering::SeqCst);
+                    let drawer = drw_flag_win.load(Ordering::SeqCst);
+                    layout_webviews(&handle_for_win, configured, drawer);
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     // Minimize to tray instead of exiting so background local bridge keeps running!

@@ -482,11 +482,52 @@ export function createBridgeSettingsView({
 
   function showHostSecretModal({ host, hostSecret, hostSecretSalt, title = "主机根密钥（请填入 Windows 桌面端）" } = {}) {
     return openModalShell(BRIDGE_SECRET_MODAL_OVERLAY_ID, title, (body, closeFn) => {
+      const originUrl =
+        win?.location?.origin && win.location.origin !== "null" ? String(win.location.origin) : "";
+      const bindPayload = {
+        ...(originUrl ? { serverUrl: originUrl } : {}),
+        hostId: host?.hostId || "",
+        hostSecret: hostSecret || "",
+        hostSecretSalt: hostSecretSalt || "",
+        deviceName: host?.deviceName || "",
+        workspaceDir: host?.workspaceDir || "",
+        permissionMode: host?.permissionMode || "workspace_standard",
+      };
+
+      const desktopBridge = win?.__GEMINI_DESKTOP_BRIDGE__;
+      const hasAutoBind = Boolean(desktopBridge && typeof desktopBridge.autoBind === "function");
+
       const notice = doc.createElement("div");
       notice.className = "gem-bridge-callout gem-bridge-callout--warn";
-      notice.textContent =
-        "服务端仅保存此根密钥的加盐哈希，关闭后不可再次查看。请将其粘贴至 Windows 桌面端（桌面端将通过 Windows DPAPI 加密存储）。";
+      notice.textContent = hasAutoBind
+        ? "检测到您正在使用 Windows 桌面客户端，正在自动将主机根密钥通过 Windows DPAPI 加密写入本机并上线…"
+        : "服务端仅保存此根密钥的加盐哈希，关闭后不可再次查看。请在 Windows 桌面端右上角点击「本机桥接设置」，粘贴下方配置 JSON 并点击「保存并加密应用」上线。";
       body.appendChild(notice);
+
+      const triggerDesktopAutoBind = async () => {
+        if (!hasAutoBind) return;
+        notice.className = "gem-bridge-callout gem-bridge-callout--warn";
+        notice.textContent = "正在自动加密同步到当前 Windows 桌面端并探测上线…";
+        try {
+          const res = await desktopBridge.autoBind(bindPayload);
+          if (res?.ok && res?.online) {
+            notice.className = "gem-bridge-callout";
+            notice.textContent = `已自动加密绑定到当前 Windows 桌面端并上线（主机 ${host?.hostId || ""}），无需手动复制粘贴！`;
+            overlays?.toast?.("已自动绑定到当前 Windows 桌面端并上线", { type: "success" });
+            void loadAll();
+          } else if (res?.ok) {
+            notice.className = "gem-bridge-callout gem-bridge-callout--warn";
+            notice.textContent = `已自动加密保存至本机桌面端，但心跳探测暂未成功（${res?.error || "请检查网络"}），桌面端后台将持续自动重连。`;
+            void loadAll();
+          } else {
+            notice.className = "gem-bridge-callout gem-bridge-callout--danger";
+            notice.textContent = `自动同步桌面端失败（${res?.error || "未知原因"}），您仍可点击下方「复制完整绑定配置 JSON」手动粘贴保存。`;
+          }
+        } catch (err) {
+          notice.className = "gem-bridge-callout gem-bridge-callout--danger";
+          notice.textContent = `自动同步桌面端异常（${String(err?.message || err)}），请点击下方「复制完整绑定配置 JSON」在桌面端右上角「本机桥接设置」粘贴保存。`;
+        }
+      };
 
       const kvText = `Host ID: ${host?.hostId || ""}\nHost Secret: ${hostSecret || ""}\nSecret Salt: ${hostSecretSalt || ""}`;
       const pre = doc.createElement("pre");
@@ -496,45 +537,46 @@ export function createBridgeSettingsView({
 
       const actions = doc.createElement("div");
       actions.className = "gem-bridge-modal-actions";
+      if (hasAutoBind) {
+        const autoSyncBtn = doc.createElement("button");
+        autoSyncBtn.type = "button";
+        autoSyncBtn.className = "gem-bridge-btn gem-bridge-btn--primary";
+        autoSyncBtn.textContent = "重新同步到当前桌面端";
+        autoSyncBtn.addEventListener("click", () => void triggerDesktopAutoBind());
+        actions.appendChild(autoSyncBtn);
+      }
+      const copyAll = doc.createElement("button");
+      copyAll.type = "button";
+      copyAll.className = hasAutoBind ? "gem-bridge-btn gem-bridge-btn--outline" : "gem-bridge-btn gem-bridge-btn--primary";
+      copyAll.textContent = "复制完整绑定配置 JSON";
+      copyAll.addEventListener("click", async () => {
+        const payload = JSON.stringify(bindPayload, null, 2);
+        const ok = await copyTextSafe(payload, win, doc);
+        overlays?.toast?.(ok ? "已复制绑定配置 JSON，请到桌面端右上角「本机桥接设置」粘贴保存" : "复制失败", {
+          type: ok ? "success" : "error",
+        });
+      });
       const copySec = doc.createElement("button");
       copySec.type = "button";
-      copySec.className = "gem-bridge-btn gem-bridge-btn--primary";
-      copySec.textContent = "复制 Host Secret";
+      copySec.className = "gem-bridge-btn gem-bridge-btn--outline";
+      copySec.textContent = "仅复制 Host Secret";
       copySec.addEventListener("click", async () => {
         const ok = await copyTextSafe(hostSecret || "", win, doc);
         overlays?.toast?.(ok ? "已复制 Host Secret" : "复制失败", { type: ok ? "success" : "error" });
-      });
-      const copyAll = doc.createElement("button");
-      copyAll.type = "button";
-      copyAll.className = "gem-bridge-btn gem-bridge-btn--outline";
-      copyAll.textContent = "复制完整绑定配置 JSON";
-      copyAll.addEventListener("click", async () => {
-        const originUrl =
-          win?.location?.origin && win.location.origin !== "null" ? String(win.location.origin) : "";
-        const payload = JSON.stringify(
-          {
-            ...(originUrl ? { serverUrl: originUrl } : {}),
-            hostId: host?.hostId || "",
-            hostSecret: hostSecret || "",
-            hostSecretSalt: hostSecretSalt || "",
-            deviceName: host?.deviceName || "",
-            workspaceDir: host?.workspaceDir || "",
-          },
-          null,
-          2
-        );
-        const ok = await copyTextSafe(payload, win, doc);
-        overlays?.toast?.(ok ? "已复制绑定配置 JSON" : "复制失败", { type: ok ? "success" : "error" });
       });
       const closeB = doc.createElement("button");
       closeB.type = "button";
       closeB.className = "gem-bridge-btn gem-bridge-btn--subtle";
       closeB.textContent = "我已妥善保存，关闭";
       closeB.addEventListener("click", () => closeFn());
-      actions.appendChild(copySec);
       actions.appendChild(copyAll);
+      actions.appendChild(copySec);
       actions.appendChild(closeB);
       body.appendChild(actions);
+
+      if (hasAutoBind) {
+        void triggerDesktopAutoBind();
+      }
     }, { dismissible: false });
   }
 

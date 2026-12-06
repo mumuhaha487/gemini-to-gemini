@@ -609,7 +609,7 @@ powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -
 
 Open **Settings → Local Bridge & Tokens (`#/bridge`)** in the Web UI (always served by the **Master** node; Slave nodes reject `/api/bridge/*` with `400`):
 
-1. **Bind Host**: Click **+ Bind Local PC**, enter a device name and default workspace directory, then copy the one-time **Host Binding JSON** (which includes `serverUrl`, `hostId`, `hostSecret`, `hostSecretSalt`, and `workspaceDir`) into the Windows Desktop EXE and click **Parse & Fill → Save**.
+1. **Bind Host (Zero-Copy Auto-Bind in Desktop EXE)**: Open **Settings → Local Bridge & Tokens (`#/bridge`)** inside `gemini-desktop.exe`, click **+ Bind Local PC**, enter a device name and default workspace directory, and submit—the desktop client automatically receives the one-time binding credentials over a nonce-authenticated `127.0.0.1` loopback channel, encrypts `HOST_SECRET` with Windows DPAPI, and brings the host online immediately with zero manual copy-paste. (If binding from an external browser, copy the **Host Binding JSON** or `Host ID / Host Secret` text into the desktop app's top-right **Bridge Settings** drawer—pasting auto-fills all fields and verifies live connectivity on Save.)
 2. **Two-Layer Key Separation & Per-Token Workspace Scoping**:
    - **Host Root Key (`HOST_SECRET`)**: Authenticates the Windows Desktop EXE ↔ Master (CDN-safe `POST /api/bridge/poll` long-polling + 15s heartbeat + optional WSS with auto-fallback) and derives the bidirectional **HMAC-SHA256** signing key (with ±30s timestamp window & anti-replay nonces).
    - **Dual-Mode Access Tokens (with Optional Per-Token Workspace Directory)**:

@@ -696,7 +696,7 @@ powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -
 
 在网页端进入 **「设置 → 本地桥接与令牌（`#/bridge`）」**（集群模式下所有 `/api/bridge/*` 桥接网关统一收口至 **Master 主节点**，Slave 从节点直接拒绝返回 `400`）：
 
-1. **绑定 Windows 主机**：点击 **「+ 绑定本机」**，填写设备名称与默认授权工作目录，随后在一次性根密钥弹窗中点击 **「复制完整绑定配置 JSON」**（含 `serverUrl`、`hostId`、`hostSecret`、`hostSecretSalt`、`workspaceDir`），粘贴至 Windows 桌面端点击 **「解析填充 → 保存并加密应用」** 即可上线。
+1. **绑定 Windows 主机（桌面端内免复制自动绑定）**：直接在 `gemini-desktop.exe` 内进入 **「令牌管理（`#/bridge`）」** 点击 **「+ 绑定本机」**，填写设备名称与默认授权工作目录并提交，桌面端会通过带随机 Nonce 鉴权的本地 `127.0.0.1` 回环通道自动接收根密钥、调用 Windows DPAPI 加密落盘并立即心跳上线（**全程无需手动复制粘贴**）。若在外部浏览器中创建主机，点击 **「复制完整绑定配置 JSON」**（或直接复制弹窗中的 `Host ID / Host Secret` 文本），粘贴至桌面端右上角 **「本机桥接设置」** 即自动填充字段，点击 **「保存并加密应用」** 后自动探测上线。
 2. **双层密钥分离与按令牌指定工作目录**：
    - **主机根密钥（`HOST_SECRET`）**：仅用于桌面端 EXE 与 Master 节点间身份认证（CDN 安全 `POST /api/bridge/poll` 长轮询 + 15 秒心跳 + WSS 失败自动回退）及派生双向 **HMAC-SHA256** 验签密钥（配合 ±30 秒时间窗与防重放 Nonce）。
    - **双模式访问令牌（支持按密钥单独限定工作目录）**：

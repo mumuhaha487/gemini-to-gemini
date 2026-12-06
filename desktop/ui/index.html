@@ -39,9 +39,9 @@
 
       <section class="card">
         <h2>2. 本机桥接绑定（Windows DPAPI 加密存储）</h2>
-        <p class="hint">在网页端「设置 → 本地桥接与令牌 → 绑定本机」生成后，可直接粘贴完整绑定配置 JSON 或分别填入：</p>
+        <p class="hint">在本软件的「令牌管理」页面点击「+ 绑定本机」会自动加密同步并上线；若在外部浏览器绑定，直接粘贴完整绑定配置 JSON 或 Host ID/Secret 文本即可自动填充：</p>
         <div class="field-row">
-          <textarea id="inp-import-json" class="text-area" rows="3" placeholder='可选：直接粘贴网页端「复制完整绑定配置 JSON」，自动填充下方字段'></textarea>
+          <textarea id="inp-import-json" class="text-area" rows="3" placeholder='直接粘贴网页端「复制完整绑定配置 JSON」或 Host ID / Host Secret 文本（粘贴即自动填充）'></textarea>
           <button id="btn-parse-json" class="pill-btn" type="button">解析填充</button>
         </div>
         <div class="grid-2">

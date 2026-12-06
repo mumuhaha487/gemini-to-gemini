@@ -62,10 +62,16 @@ html, body {
   border-radius: 9999px;
   background: var(--surface-container);
   color: var(--on-surface-muted);
+  cursor: pointer;
 }
 
 .status-pill.is-online { color: var(--green); }
 .status-pill.is-paused { color: var(--amber); }
+.status-pill.is-unbound {
+  color: var(--amber);
+  background: rgba(227, 116, 0, 0.12);
+  border: 1px solid rgba(227, 116, 0, 0.32);
+}
 
 .pill-btn {
   height: 30px;
