@@ -22,6 +22,9 @@ SetCompressor /SOLID lzma
 !ifndef README_PATH
   !define README_PATH "..\release-readme.txt"
 !endif
+!ifndef STOP_SCRIPT_PATH
+  !define STOP_SCRIPT_PATH "stop-target-instance.ps1"
+!endif
 !ifndef OUT_FILE
   !define OUT_FILE "Gemini-Desktop-${APP_VERSION}-x64-setup.exe"
 !endif
@@ -64,12 +67,35 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+; Path-scoped stop routine: ONLY targets $INSTDIR\${EXE_NAME}, NEVER kills unrelated portable instances!
+!macro StopTargetInstallInstance ACTION_LABEL
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\stop-target-instance.ps1" "${STOP_SCRIPT_PATH}"
+  _stop_retry_${ACTION_LABEL}:
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\stop-target-instance.ps1" -TargetExePath "$INSTDIR\${EXE_NAME}" -GraceTimeoutMs 3500'
+  Pop $0
+  ${If} $0 == 2
+    IfSilent _stop_force_silent_${ACTION_LABEL} 0
+    MessageBox MB_ABORTRETRYIGNORE|MB_ICONEXCLAMATION "检测到位于以下安装目录的 ${APP_NAME} 仍在运行：$\r$\n$INSTDIR\${EXE_NAME}$\r$\n$\r$\n请先在托盘右键选择「完全退出」后点击「重试」。$\r$\n- 重试：重新检测是否已退出$\r$\n- 忽略：仅强制结束该安装目录的进程（不影响其他路径的便携版）$\r$\n- 中止：取消本次操作" IDRETRY _stop_retry_${ACTION_LABEL} IDIGNORE _stop_confirm_force_${ACTION_LABEL}
+    Abort "用户已取消操作（目标目录中的 ${APP_NAME} 仍在运行）。"
+    _stop_confirm_force_${ACTION_LABEL}:
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "确认仅强制结束 $INSTDIR\${EXE_NAME} 吗？（其他目录的便携版不会被关闭）" IDNO _stop_retry_${ACTION_LABEL}
+    _stop_force_silent_${ACTION_LABEL}:
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\stop-target-instance.ps1" -TargetExePath "$INSTDIR\${EXE_NAME}" -GraceTimeoutMs 1000 -ForceAfterGrace'
+    Pop $0
+    ${If} $0 != 0
+      Abort "无法停止目标安装目录中的 ${APP_NAME}，请手动退出后重试。"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!include "LogicLib.nsh"
+
 Section "MainApplication" SecMain
   SectionIn RO
 
-  ; Gracefully terminate running instance before upgrading binary
-  nsExec::ExecToLog 'taskkill /IM "${EXE_NAME}" /F'
-  Sleep 350
+  ; Confirm target install dir identity & request graceful exit first; NEVER blindly kill other portable copies!
+  !insertmacro StopTargetInstallInstance "install"
 
   SetOutPath "$INSTDIR"
   File "${EXE_PATH}"
@@ -102,8 +128,8 @@ Section "MainApplication" SecMain
 SectionEnd
 
 Section "Uninstall"
-  nsExec::ExecToLog 'taskkill /IM "${EXE_NAME}" /F'
-  Sleep 350
+  ; Confirm target install dir identity & request graceful exit first; NEVER blindly kill other portable copies!
+  !insertmacro StopTargetInstallInstance "uninstall"
 
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"

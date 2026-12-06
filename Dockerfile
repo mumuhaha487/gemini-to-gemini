@@ -112,7 +112,7 @@ EXPOSE 18848
 VOLUME ["/app/data"]
 
 HEALTHCHECK --interval=30s --timeout=8s --start-period=25s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${PORT:-18848}/api/health" || exit 1
+  CMD curl -fsS "http://127.0.0.1:${PORT:-18848}/api/ready" || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "--max-http-header-size=131072", "/app/server/src/server.mjs"]

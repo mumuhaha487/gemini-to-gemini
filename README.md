@@ -102,10 +102,11 @@ Instead of fragile cookie-scraping scripts or whole-site reverse proxies, Gemini
 - **Per-Slot Multi-Tab Pool & Isolated Task Browsers**: Each slot defaults to up to **6 concurrent tabs (`SLOT_MAX_CONCURRENT_TABS=6`)**, enabling parallel chats, image generation, and independent per-conversation `Computer` remote browser views without head-of-line blocking.
 - **Server-Persistent Execution**: Active generations are decoupled from client sockets—closing or refreshing the browser never cancels a running task; returning reconnects cleanly to the live stream or completed output.
 
-### 2.5 Zero-Disk Media Relay + Optional Local Text Cache
+### 2.5 Storage Policy: Zero-Disk Media Streaming, Optional Text Cache & Migration History
 
 - **Zero Media on Disk**: Uploaded attachments and generated images/videos/files stream purely through RAM via **AES-256-GCM encrypted, short-lived, user-bound** `/api/gemini/media/:token` URLs—zero media files remain on server disk.
-- **Optional Plain-Text Cache (`LOCAL_TEXT_CACHE=1`)**: Incrementally syncs conversation titles and plain text in the background for instant history loading while keeping all binary media strictly streamed on demand.
+- **Logical Conversation Text for Multi-Slot Migration (`control.db`)**: Standard (non-temporary) conversations store clean turn text and attachment metadata (never attachment binary contents) in SQLite (`logical_conversations` / `conversation_turns`) so chats survive seamless cross-slot migration even when `LOCAL_TEXT_CACHE=0`. Deleting a conversation purges its local logical turns; **Temporary Chats** are never written to SQLite or browser storage.
+- **Optional Plain-Text Cache (`LOCAL_TEXT_CACHE=1`)**: Incrementally syncs upstream conversation titles and plain text in the background for instant history loading while keeping all binary media strictly streamed on demand.
 
 ### 2.6 Direct Network by Default + Hot-Swappable Proxy
 
@@ -611,7 +612,7 @@ powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -
 
 Inside the **Windows Desktop App (`gemini-desktop.exe`)**, open **Settings → Local Bridge & Tokens (`#/bridge`)** or click the top-bar **Token Manager** button (hidden on regular Web / mobile browsers where no local Windows bridge runtime exists; cluster Master handles all `/api/bridge/*` endpoints and Slave nodes reject with `400`):
 
-1. **Bind Host (Zero-Copy Auto-Bind in Desktop EXE)**: Open **Settings → Local Bridge & Tokens (`#/bridge`)** inside `gemini-desktop.exe`, click **+ Bind Local PC**, enter a device name and default workspace directory, and submit—the desktop client automatically receives the one-time binding credentials over a nonce-authenticated `127.0.0.1` loopback channel, encrypts `HOST_SECRET` with Windows DPAPI, and brings the host online immediately with zero manual copy-paste. (If binding from an external browser, copy the **Host Binding JSON** or `Host ID / Host Secret` text into the desktop app's top-right **Bridge Settings** drawer—pasting auto-fills all fields and verifies live connectivity on Save.)
+1. **Bind Host (Zero-Copy Auto-Bind in Desktop EXE)**: Open **Token Manager** on the top bar (or **Settings → Local Bridge & Tokens (`#/bridge`)**) inside `gemini-desktop.exe` (hidden in regular Web browsers), click **+ Bind Local PC**, enter a device name and default workspace directory, and submit—the desktop client automatically receives the one-time binding credentials over a nonce-authenticated `127.0.0.1` loopback channel, encrypts `HOST_SECRET` with Windows DPAPI, and brings the host online immediately with zero manual copy-paste. (For manual migration/import between Windows machines, you can also paste exported **Host Binding JSON** or `Host ID / Host Secret` text into the desktop app's **Bridge Settings** drawer.)
 2. **Two-Layer Key Separation & Per-Token Workspace Scoping**:
    - **Host Root Key (`HOST_SECRET`)**: Authenticates the Windows Desktop EXE ↔ Master (CDN-safe `POST /api/bridge/poll` long-polling + 15s heartbeat + optional WSS with auto-fallback) and derives the bidirectional **HMAC-SHA256** signing key (with ±30s timestamp window & anti-replay nonces).
    - **Dual-Mode Access Tokens (Unified Minimal Creator & Hard Delete)**:

@@ -13,6 +13,7 @@ $DesktopDir = Split-Path -Parent $PSScriptRoot
 $CargoToml = Join-Path $DesktopDir "src-tauri\Cargo.toml"
 $IconPath = Join-Path $DesktopDir "src-tauri\icons\icon.ico"
 $NsiScript = Join-Path $PSScriptRoot "installer.nsi"
+$StopScriptPath = Join-Path $PSScriptRoot "stop-target-instance.ps1"
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
   $OutDir = Join-Path $DesktopDir "release"
@@ -57,9 +58,9 @@ Gemini Desktop v$Version (Windows x64) — 使用说明
    - 解压到任意英文或中文目录后，直接双击 gemini-desktop.exe 即可运行。
 
 二、首次使用配置
-1. 首次启动后，在「1. 公网服务器地址」输入您部署的 Gemini Web 地址（例如 https://gemini.example.com 或 http://192.168.x.x:18848）。
-2. 在网页端「设置 -> 本地桥接与令牌」点击「+ 绑定本机」，复制完整绑定配置 JSON。
-3. 回到桌面端粘贴 JSON 后可直接点击「保存并加密应用」，也可在填充后继续手工修改任意字段再保存（以最后编辑的字段为准）。
+1. 首次启动后，在「1. 公网服务器地址」输入您部署的 Gemini Web 地址（例如 https://gemini.example.com 或 http://192.168.x.x:18848），点击「保存并加密应用」并进入工作台。
+2. 在本桌面客户端顶栏点击「令牌管理」（或工作台左下角「设置 -> 本地桥接与令牌」；该入口仅在桌面客户端内显示，普通浏览器不显示），点击「+ 绑定本机」即可自动加密绑定并上线。
+3. 若需手工导入，也可以复制绑定配置 JSON 粘贴至桌面端「本机桥接设置」后直接保存，或在填充后继续手工修改任意字段再保存（以最后编辑的字段为准）。
 4. 主机根密钥（Host Secret）按服务器来源隔离，并通过 Windows DPAPI 加密后写入 %APPDATA%\GeminiDesktop\config.json，绝不明文落盘；若配置文件意外损坏，程序会原样保留损坏文件并提示备份恢复。
 5. 本机桥接传输通道统一采用 HTTP 长轮询（POST /api/bridge/poll），100% 穿透反向代理与 CDN。
 
@@ -113,6 +114,7 @@ $NsisArgs = @(
   "/DEXE_PATH=$ExePath",
   "/DICON_PATH=$IconPath",
   "/DREADME_PATH=$UsageGuidePath",
+  "/DSTOP_SCRIPT_PATH=$StopScriptPath",
   "/DOUT_FILE=$InstallerExe"
 )
 if ($HasWebView2Dll) {

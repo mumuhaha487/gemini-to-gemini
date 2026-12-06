@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
@@ -41,6 +42,60 @@ const HEALTH_PROBE_TTL_MS = 30_000;
 const SESSION_CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
 const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 12;
+
+export async function probeNativeX11Readiness({
+  env = process.env,
+  platform = process.platform,
+  timeoutMs = 1500,
+} = {}) {
+  const required = String(env?.CHROME_NATIVE_X11 ?? "").trim() === "1";
+  if (!required) {
+    return { required: false, ready: true, display: "", socketPath: "", reason: "disabled" };
+  }
+  const display = String(env?.DISPLAY || ":77").trim();
+  const match = display.match(/^:(\d+)/);
+  if (!match) {
+    return { required: true, ready: false, display, socketPath: "", reason: "invalid_display_env" };
+  }
+  const socketPath = `/tmp/.X11-unix/X${match[1]}`;
+  if (platform !== "linux") {
+    return { required: true, ready: false, display, socketPath, reason: "unsupported_platform_for_x11" };
+  }
+  if (!fs.existsSync(socketPath)) {
+    return { required: true, ready: false, display, socketPath, reason: "x11_socket_missing" };
+  }
+  const reachable = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const sock = net.createConnection({ path: socketPath });
+    const timer = setTimeout(() => {
+      try { sock.destroy(); } catch {}
+      finish(false);
+    }, timeoutMs);
+    timer.unref?.();
+    sock.once("connect", () => {
+      clearTimeout(timer);
+      try { sock.end(); sock.destroy(); } catch {}
+      finish(true);
+    });
+    sock.once("error", () => {
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      finish(false);
+    });
+  });
+  return {
+    required: true,
+    ready: reachable,
+    display,
+    socketPath,
+    reason: reachable ? "ok" : "x11_socket_unreachable",
+  };
+}
 
 function normalizeIp(raw) {
   const ip = String(raw || "").trim();
@@ -113,6 +168,8 @@ export function createServerRuntime({
   loginManagerInstance = null,
   workspaceRouterOverrides = null,
   startClusterSync = true,
+  testProxyUpstreamFn = testProxyUpstream,
+  x11ReadinessProbeFn = probeNativeX11Readiness,
 } = {}) {
   const resolvedNodeType = normalizeNodeType(nodeType);
   if (dbInstance === db) {
@@ -144,7 +201,7 @@ export function createServerRuntime({
       return proxyProbeInFlight;
     }
     const proxyUrl = resolveDefaultProxy();
-    proxyProbeInFlight = testProxyUpstream(proxyUrl, "https://www.google.com/generate_204")
+    proxyProbeInFlight = testProxyUpstreamFn(proxyUrl, "https://www.google.com/generate_204")
       .then((res) => {
         proxyReachable = Boolean(res?.ok);
         lastProxyCheckAt = Date.now();
@@ -465,7 +522,7 @@ export function createServerRuntime({
     next();
   });
 
-  // 1. Public Health Endpoint
+  // 1. Public Liveness (/api/health) & Readiness (/api/ready) Endpoints
   app.get("/api/health", async (req, res) => {
     const force = req.query?.refresh === "1" || req.query?.refresh === "true";
     if (force || lastProxyCheckAt === 0) {
@@ -473,9 +530,18 @@ export function createServerRuntime({
     } else if (Date.now() - lastProxyCheckAt >= HEALTH_PROBE_TTL_MS) {
       void refreshProxyHealth({ force: false });
     }
+    const x11 = await x11ReadinessProbeFn().catch((err) => ({
+      required: true,
+      ready: false,
+      display: String(process.env.DISPLAY || ""),
+      reason: String(err?.message || "x11_probe_error"),
+    }));
     const localTextCacheEnabled = Boolean(slotPoolInstance?.localTextCache?.enabled);
     res.json({
       ok: true,
+      live: true,
+      ready: Boolean(x11?.ready),
+      x11,
       service: "gemini-native-relay-platform",
       nodeType: resolvedNodeType,
       isSlave: resolvedNodeType === "slave",
@@ -491,6 +557,32 @@ export function createServerRuntime({
       proxy: maskProxyUrl(resolveDefaultProxy()),
       relayMode: RELAY_MODE_LOCAL_10808,
       proxyReachable: Boolean(proxyReachable),
+    });
+  });
+
+  app.get("/api/ready", async (_req, res) => {
+    const x11 = await x11ReadinessProbeFn().catch((err) => ({
+      required: true,
+      ready: false,
+      display: String(process.env.DISPLAY || ""),
+      reason: String(err?.message || "x11_probe_error"),
+    }));
+    if (!x11?.ready) {
+      res.status(503).json({
+        ok: false,
+        ready: false,
+        code: "X11_DISPLAY_UNAVAILABLE",
+        error: `原生 X11 显示服务不可用 (${x11?.display || "unknown"}: ${x11?.reason || "unavailable"})`,
+        x11,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      ready: true,
+      service: "gemini-native-relay-platform",
+      nodeType: resolvedNodeType,
+      x11,
     });
   });
 

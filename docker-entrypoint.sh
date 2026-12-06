@@ -22,23 +22,58 @@ fi
 rm -rf /dev/shm/gemini-chrome-cache-* /dev/shm/gemini-slot-cache-* /dev/shm/gemini-dl-tmp /dev/shm/gem-x11-clip-* 2>/dev/null || true
 
 start_xvfb() {
-  if [ "$CHROME_NATIVE_X11" = "1" ] && command -v Xvfb >/dev/null 2>&1; then
-    echo "[Entrypoint] Starting Xvfb on ${DISPLAY} (1280x800x24)..."
-    if [ "$(id -u)" = "0" ]; then
-      gosu node Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -ac >/tmp/xvfb.log 2>&1 &
-    else
-      Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -ac >/tmp/xvfb.log 2>&1 &
+  if [ "$CHROME_NATIVE_X11" != "1" ]; then
+    echo "[Entrypoint] CHROME_NATIVE_X11=${CHROME_NATIVE_X11} — skipping Xvfb (non-X11 headless mode)"
+    return 0
+  fi
+
+  if ! command -v Xvfb >/dev/null 2>&1; then
+    echo "[Entrypoint] FATAL: CHROME_NATIVE_X11=1 requires Xvfb, but Xvfb binary is not installed." >&2
+    exit 1
+  fi
+
+  if [ -z "$DISPLAY_NUM" ]; then
+    echo "[Entrypoint] FATAL: Invalid DISPLAY='${DISPLAY}' while CHROME_NATIVE_X11=1." >&2
+    exit 1
+  fi
+
+  echo "[Entrypoint] Starting Xvfb on ${DISPLAY} (1280x800x24)..."
+  if [ "$(id -u)" = "0" ]; then
+    gosu node Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -ac >/tmp/xvfb.log 2>&1 &
+  else
+    Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -ac >/tmp/xvfb.log 2>&1 &
+  fi
+  XVFB_PID=$!
+
+  XVFB_READY=0
+  for _ in $(seq 1 25); do
+    if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+      echo "[Entrypoint] FATAL: Xvfb exited prematurely (pid=${XVFB_PID})." >&2
+      break
     fi
-    XVFB_PID=$!
-    # Wait briefly for X11 Unix socket to appear
-    for _ in $(seq 1 20); do
-      if [ -S "/tmp/.X11-unix/X${DISPLAY_NUM}" ]; then
-        echo "[Entrypoint] Xvfb ready on ${DISPLAY} (pid=${XVFB_PID})"
+    if [ -S "/tmp/.X11-unix/X${DISPLAY_NUM}" ]; then
+      if command -v xdpyinfo >/dev/null 2>&1; then
+        if DISPLAY="$DISPLAY" xdpyinfo >/dev/null 2>&1; then
+          XVFB_READY=1
+          break
+        fi
+      else
+        XVFB_READY=1
         break
       fi
-      sleep 0.2
-    done
+    fi
+    sleep 0.2
+  done
+
+  if [ "$XVFB_READY" != "1" ]; then
+    echo "[Entrypoint] FATAL: Xvfb failed to become ready on ${DISPLAY} within timeout (CHROME_NATIVE_X11=1)." >&2
+    if [ -f /tmp/xvfb.log ]; then
+      tail -n 30 /tmp/xvfb.log >&2 || true
+    fi
+    exit 1
   fi
+
+  echo "[Entrypoint] Xvfb ready on ${DISPLAY} (pid=${XVFB_PID})"
 }
 
 if [ "$(id -u)" = "0" ]; then
