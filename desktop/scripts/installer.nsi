@@ -1,4 +1,4 @@
-; Gemini Desktop Windows NSIS Installer Script (Unicode, Per-User, Zero-UAC)
+; GTG Client Windows NSIS Installer Script (Unicode, Per-User, Zero-UAC)
 ; Build with: makensis /DAPP_VERSION="1.5.2" /DEXE_PATH="..." /DICON_PATH="..." /DOUT_FILE="..." installer.nsi
 
 Unicode True
@@ -8,13 +8,13 @@ SetCompressor /SOLID lzma
   !define APP_VERSION "1.5.2"
 !endif
 !ifndef APP_NAME
-  !define APP_NAME "Gemini Desktop"
+  !define APP_NAME "GTG"
 !endif
 !ifndef EXE_NAME
-  !define EXE_NAME "gemini-desktop.exe"
+  !define EXE_NAME "GTG-client.exe"
 !endif
 !ifndef EXE_PATH
-  !define EXE_PATH "..\src-tauri\target\release\gemini-desktop.exe"
+  !define EXE_PATH "..\src-tauri\target\release\GTG-client.exe"
 !endif
 !ifndef ICON_PATH
   !define ICON_PATH "..\src-tauri\icons\icon.ico"
@@ -26,14 +26,14 @@ SetCompressor /SOLID lzma
   !define STOP_SCRIPT_PATH "stop-target-instance.ps1"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "Gemini-Desktop-${APP_VERSION}-x64-setup.exe"
+  !define OUT_FILE "GTG-${APP_VERSION}-win-x64-setup-client.exe"
 !endif
 
-!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\GeminiDesktop"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\GTGClient"
 
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
-InstallDir "$LOCALAPPDATA\GeminiDesktop"
+InstallDir "$LOCALAPPDATA\GTG"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
 ShowInstDetails show
@@ -41,7 +41,7 @@ ShowUninstDetails show
 
 VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
-VIAddVersionKey "FileDescription" "${APP_NAME} Installer (Windows Local Bridge & Client)"
+VIAddVersionKey "FileDescription" "${APP_NAME} Windows Client Installer (Local Bridge & Workspace)"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "CompanyName" "gemini-to-gemini"

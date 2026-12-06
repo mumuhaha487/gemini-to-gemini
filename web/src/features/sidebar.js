@@ -7,6 +7,7 @@
  */
 
 import { Icons, geminiSparkleSvg } from "../icons.js";
+import { isRunningInsideNativeClient, openClientDownloadModal } from "./client-download-modal.js";
 import { UI_COPY } from "../core/ui-copy.js";
 import {
   THEME_MODES,
@@ -1544,6 +1545,9 @@ export function createSidebar(options = {}) {
         ...(isDesktopAppBridgeAvailable(win)
           ? [{ key: "bridge", label: "本地桥接与令牌", icon: Icons.monitor }]
           : []),
+        ...(!isRunningInsideNativeClient(win)
+          ? [{ key: "get-app", label: "下载 GTG 客户端", icon: Icons.download }]
+          : []),
         ...(isAdminRole(currentState.user)
           ? [{ key: "admin", label: UI_COPY.nav.adminConsole, icon: Icons.shield }]
           : []),
@@ -1563,6 +1567,10 @@ export function createSidebar(options = {}) {
         navBtn.addEventListener("click", (ev) => {
           ev.stopPropagation?.();
           closeSettingsMenu();
+          if (qItem.key === "get-app") {
+            openClientDownloadModal({ overlays, doc });
+            return;
+          }
           void navigateToView(qItem.key);
         });
         menu.appendChild(navBtn);

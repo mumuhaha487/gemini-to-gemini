@@ -22,8 +22,8 @@
 
 1. [核心特性](#1-核心特性)
 2. [Docker 快速部署（推荐）](#2-docker-快速部署推荐)
-3. [Windows 电脑端下载与快速连接教程](#3-windows-电脑端下载与快速连接教程)
-4. [Android 客户端](#4-android-客户端)
+3. [GTG Windows 电脑端下载与快速连接教程](#3-gtg-windows-电脑端下载与快速连接教程)
+4. [GTG Android 手机客户端](#4-gtg-android-手机客户端)
 5. [源码部署（Windows / Linux）](#5-源码部署windows--linux)
 6. [常用环境变量与反向代理](#6-常用环境变量与反向代理)
 7. [本地开发与常见问题](#7-本地开发与常见问题)
@@ -96,15 +96,15 @@ docker run -d \
 
 ---
 
-## 3. Windows 电脑端下载与快速连接教程
+## 3. GTG Windows 电脑端下载与快速连接教程
 
-前往 [**GitHub Releases 页面**](https://github.com/mumuhaha487/gemini-to-gemini/releases) 下载 Windows x64 客户端（由 GitHub Actions `windows-latest` 自动测试并构建）：
+前往 [**GitHub Releases 页面**](https://github.com/mumuhaha487/gemini-to-gemini/releases)（或点击网页端右上角 **「获取客户端」**）下载 **GTG** Windows x64 客户端（由 GitHub Actions 自动测试并构建，所有客户端产物均带 `client` 后缀；服务端因依赖较多不单独打包，请使用 Docker 或源码部署）：
 
 | 发行形态 | 文件名 | 说明 |
 | :--- | :--- | :--- |
-| **单文件可执行程序** | `Gemini-Desktop-1.5.2-x64.exe` | 静态链接 WebView2 Loader，下载后直接双击运行，无需安装或额外 DLL。 |
-| **Windows 安装包** | `Gemini-Desktop-1.5.2-x64-setup.exe` | 免管理员 UAC 向导式安装到 `%LOCALAPPDATA%\GeminiDesktop`，带快捷方式与卸载入口。 |
-| **免安装压缩包** | `Gemini-Desktop-1.5.2-x64-portable.zip` | 解压到任意目录后直接双击 `gemini-desktop.exe` 运行。 |
+| **单文件可执行程序** | `GTG-1.5.2-win-x64-client.exe` | 静态链接 WebView2 Loader，下载后直接双击运行，无需安装或额外 DLL。 |
+| **Windows 安装包** | `GTG-1.5.2-win-x64-setup-client.exe` | 免管理员 UAC 向导式安装到 `%LOCALAPPDATA%\GTG`，带快捷方式与卸载入口。 |
+| **免安装压缩包** | `GTG-1.5.2-win-x64-portable-client.zip` | 解压到任意目录后直接双击 `GTG-client.exe` 运行。 |
 
 ### 基础使用连接教程（5 步上手）
 
@@ -144,14 +144,16 @@ docker run -d \
 
 ---
 
-## 4. Android 客户端
+## 4. GTG Android 手机客户端
 
-[`android/`](./android) 提供轻量级原生 Android 客户端（Android 7.0 – 15），支持从微信、相册、文件管理直接「分享」或「用 Gemini 打开」直传文件，长按桌面图标可随时切换服务器地址。
+[`android/`](./android) 提供原生 Android 网页套壳客户端 **GTG**（`GTG-1.5.2-android-client.apk`，Android 7.0 – 15）。受限于手机系统无 root 与沙箱限制，移动端专注提供纯净 Gemini 风格套壳界面（不含本机工作目录），支持微信/相册直接「分享」或「用 GTG 打开」直传文件，长按桌面 **GTG** 图标可随时切换服务器地址。
 
-```bash
-cd android && gradle assembleRelease
-# 输出：android/app/build/outputs/apk/release/app-release.apk
-```
+- **直接下载**：前往 [**GitHub Releases**](https://github.com/mumuhaha487/gemini-to-gemini/releases) 或网页端右上角 **「获取客户端」** 下载 `GTG-1.5.2-android-client.apk`。
+- **本地编译**：
+  ```bash
+  cd android && gradle assembleRelease
+  # 输出：android/app/build/outputs/apk/release/app-release.apk
+  ```
 
 签名与构建详情见 [`android/README.md`](./android/README.md)。
 

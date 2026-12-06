@@ -397,7 +397,7 @@ public class MainActivity extends Activity {
         setupContainer.setVisibility(View.GONE);
 
         TextView title = new TextView(this);
-        title.setText("连接你的 Gemini 服务");
+        title.setText("GTG · 连接你的服务");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
         title.setTextColor(Color.parseColor("#1F1F1F"));
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -405,7 +405,7 @@ public class MainActivity extends Activity {
         setupContainer.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("输入你自托管部署的 Gemini-to-Gemini 地址（支持内网 IP 或公网 HTTPS 域名）。\n配置完成后，可在微信、相册等任意应用中直接分享图片或文件到 Gemini。");
+        subtitle.setText("输入你自托管部署的 Gemini-to-Gemini 地址（支持内网 IP 或公网 HTTPS 域名）。\n移动端采用纯净网页套壳模式，可在微信、相册等应用中直接分享图片或文件到 GTG。");
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         subtitle.setTextColor(Color.parseColor("#5F6368"));
         subtitle.setGravity(Gravity.CENTER);
@@ -436,12 +436,12 @@ public class MainActivity extends Activity {
         setupContainer.addView(urlInput);
 
         Button saveBtn = new Button(this);
-        saveBtn.setText("连接并进入 Gemini");
+        saveBtn.setText("连接并进入 GTG");
         saveBtn.setAllCaps(false);
         saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         saveBtn.setTextColor(Color.WHITE);
         GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setColor(Color.parseColor("#1A73E8"));
+        btnBg.setColor(Color.parseColor("#1F1F1F"));
         btnBg.setCornerRadius(dp(24));
         saveBtn.setBackground(btnBg);
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
@@ -459,7 +459,7 @@ public class MainActivity extends Activity {
         setupContainer.addView(saveBtn);
 
         TextView tip = new TextView(this);
-        tip.setText("提示：后续可长按桌面 Gemini 图标点击「切换服务器地址」随时更改。");
+        tip.setText("提示：后续可长按桌面 GTG 图标点击「切换服务器地址」随时更改。");
         tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tip.setTextColor(Color.parseColor("#80868B"));
         tip.setGravity(Gravity.CENTER);
@@ -503,7 +503,7 @@ public class MainActivity extends Activity {
         retryBtn.setAllCaps(false);
         retryBtn.setTextColor(Color.WHITE);
         GradientDrawable rbg = new GradientDrawable();
-        rbg.setColor(Color.parseColor("#1A73E8"));
+        rbg.setColor(Color.parseColor("#1F1F1F"));
         rbg.setCornerRadius(dp(24));
         retryBtn.setBackground(rbg);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
@@ -519,7 +519,7 @@ public class MainActivity extends Activity {
         Button switchBtn = new Button(this);
         switchBtn.setText("切换服务器地址");
         switchBtn.setAllCaps(false);
-        switchBtn.setTextColor(Color.parseColor("#1A73E8"));
+        switchBtn.setTextColor(Color.parseColor("#1F1F1F"));
         GradientDrawable sbg = new GradientDrawable();
         sbg.setColor(Color.parseColor("#F1F3F4"));
         sbg.setCornerRadius(dp(24));

@@ -5193,3 +5193,193 @@ html.dark .gem-computer-popover-item:hover {
     animation: none !important;
   }
 }
+
+/* GTG "Get app" top-right pill & client download modal (Gemini Luminous monochrome) */
+.top-pill-btn.gem-get-app-btn {
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
+  color: var(--on-surface, #1f1f1f);
+  padding: 0 13px;
+  height: 34px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+.top-pill-btn.gem-get-app-btn:hover {
+  background: var(--surface-hover, #f0f4f9);
+}
+html.dark .top-pill-btn.gem-get-app-btn {
+  background: rgba(34, 36, 39, 0.92);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #e3e3e3;
+}
+html.dark .top-pill-btn.gem-get-app-btn:hover {
+  background: rgba(50, 53, 58, 0.96);
+}
+
+.gem-client-dl-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 980;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(4px);
+}
+.gem-client-dl-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 990;
+  width: min(620px, calc(100vw - 28px));
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+  border-radius: 24px;
+  background: var(--surface, #ffffff);
+  color: var(--on-surface, #1f1f1f);
+  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.18);
+  padding: 24px;
+  box-sizing: border-box;
+}
+html.dark .gem-client-dl-modal {
+  background: #1e1f20;
+  color: #e3e3e3;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+.gem-client-dl-hdr {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.gem-client-dl-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+}
+.gem-client-dl-sub {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--on-surface-muted, #5f6368);
+  line-height: 1.5;
+}
+html.dark .gem-client-dl-sub {
+  color: #9aa0a6;
+}
+.gem-client-dl-close {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.gem-client-dl-close:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.06));
+}
+.gem-client-dl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+}
+.gem-client-dl-card {
+  border-radius: 16px;
+  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.09));
+  background: var(--surface-dim, #f8f9fa);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+html.dark .gem-client-dl-card {
+  background: #282a2c;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+.gem-client-dl-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.gem-client-dl-card-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--on-surface-muted, #5f6368);
+  flex: 1;
+}
+html.dark .gem-client-dl-card-desc {
+  color: #b0b5ba;
+}
+.gem-client-dl-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.gem-client-dl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.12));
+  background: var(--surface, #ffffff);
+  color: var(--on-surface, #1f1f1f);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background 0.15s, border-color 0.15s;
+}
+.gem-client-dl-btn:hover {
+  background: var(--surface-hover, #eceff3);
+}
+html.dark .gem-client-dl-btn {
+  background: #1e1f20;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #e3e3e3;
+}
+html.dark .gem-client-dl-btn:hover {
+  background: #333639;
+}
+.gem-client-dl-btn--primary {
+  background: #1f1f1f;
+  border-color: #1f1f1f;
+  color: #ffffff;
+}
+.gem-client-dl-btn--primary:hover {
+  background: #333333;
+}
+html.dark .gem-client-dl-btn--primary {
+  background: #e3e3e3;
+  border-color: #e3e3e3;
+  color: #131314;
+}
+html.dark .gem-client-dl-btn--primary:hover {
+  background: #ffffff;
+}
+.gem-client-dl-footer {
+  margin-top: 16px;
+  text-align: center;
+}
+.gem-client-dl-all-link {
+  font-size: 13px;
+  color: var(--on-surface-muted, #5f6368);
+  text-decoration: none;
+}
+.gem-client-dl-all-link:hover {
+  text-decoration: underline;
+  color: var(--on-surface, #1f1f1f);
+}
+html.dark .gem-client-dl-all-link {
+  color: #9aa0a6;
+}
+html.dark .gem-client-dl-all-link:hover {
+  color: #ffffff;
+}

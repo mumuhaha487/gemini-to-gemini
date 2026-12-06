@@ -1,8 +1,8 @@
-﻿# Build & Release Packaging Script for Gemini Desktop (Windows x64)
-# Produces ALL THREE Windows distribution formats + SHA256SUMS.txt:
-#   1. Standalone Executable:  Gemini-Desktop-<ver>-x64.exe (self-contained on MSVC builds)
-#   2. Windows NSIS Installer: Gemini-Desktop-<ver>-x64-setup.exe
-#   3. Portable Archive:       Gemini-Desktop-<ver>-x64-portable.zip
+﻿# Build & Release Packaging Script for GTG Windows Client (Windows x64)
+# Produces ALL THREE Windows client distribution formats + SHA256SUMS.txt:
+#   1. Standalone Executable:  GTG-<ver>-win-x64-client.exe (self-contained on MSVC builds)
+#   2. Windows NSIS Installer: GTG-<ver>-win-x64-setup-client.exe
+#   3. Portable Archive:       GTG-<ver>-win-x64-portable-client.zip
 param(
   [string]$OutDir = "",
   [string]$Version = "",
@@ -32,22 +32,22 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $ToolchainArgs = @()
 if (-not (Get-Command link.exe -ErrorAction SilentlyContinue) -and (Get-Command gcc.exe -ErrorAction SilentlyContinue)) {
-  Write-Host "[Gemini Desktop] Using MinGW-w64 GNU toolchain (+stable-x86_64-pc-windows-gnu)"
+  Write-Host "[GTG Client] Using MinGW-w64 GNU toolchain (+stable-x86_64-pc-windows-gnu)"
   $ToolchainArgs = @("+stable-x86_64-pc-windows-gnu")
 }
 
 if (-not $SkipTests) {
-  Write-Host "[Gemini Desktop] Running Rust unit tests..."
+  Write-Host "[GTG Client] Running Rust unit tests..."
   cargo @ToolchainArgs test --manifest-path $CargoToml
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-Write-Host "[Gemini Desktop] Building optimized release Windows .exe..."
+Write-Host "[GTG Client] Building optimized release Windows client (GTG-client.exe)..."
 cargo @ToolchainArgs build --release --manifest-path $CargoToml
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $ReleaseBinDir = Join-Path $DesktopDir "src-tauri\target\release"
-$ExePath = Join-Path $ReleaseBinDir "gemini-desktop.exe"
+$ExePath = Join-Path $ReleaseBinDir "GTG-client.exe"
 if (-not (Test-Path $ExePath)) {
   throw "Expected binary not found at $ExePath"
 }
@@ -58,19 +58,19 @@ $HasWebView2Dll = Test-Path $WebView2Dll
 # Generate user-facing portable / installer usage guide (UTF-8 with BOM for clean Windows Notepad rendering)
 $UsageGuidePath = Join-Path $OutDir "README.txt"
 $UsageText = @"
-Gemini Desktop v$Version (Windows x64) — 使用说明
+GTG Windows 客户端 v$Version (Windows x64) — 使用说明
 =================================================
 
 一、版本区别
-1. 安装包版本（Gemini-Desktop-$Version-x64-setup.exe）
-   - 双击即可向导式安装至 %LOCALAPPDATA%\GeminiDesktop（无需管理员 UAC 权限），自动创建桌面与开始菜单快捷方式及 Windows 卸载入口。
-2. 免安装压缩包版本（Gemini-Desktop-$Version-x64-portable.zip）
-   - 解压到任意英文或中文目录后，直接双击 gemini-desktop.exe 即可运行。
-3. 单文件可执行程序（Gemini-Desktop-$Version-x64.exe）
+1. 单文件可执行程序（GTG-$Version-win-x64-client.exe）
    - GitHub Actions MSVC 正式构建版本已静态链接 WebView2 Loader，下载后直接双击即可运行，无需安装或额外 DLL。
+2. Windows 安装包版本（GTG-$Version-win-x64-setup-client.exe）
+   - 双击即可向导式安装至 %LOCALAPPDATA%\GTG（无需管理员 UAC 权限），自动创建桌面与开始菜单快捷方式及 Windows 卸载入口。
+3. 免安装压缩包版本（GTG-$Version-win-x64-portable-client.zip）
+   - 解压到任意英文或中文目录后，直接双击 GTG-client.exe 即可运行。
 
 二、首次使用配置
-1. 首次启动后，在「1. 公网服务器地址」输入您部署的 Gemini Web 地址（例如 https://gemini.example.com 或 http://192.168.x.x:18848），点击「保存并加密应用」并进入工作台。
+1. 首次启动后，在「1. 公网服务器地址」输入您自托管部署的服务地址（例如 https://gemini.example.com 或 http://192.168.x.x:18848），点击「保存并加密应用」并进入工作台。
 2. 在本桌面客户端顶栏点击「令牌管理」（或工作台左下角「设置 -> 本地桥接与令牌」；该入口仅在桌面客户端内显示，普通浏览器不显示），点击「+ 绑定本机」即可自动加密绑定并上线。
 3. 若需手工导入，也可以复制绑定配置 JSON 粘贴至桌面端「本机桥接设置」后直接保存，或在填充后继续手工修改任意字段再保存（以最后编辑的字段为准）。
 4. 主机根密钥（Host Secret）按服务器来源隔离，并通过 Windows DPAPI 加密后写入 %APPDATA%\GeminiDesktop\config.json，绝不明文落盘；若配置文件意外损坏，程序会原样保留损坏文件并提示备份恢复。
@@ -84,25 +84,25 @@ Gemini Desktop v$Version (Windows x64) — 使用说明
 [System.IO.File]::WriteAllText($UsageGuidePath, $UsageText, [System.Text.UTF8Encoding]::new($true))
 
 # 0. Copy Standalone Executable (.exe)
-$StandaloneExe = Join-Path $OutDir "Gemini-Desktop-$Version-x64.exe"
+$StandaloneExe = Join-Path $OutDir "GTG-$Version-win-x64-client.exe"
 Copy-Item $ExePath $StandaloneExe -Force
 $StandaloneMb = [Math]::Round((Get-Item $StandaloneExe).Length / 1MB, 2)
-Write-Host "[Gemini Desktop] Standalone EXE ready: $StandaloneExe ($StandaloneMb MB)"
+Write-Host "[GTG Client] Standalone EXE ready: $StandaloneExe ($StandaloneMb MB)"
 
 # 1. Build Portable ZIP package
-$PortableStage = Join-Path $env:TEMP ("gemini-desktop-portable-" + [Guid]::NewGuid().ToString("N"))
+$PortableStage = Join-Path $env:TEMP ("gtg-client-portable-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $PortableStage | Out-Null
 try {
-  Copy-Item $ExePath (Join-Path $PortableStage "gemini-desktop.exe") -Force
+  Copy-Item $ExePath (Join-Path $PortableStage "GTG-client.exe") -Force
   Copy-Item $UsageGuidePath (Join-Path $PortableStage "README.txt") -Force
   if ($HasWebView2Dll) {
     Copy-Item $WebView2Dll (Join-Path $PortableStage "WebView2Loader.dll") -Force
   }
-  $PortableZip = Join-Path $OutDir "Gemini-Desktop-$Version-x64-portable.zip"
+  $PortableZip = Join-Path $OutDir "GTG-$Version-win-x64-portable-client.zip"
   if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
   Compress-Archive -Path (Join-Path $PortableStage "*") -DestinationPath $PortableZip -CompressionLevel Optimal
   $ZipMb = [Math]::Round((Get-Item $PortableZip).Length / 1MB, 2)
-  Write-Host "[Gemini Desktop] Portable ZIP ready: $PortableZip ($ZipMb MB)"
+  Write-Host "[GTG Client] Portable ZIP ready: $PortableZip ($ZipMb MB)"
 } finally {
   if (Test-Path $PortableStage) { Remove-Item $PortableStage -Recurse -Force }
 }
@@ -125,7 +125,7 @@ if ([string]::IsNullOrWhiteSpace($MakensisPath)) {
   throw "makensis.exe not found! Install NSIS or ensure %LOCALAPPDATA%\tauri\NSIS\makensis.exe exists."
 }
 
-$InstallerExe = Join-Path $OutDir "Gemini-Desktop-$Version-x64-setup.exe"
+$InstallerExe = Join-Path $OutDir "GTG-$Version-win-x64-setup-client.exe"
 if (Test-Path $InstallerExe) { Remove-Item $InstallerExe -Force }
 
 $NsisArgs = @(
@@ -142,14 +142,14 @@ if ($HasWebView2Dll) {
 }
 $NsisArgs += $NsiScript
 
-Write-Host "[Gemini Desktop] Building NSIS Windows installer with $MakensisPath..."
+Write-Host "[GTG Client] Building NSIS Windows installer with $MakensisPath..."
 & $MakensisPath @NsisArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Remove-Item $UsageGuidePath -Force -ErrorAction SilentlyContinue
 
 $SetupMb = [Math]::Round((Get-Item $InstallerExe).Length / 1MB, 2)
-Write-Host "[Gemini Desktop] Windows NSIS Installer ready: $InstallerExe ($SetupMb MB)"
+Write-Host "[GTG Client] Windows NSIS Installer ready: $InstallerExe ($SetupMb MB)"
 
 # 3. Generate SHA256SUMS.txt for all produced artifacts
 $ArtifactFiles = @(
@@ -163,6 +163,6 @@ $ChecksumLines = foreach ($f in $ArtifactFiles) {
 }
 $ChecksumPath = Join-Path $OutDir "SHA256SUMS.txt"
 [System.IO.File]::WriteAllText($ChecksumPath, ($ChecksumLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
-Write-Host "[Gemini Desktop] Checksums ready: $ChecksumPath"
+Write-Host "[GTG Client] Checksums ready: $ChecksumPath"
 
 Get-ChildItem $OutDir | Select-Object Name, Length, LastWriteTime

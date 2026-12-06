@@ -23,6 +23,7 @@ import { createTaskPanel } from "./features/task-panel.js";
 import { createSidebar, isDesktopAppBridgeAvailable } from "./features/sidebar.js";
 import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
 import { createBridgeSettingsView, createRouteBadgeController, formatRouteBadgeLabel } from "./features/bridge-settings.js";
+import { isRunningInsideNativeClient, openClientDownloadModal } from "./features/client-download-modal.js";
 
 const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions", "notebooks"]);
 const COMPUTER_POPOVER_OVERLAY_ID = "gem-computer-action-popover";
@@ -1274,6 +1275,24 @@ function createAppController() {
     desktopAdminBtn.appendChild(desktopAdminIco);
     desktopAdminBtn.appendChild(desktopAdminLbl);
 
+    const desktopGetAppBtn = document.createElement("button");
+    desktopGetAppBtn.type = "button";
+    desktopGetAppBtn.className = "top-pill-btn gem-get-app-btn";
+    desktopGetAppBtn.title = "下载 GTG Windows / Android 客户端";
+    desktopGetAppBtn.setAttribute("aria-label", "获取客户端");
+    desktopGetAppBtn.setAttribute("data-top-action", "get-app");
+    desktopGetAppBtn.hidden = isRunningInsideNativeClient(window);
+    const desktopGetAppIco = document.createElement("span");
+    desktopGetAppIco.className = "gem-inline-ico";
+    setIconHtml(desktopGetAppIco, Icons.download);
+    const desktopGetAppLbl = document.createElement("span");
+    desktopGetAppLbl.textContent = "获取客户端";
+    desktopGetAppBtn.appendChild(desktopGetAppIco);
+    desktopGetAppBtn.appendChild(desktopGetAppLbl);
+    desktopGetAppBtn.addEventListener("click", () => {
+      openClientDownloadModal({ overlays: overlayManager, doc: document });
+    });
+
     const desktopTempBtn = document.createElement("button");
     desktopTempBtn.type = "button";
     desktopTempBtn.className = "top-icon-circle-btn";
@@ -1294,6 +1313,7 @@ function createAppController() {
     desktopTopRightEl.appendChild(desktopTaskBtn);
     desktopTopRightEl.appendChild(desktopStepPillEl);
     desktopTopRightEl.appendChild(desktopConvMenuBtn);
+    desktopTopRightEl.appendChild(desktopGetAppBtn);
     desktopTopRightEl.appendChild(desktopTempBtn);
     desktopTopRightEl.appendChild(desktopAdminBtn);
 

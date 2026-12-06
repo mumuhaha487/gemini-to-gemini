@@ -290,7 +290,7 @@
     if (st === "first_run") {
       card.classList.add("is-first-run");
       els.configStatusBadge.textContent = "首次启动";
-      els.configStatusTitle.textContent = "欢迎使用 Gemini Desktop — 请先完成基础配置";
+      els.configStatusTitle.textContent = "欢迎使用 GTG — 请先完成基础配置";
       els.configStatusDesc.textContent =
         `当前尚未创建配置文件（${rep.config_path || ""}）。请填写公网服务器地址后点击「保存并加密应用」即可进入工作台。`;
       return;

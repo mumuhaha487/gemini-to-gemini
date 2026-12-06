@@ -547,29 +547,29 @@ async fn emit_snapshot(app: &AppHandle, state: &AppState) {
     let snap = state.snapshot(app).await;
     if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
         let tip = if snap.config_report.status == ConfigStatus::Corrupt {
-            "Gemini Desktop · 配置文件已损坏（原文件已保留，点击恢复）"
+            "GTG · 配置文件已损坏（原文件已保留，点击恢复）"
         } else if snap.config_report.status == ConfigStatus::Unreadable {
-            "Gemini Desktop · 配置文件不可读（点击查看）"
+            "GTG · 配置文件不可读（点击查看）"
         } else if !snap.pause_sync_error.is_empty() || snap.config.pause_sync_pending {
             if snap.config.paused {
-                "Gemini Desktop · 本地已暂停（远端同步失败，待重试）"
+                "GTG · 本地已暂停（远端同步失败，待重试）"
             } else {
-                "Gemini Desktop · 本地已恢复（远端同步失败，待重试）"
+                "GTG · 本地已恢复（远端同步失败，待重试）"
             }
         } else if snap.config.paused {
             if snap.config.pause_source == "remote" {
-                "Gemini Desktop · 本机桥接已由远端暂停"
+                "GTG · 本机桥接已由远端暂停"
             } else {
-                "Gemini Desktop · 本机桥接已暂停"
+                "GTG · 本机桥接已暂停"
             }
         } else if snap.remote_workspace_status == RemoteWorkspaceStatus::LoadFailed {
-            "Gemini Desktop · 远程工作台离线（点击重试）"
+            "GTG · 远程工作台离线（点击重试）"
         } else if snap.worker.connected {
-            "Gemini Desktop · 本机桥接在线运行中"
+            "GTG · 本机桥接在线运行中"
         } else if snap.config.credentials_bound_to_current_server {
-            "Gemini Desktop · 本机桥接重连中"
+            "GTG · 本机桥接重连中"
         } else {
-            "Gemini Desktop · 未绑定本机桥接"
+            "GTG · 未绑定本机桥接"
         };
         let _ = tray.set_tooltip(Some(tip));
     }
@@ -2234,7 +2234,7 @@ fn acquire_single_instance_guard(config_path: &Path) -> Option<isize> {
         }
         // Only fall back to FindWindowW when using the default profile (avoid waking unrelated test instances)
         if !has_custom_config_dir() {
-            let title: Vec<u16> = OsStr::new("Gemini Desktop")
+            let title: Vec<u16> = OsStr::new("GTG")
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
@@ -2328,7 +2328,7 @@ pub fn run() {
         ])
         .setup(move |app| {
             let main_win = tauri::window::WindowBuilder::new(app, "main")
-                .title("Gemini Desktop")
+                .title("GTG")
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(860.0, 560.0)
                 .center()
@@ -2388,7 +2388,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
                 .menu(&tray_menu)
-                .tooltip("Gemini Desktop · 本地桥接守护运行中")
+                .tooltip("GTG · 本地桥接守护运行中")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "tray_open" => {
                         bring_main_window_to_front(app_handle);
@@ -2522,7 +2522,7 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running Gemini Desktop");
+        .expect("error while running GTG client");
 }
 
 #[cfg(test)]

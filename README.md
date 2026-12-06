@@ -18,12 +18,12 @@
   <img src="./docs/assets/preview-home.jpg" alt="Gemini-to-Gemini Interface Preview" width="100%" />
 </p>
 
-## Contents
+## Table of Contents
 
 1. [Key Features](#1-key-features)
 2. [Quick Start (Docker — Recommended)](#2-quick-start-docker--recommended)
-3. [Windows Desktop Client & Quick Tutorial](#3-windows-desktop-client--quick-tutorial)
-4. [Android Client](#4-android-client)
+3. [GTG Windows Desktop Client & Quick Tutorial](#3-gtg-windows-desktop-client--quick-tutorial)
+4. [GTG Android Mobile Client](#4-gtg-android-mobile-client)
 5. [Source Deployment (Windows / Linux)](#5-source-deployment-windows--linux)
 6. [Configuration & Reverse Proxy](#6-configuration--reverse-proxy)
 7. [Development & FAQ](#7-development--faq)
@@ -96,15 +96,15 @@ Or with Docker Compose (`git clone https://github.com/mumuhaha487/gemini-to-gemi
 
 ---
 
-## 3. Windows Desktop Client & Quick Tutorial
+## 3. GTG Windows Desktop Client & Quick Tutorial
 
-Download the Windows x64 client from [**GitHub Releases**](https://github.com/mumuhaha487/gemini-to-gemini/releases) (automatically built & tested on GitHub Actions `windows-latest`):
+Download the **GTG** Windows x64 client from [**GitHub Releases**](https://github.com/mumuhaha487/gemini-to-gemini/releases) (automatically built & tested on GitHub Actions `windows-latest`; server is **not** packaged separately—use Docker or source):
 
 | Format | File | Notes |
 | :--- | :--- | :--- |
-| **Standalone EXE** | `Gemini-Desktop-1.5.2-x64.exe` | Single file (static WebView2 Loader) — double-click and run, no install or extra DLLs. |
-| **Installer** | `Gemini-Desktop-1.5.2-x64-setup.exe` | Per-user NSIS wizard (`%LOCALAPPDATA%\GeminiDesktop`), zero UAC, shortcuts & uninstaller. |
-| **Portable ZIP** | `Gemini-Desktop-1.5.2-x64-portable.zip` | Extract anywhere and run `gemini-desktop.exe`. |
+| **Standalone EXE** | `GTG-1.5.2-win-x64-client.exe` | Single file (static WebView2 Loader) — double-click and run, no install or extra DLLs. |
+| **Installer** | `GTG-1.5.2-win-x64-setup-client.exe` | Per-user NSIS wizard (`%LOCALAPPDATA%\GTG`), zero UAC, shortcuts & uninstaller. |
+| **Portable ZIP** | `GTG-1.5.2-win-x64-portable-client.zip` | Extract anywhere and run `GTG-client.exe`. |
 
 ### Basic Usage Walkthrough (5 Steps)
 
@@ -144,14 +144,16 @@ Download the Windows x64 client from [**GitHub Releases**](https://github.com/mu
 
 ---
 
-## 4. Android Client
+## 4. GTG Android Mobile Client
 
-[`android/`](./android) provides a lightweight native Android WebView client (Android 7.0 – 15) with direct system sharing (`ACTION_SEND` / `ACTION_VIEW` from WeChat, Gallery, or File Managers) and custom server URL switching (long-press app icon).
+[`android/`](./android) provides **GTG** (`GTG-1.5.2-android-client.apk`), a lightweight native Android WebView shell (Android 7.0 – 15) wrapping your self-hosted Gemini UI with direct system sharing (`ACTION_SEND` / `ACTION_VIEW` from WeChat, Gallery, or File Managers) and custom server URL switching (long-press the **GTG** icon). Due to non-root mobile OS sandboxing, Android intentionally omits local workspace/shell execution.
 
-```bash
-cd android && gradle assembleRelease
-# Output: android/app/build/outputs/apk/release/app-release.apk
-```
+- **Direct Download**: Grab `GTG-1.5.2-android-client.apk` from [**GitHub Releases**](https://github.com/mumuhaha487/gemini-to-gemini/releases) (or click **Get app** at the top-right of the Web UI).
+- **Build locally**:
+  ```bash
+  cd android && gradle assembleRelease
+  # Output: android/app/build/outputs/apk/release/app-release.apk
+  ```
 
 See [`android/README.md`](./android/README.md) for signing instructions.
 

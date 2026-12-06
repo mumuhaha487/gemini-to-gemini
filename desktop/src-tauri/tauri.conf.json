@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Gemini Desktop",
+  "productName": "GTG",
   "version": "1.5.2",
   "identifier": "com.geminitogemini.desktop",
   "build": {

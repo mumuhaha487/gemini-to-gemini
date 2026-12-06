@@ -10,7 +10,7 @@ name = "gemini_desktop_lib"
 crate-type = ["rlib"]
 
 [[bin]]
-name = "gemini-desktop"
+name = "GTG-client"
 path = "src/main.rs"
 
 [build-dependencies]
