@@ -134,6 +134,15 @@ export function isAdminRole(userOrRole) {
   return false;
 }
 
+export function isDesktopAppBridgeAvailable(win = globalThis.window) {
+  return Boolean(
+    win &&
+      typeof win === "object" &&
+      win.__GEMINI_DESKTOP_BRIDGE__ &&
+      typeof win.__GEMINI_DESKTOP_BRIDGE__ === "object",
+  );
+}
+
 export function resolveNavTargetView(navKeyOrView) {
   const key = normalizeText(navKeyOrView).toLowerCase();
   if (!key) return "chat";
@@ -1532,7 +1541,9 @@ export function createSidebar(options = {}) {
       const currentTheme = currentState.themeMode;
 
       const quickNavSpecs = [
-        { key: "bridge", label: "本地桥接与令牌", icon: Icons.monitor },
+        ...(isDesktopAppBridgeAvailable(win)
+          ? [{ key: "bridge", label: "本地桥接与令牌", icon: Icons.monitor }]
+          : []),
         ...(isAdminRole(currentState.user)
           ? [{ key: "admin", label: UI_COPY.nav.adminConsole, icon: Icons.shield }]
           : []),

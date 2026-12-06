@@ -694,9 +694,9 @@ sudo systemctl restart gemini-platform.service
 powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -OutDir .\desktop\release
 ```
 
-### 9.2 本地桥接与双模式访问令牌（`#/bridge`）
+### 9.2 本地桥接与双模式访问令牌（`#/bridge` · 仅桌面客户端显示）
 
-在网页端进入 **「设置 → 本地桥接与令牌（`#/bridge`）」**（集群模式下所有 `/api/bridge/*` 桥接网关统一收口至 **Master 主节点**，Slave 从节点直接拒绝返回 `400`）：
+在 **Windows 桌面客户端（`gemini-desktop.exe`）** 内进入 **「设置 → 本地桥接与令牌（`#/bridge`）」** 或点击顶栏 **「令牌管理」**（普通桌面/手机 Web 浏览器无法连接本机桥接，自动隐藏该入口并拦截 `#/bridge`；集群模式下所有 `/api/bridge/*` 桥接网关统一收口至 **Master 主节点**，Slave 从节点直接拒绝返回 `400`）：
 
 1. **绑定 Windows 主机（桌面端内免复制自动绑定）**：直接在 `gemini-desktop.exe` 内进入 **「令牌管理（`#/bridge`）」** 点击 **「+ 绑定本机」**，填写设备名称与默认授权工作目录并提交，桌面端会通过带随机 Nonce 鉴权的本地 `127.0.0.1` 回环通道自动接收根密钥、调用 Windows DPAPI 加密落盘并立即心跳上线（**全程无需手动复制粘贴**）。若在外部浏览器中创建主机，点击 **「复制完整绑定配置 JSON」**（或直接复制弹窗中的 `Host ID / Host Secret` 文本），粘贴至桌面端右上角 **「本机桥接设置」** 即自动填充字段，点击 **「保存并加密应用」** 后自动探测上线。
 2. **双层密钥分离与按令牌指定工作目录**：

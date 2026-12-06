@@ -9,6 +9,7 @@ import {
   createRouteBadgeController,
   formatRouteBadgeLabel,
 } from "../src/features/bridge-settings.js";
+import { createSidebar, isDesktopAppBridgeAvailable } from "../src/features/sidebar.js";
 
 function createFakeDom() {
   class FakeEl {
@@ -281,4 +282,52 @@ test("Bridge Settings UI toggles full_unrestricted/any_caller, shows One-Time Pe
   assert.equal(container.findAll((el) => el.getAttribute("data-token-row") === "tok_a1b2c3d4").length, 0);
 
   view.destroy();
+});
+
+test("Sidebar Settings menu hides Local Bridge entry on Web browsers and shows it ONLY in Desktop App", () => {
+  const makeEnv = (hasDesktopBridge) => {
+    const doc = createFakeDom();
+    const win = {
+      innerWidth: 390,
+      innerHeight: 844,
+      addEventListener() {},
+      removeEventListener() {},
+      ...(hasDesktopBridge
+        ? { __GEMINI_DESKTOP_BRIDGE__: { version: "1.5.1", autoBind() {}, openSettings() {} } }
+        : {}),
+    };
+    const store = createAppStore();
+    store.setUser({ id: "u1", username: "demo", role: "user" });
+    const overlays = createOverlayManager({ doc, win });
+    const container = doc.createElement("aside");
+    doc.body.appendChild(container);
+    const sidebar = createSidebar({
+      container,
+      store,
+      overlays,
+      doc,
+      win,
+      autoLoad: false,
+      api: { listConversations: async () => ({ items: [], hasMore: false }) },
+    });
+    sidebar.mount(container);
+    const settingsBtn = container.findAll((el) => el.getAttribute("data-sidebar-action") === "settings-menu")[0];
+    assert.ok(settingsBtn, "settings button should render");
+    settingsBtn.click();
+    const menu = doc.body.findAll((el) => String(el.className || "").includes("gem-ws-settings-menu"))[0];
+    assert.ok(menu, "settings menu should open");
+    const text = menu.textContent;
+    sidebar.destroy();
+    return { win, text };
+  };
+
+  // 1. Standard Web / Mobile browser -> MUST hide "本地桥接与令牌"
+  const webRun = makeEnv(false);
+  assert.equal(isDesktopAppBridgeAvailable(webRun.win), false);
+  assert.equal(webRun.text.includes("本地桥接与令牌"), false, "Web browser must NOT show Local Bridge menu item");
+
+  // 2. Windows Desktop App (with __GEMINI_DESKTOP_BRIDGE__) -> MUST show "本地桥接与令牌"
+  const appRun = makeEnv(true);
+  assert.equal(isDesktopAppBridgeAvailable(appRun.win), true);
+  assert.equal(appRun.text.includes("本地桥接与令牌"), true, "Desktop App MUST show Local Bridge menu item");
 });

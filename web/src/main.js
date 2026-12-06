@@ -19,7 +19,7 @@ import { renderMarkdownPipeline } from "./render/markdown-katex.js";
 import { createTurnRenderer } from "./render/turn-renderer.js";
 import { createComposer, resolveAvailableModels } from "./features/composer.js";
 import { createTaskPanel } from "./features/task-panel.js";
-import { createSidebar } from "./features/sidebar.js";
+import { createSidebar, isDesktopAppBridgeAvailable } from "./features/sidebar.js";
 import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
 import { createBridgeSettingsView, createRouteBadgeController, formatRouteBadgeLabel } from "./features/bridge-settings.js";
 
@@ -2248,6 +2248,12 @@ function createAppController() {
 
     if (view === "admin" && st.role !== "admin") {
       overlayManager.toast(AUTH_COPY.unauthorizedPage, { type: "error" });
+      appStore.setView("chat");
+      updateHashSilently("#/chat", { push: false });
+      return;
+    }
+
+    if (view === "bridge" && !isDesktopAppBridgeAvailable(window)) {
       appStore.setView("chat");
       updateHashSilently("#/chat", { push: false });
       return;

@@ -607,9 +607,9 @@ The [`desktop/`](./desktop) directory provides a native **Tauri 2 (Rust + Micros
 powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -OutDir .\desktop\release
 ```
 
-### 9.2 Local Bridge & Dual-Mode Access Tokens (`#/bridge`)
+### 9.2 Local Bridge & Dual-Mode Access Tokens (`#/bridge` — Desktop App Only)
 
-Open **Settings → Local Bridge & Tokens (`#/bridge`)** in the Web UI (always served by the **Master** node; Slave nodes reject `/api/bridge/*` with `400`):
+Inside the **Windows Desktop App (`gemini-desktop.exe`)**, open **Settings → Local Bridge & Tokens (`#/bridge`)** or click the top-bar **Token Manager** button (hidden on regular Web / mobile browsers where no local Windows bridge runtime exists; cluster Master handles all `/api/bridge/*` endpoints and Slave nodes reject with `400`):
 
 1. **Bind Host (Zero-Copy Auto-Bind in Desktop EXE)**: Open **Settings → Local Bridge & Tokens (`#/bridge`)** inside `gemini-desktop.exe`, click **+ Bind Local PC**, enter a device name and default workspace directory, and submit—the desktop client automatically receives the one-time binding credentials over a nonce-authenticated `127.0.0.1` loopback channel, encrypts `HOST_SECRET` with Windows DPAPI, and brings the host online immediately with zero manual copy-paste. (If binding from an external browser, copy the **Host Binding JSON** or `Host ID / Host Secret` text into the desktop app's top-right **Bridge Settings** drawer—pasting auto-fills all fields and verifies live connectivity on Save.)
 2. **Two-Layer Key Separation & Per-Token Workspace Scoping**:
