@@ -322,6 +322,21 @@ fn open_target_windows_safe(target: &str) -> Result<(), String> {
     }
 }
 
+pub fn open_app_target(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        open_target_windows_safe(target)
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn list_dir_recursive(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<String>) {
     if depth > max_depth || out.len() >= 400 {
         return;

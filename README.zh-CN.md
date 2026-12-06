@@ -675,15 +675,17 @@ sudo systemctl restart gemini-platform.service
 
 | 发行形态 | 文件名 | 特点说明 |
 | :--- | :--- | :--- |
-| **Windows 安装包版** | `Gemini-Desktop-1.5.0-x64-setup.exe` | 中英文向导式 NSIS 安装器，默认安装到当前用户目录 `%LOCALAPPDATA%\GeminiDesktop`（无需管理员 UAC 弹窗），自动创建桌面与开始菜单快捷方式及系统卸载入口，覆盖升级时自动安全关闭旧进程。 |
-| **免安装压缩包版** | `Gemini-Desktop-1.5.0-x64-portable.zip` | 解压到任意目录后直接双击 `gemini-desktop.exe` 即可运行，绿色便携。 |
+| **Windows 安装包版** | `Gemini-Desktop-1.5.1-x64-setup.exe` | 中英文向导式 NSIS 安装器，默认安装到当前用户目录 `%LOCALAPPDATA%\GeminiDesktop`（无需管理员 UAC 弹窗），自动创建桌面与开始菜单快捷方式及系统卸载入口，覆盖升级时自动安全关闭旧进程。 |
+| **免安装压缩包版** | `Gemini-Desktop-1.5.1-x64-portable.zip` | 解压到任意目录后直接双击 `gemini-desktop.exe` 即可运行，绿色便携。 |
 
 **核心特性**：
-- **动态公网服务器地址**：首次启动输入您自托管部署的域名或内网 IP（如 `https://gemini.example.com` 或 `192.168.x.x:18848`，自动剥离多余路径/哈希），后续可随时一键切换。
-- **Windows DPAPI 原生加密落盘**：主机根密钥（`HOST_SECRET`）严格调用 Windows `CryptProtectData`（`CRYPTPROTECT_UI_FORBIDDEN`）加密后通过原子临时文件替换写入 `%APPDATA%\GeminiDesktop\config.json`，硬盘绝不明文存储任何密钥。
-- **系统托盘守护、单实例可靠唤醒与 PerMonitorV2 高分屏适配**：关闭窗口自动最小化至 Windows 系统托盘持续保持本机桥接在线（托盘右键支持一键暂停/恢复/退出）；再次双击图标时通过带随机令牌鉴权的本机回环通道（`127.0.0.1` + `AllowSetForegroundWindow`）可靠唤起并置顶已最小化或隐藏在托盘的窗口（若无存活实例绝不静默退出）；进程入口显式声明 Win32 `PerMonitorV2` DPI 感知，在 100% / 125% / 150% / 200% Windows 高分屏缩放下清晰锐利、零裁切。
+- **按服务器来源隔离凭据与写盘先行事务提交**：支持随时切换自托管公网域名或内网 IP；主机根密钥（`HOST_SECRET`）经 Windows DPAPI 加密并与 `bound_server_origin` 强绑定，切换服务器时自动清空旧服务器凭据（绝不跨源串用）；采用 Win32 `MoveFileExW` 先原子写盘再提交运行态，并在界面中独立展示「本地保存结果」与「远端同步结果」。
+- **导入后手工编辑优先（最后编辑为准）**：既支持粘贴绑定配置 JSON 后直接点击保存，也支持在自动填充后继续手工修改设备名、工作目录或权限档位，保存时绝不被导入框残留文本覆盖。
+- **区分首次启动 / 配置不可读 / 配置损坏（原样保留损坏文件）**：首次启动、文件不可读与 JSON 损坏严格区分；遇到损坏配置绝不自动覆盖，原样保留并支持一键「备份为 `.corrupt-<时间戳>.bak` 并重置 / 重新读取配置 / 打开配置目录」。
+- **设置入口始终打开、非重叠双 WebView 与内置排障诊断**：点击「本机桥接设置」或顶栏状态徽标始终打开设置（重复点击不会关闭）；无可用工作台时前后端双重禁止关闭唯一配置页；`shell` 与远程工作台采用物理像素对齐的非重叠布局（100% / 125% / 150% / 200% `PerMonitorV2` 高分屏零裁切、零遮挡），初始化 / IPC / 原生窗口隐藏失败均在抽屉外（及顶栏）给出错误提示与一键重试入口，并内置点击链路与 Win32 原生窗口状态诊断面板。
+- **系统托盘守护与单实例可靠唤醒**：关闭窗口最小化至 Windows 系统托盘（右键支持打开主界面 / 打开设置 / 暂停 / 恢复 / 完全退出）；再次双击图标通过带随机令牌鉴权的本机回环通道（`127.0.0.1` + `AllowSetForegroundWindow`）可靠唤起已有窗口（无存活实例时绝不静默退出）。
 - **高可靠本地执行引擎与 Codex 风格工作目录沙箱**：PowerShell 通过 UTF-16LE Base64 `-EncodedCommand` 强制 UTF-8 执行（超过 2.5 KB 自动落地临时 UTF-8 BOM `.ps1` 文件并以 `-File` 执行后即时销毁，彻底突破 Windows `CreateProcessW` 32 KB 命令行长度上限）、编译命令支持最高 300 秒 `timeout_sec`、管道有界读取防内存膨胀、超时自动 `taskkill /T /F` 清理整棵子进程树、16KB UTF-8 截断、使用 Win32 `ShellExecuteW` 安全实现 `open_app`（杜绝 `cmd.exe` 命令注入）、`fs_read` 自动识别二进制 NUL 字节保护、`workspace_standard` 严格限制所有读写与命令在授权工作目录内执行（支持 Gemini 通过 `set_workspace` 在授权根目录内动态创建/切换子工作目录，严禁越界逃逸），以及 100 条 `dispatch_id` 幂等缓存。
-- **CDN 友好长轮询通道**：主通道采用非幂等 `POST /api/bridge/poll`（10 秒长轮询 + 15 秒心跳），彻底规避 Tencent EdgeOne / Cloudflare / Nginx 对 `GET` 请求的重复回源、预取缓存或 15 秒首包超时丢指令问题。
+- **CDN 友好 HTTP 长轮询通道（与实际能力一致）**：桌面端唯一内置非幂等 `POST /api/bridge/poll` 长轮询（10 秒持连 + 15 秒心跳），100% 穿透 Tencent EdgeOne / Cloudflare / Nginx；界面中明确标示 WSS 当前未内置且不可选，历史配置中的 `wss` 会自动规范为 `http_poll` 并给出提示。
 
 **本地自行编译安装包与免安装 ZIP（Windows x64）**：
 

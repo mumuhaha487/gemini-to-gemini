@@ -1,8 +1,13 @@
 use crate::dpapi;
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use url::Url;
+
+pub const CONFIG_DIR_ENV_VAR: &str = "GEMINI_DESKTOP_CONFIG_DIR";
+pub const SUPPORTED_TRANSPORT_HTTP_POLL: &str = "http_poll";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -36,10 +41,45 @@ impl PermissionMode {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigStatus {
+    Ready,
+    FirstRun,
+    Unreadable,
+    Corrupt,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigLoadReport {
+    pub status: ConfigStatus,
+    pub config_path: String,
+    pub error: String,
+    pub preserved_corrupt_path: Option<String>,
+    pub secret_unreadable: bool,
+    pub transport_coerced: bool,
+}
+
+impl ConfigLoadReport {
+    pub fn ready(path: &Path) -> Self {
+        Self {
+            status: ConfigStatus::Ready,
+            config_path: path.to_string_lossy().to_string(),
+            error: String::new(),
+            preserved_corrupt_path: None,
+            secret_unreadable: false,
+            transport_coerced: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopConfig {
     /// Public server URL (e.g. https://gemini.example.com) — configurable on first launch & anytime
     pub server_url: String,
+    /// Origin (scheme://host[:port]) that `host_id` + `host_secret_dpapi` are bound to.
+    #[serde(default)]
+    pub bound_server_origin: String,
     pub host_id: String,
     /// DPAPI-encrypted HOST_SECRET (NEVER stored in plaintext on disk!)
     pub host_secret_dpapi: String,
@@ -63,7 +103,7 @@ fn default_access_scope() -> String {
 }
 
 fn default_transport_mode() -> String {
-    "http_poll".to_string()
+    SUPPORTED_TRANSPORT_HTTP_POLL.to_string()
 }
 
 fn default_panel_width() -> u32 {
@@ -82,6 +122,7 @@ impl Default for DesktopConfig {
             .unwrap_or_else(|| "C:\\".to_string());
         Self {
             server_url: String::new(),
+            bound_server_origin: String::new(),
             host_id: String::new(),
             host_secret_dpapi: String::new(),
             host_secret_salt: String::new(),
@@ -96,13 +137,46 @@ impl Default for DesktopConfig {
     }
 }
 
+/// Normalizes configured transport mode to what this desktop client actually supports.
+/// Returns `(normalized_mode, was_coerced_from_unsupported)`.
+pub fn normalize_transport_mode(raw: &str) -> (String, bool) {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() || t == SUPPORTED_TRANSPORT_HTTP_POLL {
+        (SUPPORTED_TRANSPORT_HTTP_POLL.to_string(), false)
+    } else {
+        (SUPPORTED_TRANSPORT_HTTP_POLL.to_string(), true)
+    }
+}
+
 impl DesktopConfig {
+    pub fn server_origin(&self) -> String {
+        normalize_server_url(&self.server_url).unwrap_or_default()
+    }
+
     pub fn has_server_url(&self) -> bool {
         normalize_server_url(&self.server_url).is_ok()
     }
 
     pub fn has_host_credentials(&self) -> bool {
         !self.host_id.trim().is_empty() && !self.host_secret_dpapi.trim().is_empty()
+    }
+
+    /// True ONLY when server URL is valid, host credentials exist, AND `bound_server_origin` matches
+    /// the current normalized server origin (preventing credential reuse across different servers).
+    pub fn credentials_match_server(&self) -> bool {
+        if !self.has_server_url() || !self.has_host_credentials() {
+            return false;
+        }
+        let cur = self.server_origin();
+        let bound = normalize_server_url(&self.bound_server_origin).unwrap_or_default();
+        !cur.is_empty() && !bound.is_empty() && cur.eq_ignore_ascii_case(&bound)
+    }
+
+    pub fn clear_host_credentials(&mut self) {
+        self.host_id.clear();
+        self.host_secret_dpapi.clear();
+        self.host_secret_salt.clear();
+        self.bound_server_origin.clear();
     }
 
     pub fn set_host_secret_plaintext(&mut self, plaintext: &str) -> Result<(), String> {
@@ -127,6 +201,8 @@ impl DesktopConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicConfigDto {
     pub server_url: String,
+    pub bound_server_origin: String,
+    pub credentials_bound_to_current_server: bool,
     pub host_id: String,
     pub has_host_secret: bool,
     pub has_secret_salt: bool,
@@ -135,6 +211,7 @@ pub struct PublicConfigDto {
     pub permission_mode: PermissionMode,
     pub access_scope: String,
     pub transport_mode: String,
+    pub supported_transports: Vec<String>,
     pub paused: bool,
 }
 
@@ -142,6 +219,8 @@ impl From<&DesktopConfig> for PublicConfigDto {
     fn from(c: &DesktopConfig) -> Self {
         Self {
             server_url: c.server_url.clone(),
+            bound_server_origin: c.bound_server_origin.clone(),
+            credentials_bound_to_current_server: c.credentials_match_server(),
             host_id: c.host_id.clone(),
             has_host_secret: !c.host_secret_dpapi.trim().is_empty(),
             has_secret_salt: !c.host_secret_salt.trim().is_empty(),
@@ -149,7 +228,8 @@ impl From<&DesktopConfig> for PublicConfigDto {
             workspace_dir: c.workspace_dir.clone(),
             permission_mode: c.permission_mode.clone(),
             access_scope: c.access_scope.clone(),
-            transport_mode: c.transport_mode.clone(),
+            transport_mode: normalize_transport_mode(&c.transport_mode).0,
+            supported_transports: vec![SUPPORTED_TRANSPORT_HTTP_POLL.to_string()],
             paused: c.paused,
         }
     }
@@ -226,34 +306,242 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
 }
 
 pub fn default_config_path() -> PathBuf {
+    if let Ok(custom_dir) = std::env::var(CONFIG_DIR_ENV_VAR) {
+        let trimmed = custom_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("config.json");
+        }
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("GeminiDesktop")
         .join("config.json")
 }
 
-pub fn load_config(path: &Path) -> DesktopConfig {
-    let Ok(text) = fs::read_to_string(path) else {
-        return DesktopConfig::default();
-    };
-    serde_json::from_str::<DesktopConfig>(&text).unwrap_or_default()
+pub fn has_custom_config_dir() -> bool {
+    std::env::var(CONFIG_DIR_ENV_VAR)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
 }
 
-/// Atomic config write via temporary sibling file so concurrent writes or sudden shutdown never corrupt DPAPI blobs.
+/// Loads desktop configuration while strictly distinguishing:
+/// - `FirstRun`: config file does not exist (`NotFound`).
+/// - `Unreadable`: I/O or permission error preventing read (file NOT treated as first run).
+/// - `Corrupt`: file exists and was read, but UTF-8/JSON/schema is invalid (corrupt file preserved untouched!).
+/// - `Ready`: valid configuration loaded.
+pub fn load_config_detailed(path: &Path) -> (DesktopConfig, ConfigLoadReport) {
+    let path_str = path.to_string_lossy().to_string();
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return (
+                DesktopConfig::default(),
+                ConfigLoadReport {
+                    status: ConfigStatus::FirstRun,
+                    config_path: path_str,
+                    error: String::new(),
+                    preserved_corrupt_path: None,
+                    secret_unreadable: false,
+                    transport_coerced: false,
+                },
+            );
+        }
+        Err(err) => {
+            return (
+                DesktopConfig::default(),
+                ConfigLoadReport {
+                    status: ConfigStatus::Unreadable,
+                    config_path: path_str,
+                    error: format!("无法读取配置文件: {err}"),
+                    preserved_corrupt_path: None,
+                    secret_unreadable: false,
+                    transport_coerced: false,
+                },
+            );
+        }
+    };
+
+    let raw_text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                DesktopConfig::default(),
+                ConfigLoadReport {
+                    status: ConfigStatus::Corrupt,
+                    config_path: path_str.clone(),
+                    error: format!("配置文件编码损坏（非有效 UTF-8）: {err}"),
+                    preserved_corrupt_path: Some(path_str),
+                    secret_unreadable: false,
+                    transport_coerced: false,
+                },
+            );
+        }
+    };
+
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
+    if text.trim().is_empty() {
+        return (
+            DesktopConfig::default(),
+            ConfigLoadReport {
+                status: ConfigStatus::Corrupt,
+                config_path: path_str.clone(),
+                error: "配置文件为空内容（可能上次写入中断）".to_string(),
+                preserved_corrupt_path: Some(path_str),
+                secret_unreadable: false,
+                transport_coerced: false,
+            },
+        );
+    }
+
+    let mut cfg = match serde_json::from_str::<DesktopConfig>(text) {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                DesktopConfig::default(),
+                ConfigLoadReport {
+                    status: ConfigStatus::Corrupt,
+                    config_path: path_str.clone(),
+                    error: format!("配置文件 JSON 损坏: {err}"),
+                    preserved_corrupt_path: Some(path_str),
+                    secret_unreadable: false,
+                    transport_coerced: false,
+                },
+            );
+        }
+    };
+
+    // Validate stored server_url when non-empty
+    if !cfg.server_url.trim().is_empty() {
+        match normalize_server_url(&cfg.server_url) {
+            Ok(norm) => cfg.server_url = norm,
+            Err(err) => {
+                return (
+                    DesktopConfig::default(),
+                    ConfigLoadReport {
+                        status: ConfigStatus::Corrupt,
+                        config_path: path_str.clone(),
+                        error: format!("配置文件中的服务器地址无效: {err}"),
+                        preserved_corrupt_path: Some(path_str),
+                        secret_unreadable: false,
+                        transport_coerced: false,
+                    },
+                );
+            }
+        }
+    }
+
+    // Normalize unsupported transport values (e.g. legacy "wss") honestly to "http_poll"
+    let (norm_tm, transport_coerced) = normalize_transport_mode(&cfg.transport_mode);
+    cfg.transport_mode = norm_tm;
+
+    // Legacy compatibility: existing valid config.json from v1.5.0 lacks `bound_server_origin`.
+    // Anchor its existing credentials to its loaded server origin in memory.
+    if cfg.has_server_url() && cfg.has_host_credentials() {
+        if cfg.bound_server_origin.trim().is_empty() {
+            cfg.bound_server_origin = cfg.server_origin();
+        } else if let Ok(norm_bound) = normalize_server_url(&cfg.bound_server_origin) {
+            cfg.bound_server_origin = norm_bound;
+        } else {
+            cfg.bound_server_origin.clear();
+        }
+    }
+
+    let secret_unreadable = if cfg.has_host_credentials() {
+        cfg.decrypt_host_secret().is_err()
+    } else {
+        false
+    };
+
+    (
+        cfg,
+        ConfigLoadReport {
+            status: ConfigStatus::Ready,
+            config_path: path_str,
+            error: String::new(),
+            preserved_corrupt_path: None,
+            secret_unreadable,
+            transport_coerced,
+        },
+    )
+}
+
+pub fn load_config(path: &Path) -> DesktopConfig {
+    load_config_detailed(path).0
+}
+
+/// Copies an existing corrupt config file to a timestamped `.corrupt-<ts>.bak` file in the same directory.
+pub fn backup_corrupt_config(path: &Path) -> Result<PathBuf, String> {
+    if !path.exists() {
+        return Err("原配置文件不存在，无需备份".to_string());
+    }
+    let ts = Local::now().format("%Y%m%d-%H%M%S-%3f");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let backup_name = format!("{file_name}.corrupt-{ts}.bak");
+    let backup_path = path
+        .parent()
+        .map(|p| p.join(&backup_name))
+        .unwrap_or_else(|| PathBuf::from(&backup_name));
+    fs::copy(path, &backup_path).map_err(|e| format!("备份损坏配置文件失败: {e}"))?;
+    Ok(backup_path)
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let os_err = std::io::Error::last_os_error();
+        return Err(format!("原子替换配置文件失败: {os_err}"));
+    }
+    Ok(())
+}
+
+/// Atomic config write via temporary sibling file so failed writes NEVER erase or corrupt the existing file.
 pub fn save_config(path: &Path, cfg: &DesktopConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json"),
+        std::process::id(),
+        &unique[..8]
+    );
+    let tmp_path = path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
     fs::write(&tmp_path, json.as_bytes()).map_err(|e| format!("写入临时配置文件失败: {e}"))?;
-    if let Err(_rename_err) = fs::rename(&tmp_path, path) {
-        // On Windows, fs::rename may fail if target exists; replace cleanly
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp_path, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("原子替换配置文件失败: {e}")
-        })?;
+
+    #[cfg(windows)]
+    let replace_res = atomic_replace_file(&tmp_path, path);
+
+    #[cfg(not(windows))]
+    let replace_res = fs::rename(&tmp_path, path).map_err(|e| format!("原子替换配置文件失败: {e}"));
+
+    if let Err(err) = replace_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
     Ok(())
 }
@@ -281,6 +569,7 @@ mod tests {
         let mut cfg = DesktopConfig::default();
         cfg.server_url = normalize_server_url("gemini.example.com/").unwrap();
         assert_eq!(cfg.server_url, "https://gemini.example.com");
+        cfg.bound_server_origin = cfg.server_origin();
         cfg.host_id = "host_test1".to_string();
         cfg.set_host_secret_plaintext("my_super_secret_key_xyz").unwrap();
         save_config(&path, &cfg).unwrap();
@@ -288,8 +577,88 @@ mod tests {
         let disk_raw = fs::read_to_string(&path).unwrap();
         assert!(!disk_raw.contains("my_super_secret_key_xyz"));
 
-        let loaded = load_config(&path);
+        let (loaded, report) = load_config_detailed(&path);
+        assert_eq!(report.status, ConfigStatus::Ready);
+        assert!(loaded.credentials_match_server());
         assert_eq!(loaded.decrypt_host_secret().unwrap(), "my_super_secret_key_xyz");
+    }
+
+    #[test]
+    fn load_config_distinguishes_first_run_unreadable_and_corrupt_and_preserves_corrupt_file() {
+        let dir = tempdir().unwrap();
+
+        // 1. Missing file => FirstRun
+        let missing = dir.path().join("missing.json");
+        let (_c1, r1) = load_config_detailed(&missing);
+        assert_eq!(r1.status, ConfigStatus::FirstRun);
+        assert!(r1.preserved_corrupt_path.is_none());
+
+        // 2. Corrupt JSON => Corrupt & original bytes preserved untouched
+        let corrupt = dir.path().join("corrupt.json");
+        let bad_payload = "{ \"server_url\": \"https://example.com\", BROKEN_JSON";
+        fs::write(&corrupt, bad_payload).unwrap();
+        let (_c2, r2) = load_config_detailed(&corrupt);
+        assert_eq!(r2.status, ConfigStatus::Corrupt);
+        assert_eq!(r2.preserved_corrupt_path.as_deref(), Some(corrupt.to_string_lossy().as_ref()));
+        assert_eq!(fs::read_to_string(&corrupt).unwrap(), bad_payload);
+
+        // Backup preserves exact corrupt payload
+        let bak = backup_corrupt_config(&corrupt).unwrap();
+        assert!(bak.exists());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), bad_payload);
+
+        // 3. Directory at config path => Unreadable (not FirstRun, not Corrupt)
+        let as_dir = dir.path().join("unreadable_dir");
+        fs::create_dir_all(&as_dir).unwrap();
+        let (_c3, r3) = load_config_detailed(&as_dir);
+        assert_eq!(r3.status, ConfigStatus::Unreadable);
+    }
+
+    #[test]
+    fn origin_binding_blocks_cross_server_credential_reuse_and_normalizes_wss() {
+        let mut cfg = DesktopConfig::default();
+        cfg.server_url = "https://server-a.example".to_string();
+        cfg.bound_server_origin = "https://server-a.example".to_string();
+        cfg.host_id = "host_a".to_string();
+        cfg.set_host_secret_plaintext("secret_a").unwrap();
+        assert!(cfg.credentials_match_server());
+
+        // Switching server_url without updating bound_server_origin immediately invalidates credential match
+        cfg.server_url = "https://server-b.example".to_string();
+        assert!(!cfg.credentials_match_server());
+
+        // Legacy WSS transport coerces honestly to http_poll
+        assert_eq!(normalize_transport_mode("wss"), ("http_poll".to_string(), true));
+        assert_eq!(normalize_transport_mode("http_poll"), ("http_poll".to_string(), false));
+    }
+
+    #[test]
+    fn atomic_save_failure_preserves_existing_config_untouched() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut orig = DesktopConfig::default();
+        orig.server_url = "http://127.0.0.1:18848".to_string();
+        save_config(&path, &orig).unwrap();
+
+        // Mark file read-only so atomic replace fails on Windows
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        let mut updated = orig.clone();
+        updated.server_url = "http://127.0.0.1:19999".to_string();
+        let res = save_config(&path, &updated);
+        assert!(res.is_err());
+
+        // Original config on disk must still be intact!
+        let (reloaded, rep) = load_config_detailed(&path);
+        assert_eq!(rep.status, ConfigStatus::Ready);
+        assert_eq!(reloaded.server_url, "http://127.0.0.1:18848");
+
+        // Restore writable so tempdir cleanup succeeds
+        let mut perms2 = fs::metadata(&path).unwrap().permissions();
+        perms2.set_readonly(false);
+        fs::set_permissions(&path, perms2).unwrap();
     }
 
     #[test]

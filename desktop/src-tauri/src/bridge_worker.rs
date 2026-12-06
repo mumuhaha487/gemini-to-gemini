@@ -1,4 +1,6 @@
-use crate::config::{detect_os_version, DesktopConfig, PermissionMode};
+use crate::config::{
+    detect_os_version, DesktopConfig, PermissionMode, SUPPORTED_TRANSPORT_HTTP_POLL,
+};
 use crate::crypto::{canonicalize_json, compute_bridge_hmac, constant_time_eq, derive_mac_key};
 use crate::executor::{
     execute_bridge_action_scoped, BridgeExecutionResult, CallIdempotencyCache,
@@ -156,8 +158,8 @@ pub fn build_http_client() -> Client {
 
 /// Syncs desktop UI config changes (device name / workspace / permission / transport) directly to Master.
 pub async fn sync_config_to_server(cfg: &DesktopConfig) -> Result<(), String> {
-    if !cfg.has_server_url() || !cfg.has_host_credentials() {
-        return Ok(());
+    if !cfg.credentials_match_server() {
+        return Err("当前服务器尚未绑定匹配的主机凭据".to_string());
     }
     let secret = cfg.decrypt_host_secret()?;
     let client = build_http_client();
@@ -170,7 +172,7 @@ pub async fn sync_config_to_server(cfg: &DesktopConfig) -> Result<(), String> {
             "deviceName": cfg.device_name,
             "workspaceDir": cfg.workspace_dir,
             "permissionMode": cfg.permission_mode.as_str(),
-            "transportMode": cfg.transport_mode,
+            "transportMode": SUPPORTED_TRANSPORT_HTTP_POLL,
             "osVersion": detect_os_version(),
         }))
         .send()
@@ -184,8 +186,8 @@ pub async fn sync_config_to_server(cfg: &DesktopConfig) -> Result<(), String> {
 
 /// Syncs one-click tray/UI pause toggle directly to Master `/api/bridge/host/pause`.
 pub async fn sync_pause_to_server(cfg: &DesktopConfig, paused: bool) -> Result<(), String> {
-    if !cfg.has_server_url() || !cfg.has_host_credentials() {
-        return Ok(());
+    if !cfg.credentials_match_server() {
+        return Err("当前服务器尚未绑定匹配的主机凭据".to_string());
     }
     let secret = cfg.decrypt_host_secret()?;
     let client = build_http_client();
@@ -206,8 +208,14 @@ pub async fn sync_pause_to_server(cfg: &DesktopConfig, paused: bool) -> Result<(
 
 /// Sends an immediate heartbeat probe to Master `/api/bridge/heartbeat`.
 pub async fn send_heartbeat_once(cfg: &DesktopConfig) -> Result<Value, String> {
-    if !cfg.has_server_url() || !cfg.has_host_credentials() {
-        return Err("尚未配置服务器地址或主机根密钥".to_string());
+    if !cfg.has_server_url() {
+        return Err("尚未配置有效的服务器地址".to_string());
+    }
+    if !cfg.has_host_credentials() {
+        return Err("尚未绑定主机根密钥".to_string());
+    }
+    if !cfg.credentials_match_server() {
+        return Err("主机凭据与当前服务器来源不匹配，请重新绑定当前服务器".to_string());
     }
     let secret = cfg.decrypt_host_secret()?;
     let client = build_http_client();
@@ -220,7 +228,7 @@ pub async fn send_heartbeat_once(cfg: &DesktopConfig) -> Result<Value, String> {
             "deviceName": cfg.device_name,
             "osVersion": detect_os_version(),
             "workspaceDir": cfg.workspace_dir,
-            "transportMode": "http_poll",
+            "transportMode": SUPPORTED_TRANSPORT_HTTP_POLL,
         }))
         .send()
         .await
@@ -318,7 +326,7 @@ pub fn spawn_bridge_worker(
                 _ = reload_hb.notified() => {}
             }
             let cfg = cfg_hb.lock().await.clone();
-            if !cfg.has_server_url() || !cfg.has_host_credentials() {
+            if !cfg.credentials_match_server() {
                 continue;
             }
             match send_heartbeat_once(&cfg).await {
@@ -349,7 +357,7 @@ pub fn spawn_bridge_worker(
 
         loop {
             let cfg = config_arc.lock().await.clone();
-            if !cfg.has_server_url() || !cfg.has_host_credentials() {
+            if !cfg.credentials_match_server() {
                 {
                     let mut w = worker_arc.lock().await;
                     w.connected = false;

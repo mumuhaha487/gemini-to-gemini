@@ -4,7 +4,7 @@
 #   2. Portable Archive:       Gemini-Desktop-<ver>-x64-portable.zip
 param(
   [string]$OutDir = "",
-  [string]$Version = "1.5.0",
+  [string]$Version = "1.5.1",
   [switch]$SkipTests
 )
 
@@ -59,8 +59,9 @@ Gemini Desktop v$Version (Windows x64) — 使用说明
 二、首次使用配置
 1. 首次启动后，在「1. 公网服务器地址」输入您部署的 Gemini Web 地址（例如 https://gemini.example.com 或 http://192.168.x.x:18848）。
 2. 在网页端「设置 -> 本地桥接与令牌」点击「+ 绑定本机」，复制完整绑定配置 JSON。
-3. 回到桌面端粘贴 JSON 并点击「解析填充」，可点击「浏览目录…」选择默认授权工作目录，最后点击「保存并加密应用」。
-4. 主机根密钥（Host Secret）会通过 Windows DPAPI 加密后写入 %APPDATA%\GeminiDesktop\config.json，绝不明文落盘。
+3. 回到桌面端粘贴 JSON 后可直接点击「保存并加密应用」，也可在填充后继续手工修改任意字段再保存（以最后编辑的字段为准）。
+4. 主机根密钥（Host Secret）按服务器来源隔离，并通过 Windows DPAPI 加密后写入 %APPDATA%\GeminiDesktop\config.json，绝不明文落盘；若配置文件意外损坏，程序会原样保留损坏文件并提示备份恢复。
+5. 本机桥接传输通道统一采用 HTTP 长轮询（POST /api/bridge/poll），100% 穿透反向代理与 CDN。
 
 三、托盘后台守护与安全说明
 - 点击窗口关闭按钮时，桌面端会最小化到 Windows 系统托盘继续保持本地桥接在线。
