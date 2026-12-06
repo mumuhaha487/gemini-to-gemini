@@ -443,6 +443,35 @@ test("hardening: Windows path silent control-char repair (\\t/\\n), concurrent s
     assert.equal(stripParsed.valid, true);
     assert.equal(stripParsed.call.action, "fs_list");
     assert.equal(stripParsed.auth.effectiveWorkspaceDir, "D:\\project\\gemini\\workspace");
+
+    // 5. Zero-escape <file_content> for large C++/Python/HTML fs_write + safe large-content newline preservation + smart breaker
+    const rawCpp = '#include <iostream>\nint main() {\n  const char* p = "C:\\\\Users\\\\demo\\n";\n  std::cout << "Hello \\"World\\"\\n" << p;\n  return 0;\n}';
+    const fcReply = `\`\`\`xml\n<local_bridge_call>\n{"call_id":"fc_001","session":"s2","token":"${tok2.plaintextToken}","action":"fs_write","args":{"path":"main.cpp","mode":"overwrite"}}\n<file_content>\n${rawCpp}\n</file_content>\n</local_bridge_call>\n\`\`\``;
+    const fcParsed = extractLocalBridgeCallFromAssistantText(fcReply, {
+      role: "assistant",
+      verifyTokenFn: (t) => store.verifyAccessToken(t, { callerUserId: "u1" }),
+    });
+    assert.equal(fcParsed.matched, true);
+    assert.equal(fcParsed.valid, true);
+    assert.equal(fcParsed.call.action, "fs_write");
+    assert.equal(fcParsed.call.args.path, "main.cpp");
+    assert.equal(fcParsed.call.args.content, rawCpp);
+
+    // Unescaped literal newlines + regex backslash inside JSON content with C:\ path MUST NOT corrupt \n!
+    const rawMultilineJson = `{"path":"app.py","content":"p = 'C:\\test'\nre.match('\\d+', s)\nprint('ok')"}`;
+    const mlParsed = parseBridgeCallJsonSafe(rawMultilineJson);
+    assert.equal(mlParsed.ok, true);
+    assert.ok(mlParsed.data.content.includes("\nre.match("));
+    assert.ok(mlParsed.data.content.includes("\\d+"));
+
+    // Smart BridgeCircuitBreaker: iterative different shell_exec compile errors don't trip at 2, identical command DOES trip at 2!
+    const smartCb = new BridgeCircuitBreaker(2);
+    assert.equal(smartCb.recordResult("shell_exec", false, { status: "error", reason: "non_zero_exit", signature: "where pyinstaller" }).tripped, false);
+    assert.equal(smartCb.recordResult("shell_exec", false, { status: "error", reason: "non_zero_exit", signature: "where csc" }).tripped, false);
+    // Identical command twice in a row trips immediately!
+    smartCb.reset();
+    assert.equal(smartCb.recordResult("shell_exec", false, { status: "error", reason: "non_zero_exit", signature: "g++ main.cpp" }).tripped, false);
+    assert.equal(smartCb.recordResult("shell_exec", false, { status: "error", reason: "non_zero_exit", signature: "g++ main.cpp" }).tripped, true);
   } finally {
     gateway.dispose();
   }

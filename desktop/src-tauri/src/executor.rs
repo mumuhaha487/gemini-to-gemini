@@ -14,8 +14,8 @@ use tokio::process::Command;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024; // Hard 16KB UTF-8 truncation ceiling
-pub const DEFAULT_SHELL_TIMEOUT_SEC: u64 = 30;
-pub const MAX_SHELL_TIMEOUT_SEC: u64 = 120;
+pub const DEFAULT_SHELL_TIMEOUT_SEC: u64 = 60;
+pub const MAX_SHELL_TIMEOUT_SEC: u64 = 300;
 pub const IDEMPOTENCY_CACHE_CAPACITY: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,28 +379,64 @@ async fn execute_shell_command(
     timeout_sec: u64,
 ) -> (String, Option<i32>, String, String, bool, String) {
     let clamped_sec = timeout_sec.clamp(1, MAX_SHELL_TIMEOUT_SEC);
+    let clean_cmd = command_str.replace('\0', "");
+    let mut temp_script_path: Option<PathBuf> = None;
+
     let mut cmd = if cfg!(windows) {
         if shell_kind.eq_ignore_ascii_case("cmd") {
             let mut c = Command::new("cmd.exe");
-            c.args(["/C", &format!("chcp 65001 >nul & {command_str}")]);
+            c.args(["/C", &format!("chcp 65001 >nul & {clean_cmd}")]);
             c
         } else {
             let utf8_wrapped = format!(
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n{command_str}"
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n{clean_cmd}"
             );
-            let encoded = encode_powershell_utf16le_base64(&utf8_wrapped);
-            let mut c = Command::new("powershell.exe");
-            c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
-            c
+            // Avoid Windows CreateProcessW 32,767-char command-line ceiling on long scripts (> 2.5 KB raw -> > 8 KB UTF-16LE Base64)
+            // by spilling to an isolated UTF-8 BOM temp .ps1 file executed via `-File` and deleted right after execution!
+            if utf8_wrapped.len() > 2500 {
+                let tmp_file = std::env::temp_dir().join(format!(
+                    "g2g_bridge_{}_{}.ps1",
+                    std::process::id(),
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+                bom_bytes.extend_from_slice(utf8_wrapped.as_bytes());
+                if let Err(e) = fs::write(&tmp_file, &bom_bytes) {
+                    return (
+                        "error".to_string(),
+                        None,
+                        String::new(),
+                        format!("创建临时 PowerShell 脚本失败: {e}"),
+                        false,
+                        "temp_script_failed".to_string(),
+                    );
+                }
+                temp_script_path = Some(tmp_file.clone());
+                let mut c = Command::new("powershell.exe");
+                c.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    &tmp_file.to_string_lossy(),
+                ]);
+                c
+            } else {
+                let encoded = encode_powershell_utf16le_base64(&utf8_wrapped);
+                let mut c = Command::new("powershell.exe");
+                c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+                c
+            }
         }
     } else {
         let mut c = Command::new("sh");
-        c.args(["-c", command_str]);
+        c.args(["-c", &clean_cmd]);
         c
     };
 
     if let Some(dir) = cwd {
-        if dir.exists() {
+        if dir.is_dir() {
             cmd.current_dir(dir);
         }
     }
@@ -414,6 +450,9 @@ async fn execute_shell_command(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            if let Some(ref p) = temp_script_path {
+                let _ = fs::remove_file(p);
+            }
             return (
                 "error".to_string(),
                 None,
@@ -445,7 +484,7 @@ async fn execute_shell_command(
         }
     });
 
-    match tokio::time::timeout(Duration::from_secs(clamped_sec), child.wait()).await {
+    let exec_result = match tokio::time::timeout(Duration::from_secs(clamped_sec), child.wait()).await {
         Ok(Ok(status)) => {
             let (raw_out, pipe_trunc_o) = out_task.await.unwrap_or_default();
             let (raw_err, pipe_trunc_e) = err_task.await.unwrap_or_default();
@@ -502,7 +541,12 @@ async fn execute_shell_command(
                 format!("command_timeout_{clamped_sec}s_tree_killed"),
             )
         }
+    };
+
+    if let Some(ref p) = temp_script_path {
+        let _ = fs::remove_file(p);
     }
+    exec_result
 }
 
 /// Executes a single structured local bridge action cleanly and returns normalized result.
@@ -674,6 +718,7 @@ pub async fn execute_bridge_action_scoped(
             match resolve_target_path(raw_path, workspace_dir, sandbox_root, permission_mode) {
                 Ok(target) => {
                     if !target.exists() {
+                        let cur_ws = sanitize_workspace_dir(workspace_dir);
                         return BridgeExecutionResult {
                             call_id: call_id.to_string(),
                             status: "error".to_string(),
@@ -681,7 +726,11 @@ pub async fn execute_bridge_action_scoped(
                             duration_ms: start.elapsed().as_millis() as u64,
                             truncated: false,
                             output: String::new(),
-                            stderr: format!("目录不存在: {}", target.display()),
+                            stderr: format!(
+                                "目录不存在: {}（当前工作目录已是 {}；如需列出当前目录请直接传 \".\"）",
+                                target.display(),
+                                cur_ws
+                            ),
                             reason: "path_not_found".to_string(),
                         };
                     }
@@ -1141,5 +1190,19 @@ mod tests {
         )
         .await;
         assert_eq!(set_escape.status, "denied");
+
+        // Long 20KB PowerShell script (would overflow CreateProcessW 32KB ceiling via -EncodedCommand) MUST succeed via temp .ps1 spill!
+        let big_comment = "# ".to_string() + &"a".repeat(20_000) + "\nWrite-Output 'BIG_PS1_SPILL_OK_中文'";
+        let big_res = execute_bridge_action(
+            "big_ps1",
+            "shell_exec",
+            &json!({ "command": big_comment }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_raw,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(big_res.status, "ok", "big ps1 spill failed: {:?}", big_res);
+        assert!(big_res.output.contains("BIG_PS1_SPILL_OK_中文"));
     }
 }

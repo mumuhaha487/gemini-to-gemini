@@ -682,7 +682,7 @@ sudo systemctl restart gemini-platform.service
 - **动态公网服务器地址**：首次启动输入您自托管部署的域名或内网 IP（如 `https://gemini.example.com` 或 `192.168.x.x:18848`，自动剥离多余路径/哈希），后续可随时一键切换。
 - **Windows DPAPI 原生加密落盘**：主机根密钥（`HOST_SECRET`）严格调用 Windows `CryptProtectData`（`CRYPTPROTECT_UI_FORBIDDEN`）加密后通过原子临时文件替换写入 `%APPDATA%\GeminiDesktop\config.json`，硬盘绝不明文存储任何密钥。
 - **系统托盘后台守护与单实例防重复**：关闭窗口自动最小化至 Windows 系统托盘持续保持本机桥接在线（托盘右键支持一键暂停/恢复/退出）；重复双击图标自动唤起已有窗口，避免启动多个重复轮询实例。
-- **高可靠本地执行引擎与 Codex 风格工作目录沙箱**：PowerShell 通过 UTF-16LE Base64 `-EncodedCommand` 强制 UTF-8 执行（彻底避免引号/换行/中文乱码）、管道有界读取防内存膨胀、超时自动 `taskkill /T /F` 清理整棵子进程树、16KB UTF-8 截断、使用 Win32 `ShellExecuteW` 安全实现 `open_app`（杜绝 `cmd.exe` 命令注入）、`fs_read` 自动识别二进制 NUL 字节保护、`workspace_standard` 严格限制所有读写与命令在授权工作目录内执行（支持 Gemini 通过 `set_workspace` 在授权根目录内动态创建/切换子工作目录，严禁越界逃逸），以及 100 条 `dispatch_id` 幂等缓存。
+- **高可靠本地执行引擎与 Codex 风格工作目录沙箱**：PowerShell 通过 UTF-16LE Base64 `-EncodedCommand` 强制 UTF-8 执行（超过 2.5 KB 自动落地临时 UTF-8 BOM `.ps1` 文件并以 `-File` 执行后即时销毁，彻底突破 Windows `CreateProcessW` 32 KB 命令行长度上限）、编译命令支持最高 300 秒 `timeout_sec`、管道有界读取防内存膨胀、超时自动 `taskkill /T /F` 清理整棵子进程树、16KB UTF-8 截断、使用 Win32 `ShellExecuteW` 安全实现 `open_app`（杜绝 `cmd.exe` 命令注入）、`fs_read` 自动识别二进制 NUL 字节保护、`workspace_standard` 严格限制所有读写与命令在授权工作目录内执行（支持 Gemini 通过 `set_workspace` 在授权根目录内动态创建/切换子工作目录，严禁越界逃逸），以及 100 条 `dispatch_id` 幂等缓存。
 - **CDN 友好长轮询通道**：主通道采用非幂等 `POST /api/bridge/poll`（10 秒长轮询 + 15 秒心跳），彻底规避 Tencent EdgeOne / Cloudflare / Nginx 对 `GET` 请求的重复回源、预取缓存或 15 秒首包超时丢指令问题。
 
 **本地自行编译安装包与免安装 ZIP（Windows x64）**：
@@ -703,7 +703,7 @@ powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -
      - **临时令牌（`g2g_tmp_...`）**：支持 `2 小时` / `24 小时` / `7 天` / `30 天` 预设与自定义小时数（硬上限 30 天）、创建时可选填写该令牌专属的 **「限定工作目录」**，支持 **「一键复制连接提示词」** 自动生成并复制 `[LOCAL_BRIDGE_INIT]` 握手提示词。
      - **永久令牌（`g2g_perm_...`）**：同样支持创建时指定专属 **「限定工作目录」**，且**仅在创建瞬间于不可误触关闭的一次性弹窗中展示明文**（同时提供「复制永久令牌」与「复制含此永久令牌的完整连接提示词」），数据库仅存加盐 SHA-256 哈希，列表仅显示脱敏掩码。
 3. **实用优先的权限、动态切换工作目录与范围一键开关**：支持在线即时切换 `read_only`（仅只读）、`workspace_standard`（工作区标准：常规文件仅在授权工作目录内创建与修改，同时允许 Gemini 通过 `set_workspace` 在授权根目录内动态新建并切换子目录，严禁越界逃逸）与 **`full_unrestricted`（全权限免审批）**，以及 `owner_only`（仅限本人）与 **`any_caller`（允许跨账号/任意机器凭令牌访问）**；配合醒目风险提示、网页端与 Windows 托盘 **「一键暂停接入」**，以及吊销令牌/禁用用户即刻取消在途与排队指令。
-4. **严格防误触协议拦截（全面兼容 Chat 与 Gemini Task 模式）**：同时支持常规对话与 **Gemini Task 模式**，仅拦截 `assistant` 回复中闭合且携带有效已验证令牌的 `<local_bridge_call>...</local_bridge_call>` 块（含代码块包裹与 HTML 实体转义形态，用户输入、`[LOCAL_BRIDGE_RESULT]` 回传内容与教程示例绝不触发）；自动修复 Windows 单反斜杠路径（含 `\t`/`\n` 静默转义损坏，如 `D:\temp\new.txt`）；单轮严格限执行 1 块（单任务最多连续自动执行 12 步），同类动作连续失败 2 次自动触发熔断并引导模型清晰说明原因。
+4. **严格防误触协议拦截（全面兼容长对话与长任务模式）**：同时支持常规对话与 **Gemini Task 模式**（复杂多步编码/编译打包任务强烈推荐使用 Task 模式，长链路更稳定）；仅拦截 `assistant` 回复中闭合且携带有效已验证令牌的 `<local_bridge_call>...</local_bridge_call>` 块（含代码块包裹与 HTML 实体转义形态，用户输入、`[LOCAL_BRIDGE_RESULT]` 回传内容与教程示例绝不触发）；`fs_write` 支持免 JSON 转义的 `<file_content>...</file_content>` 原始多行源码写入，彻底避免千行代码转义出错；自动修复 Windows 单反斜杠路径（含 `\t`/`\n` 静默转义损坏，如 `D:\temp\new.txt`）；单轮严格限执行 1 块（单任务支持最多 30 步连续自动执行与 15 分钟 / 2400 帧 SSE 断线续传缓冲）；配备智能熔断器（拒绝/超时/重复失败指令严格 2 次熔断，同时允许正常编译排错的差异化命令迭代）。
 
 ### 9.3 多槽位对话无感懒迁移
 

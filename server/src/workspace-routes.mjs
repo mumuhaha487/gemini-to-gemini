@@ -462,8 +462,8 @@ export function createWorkspaceRouter({
   // Resumable in-memory SSE stream job ring buffer (zero disk writes, survives CDN/EdgeOne 30s disconnects)
   const streamJobs = new Map(); // requestId -> job
   const MAX_STREAM_JOBS = 128;
-  const STREAM_JOB_TTL_MS = 5 * 60_000;
-  const MAX_JOB_EVENTS = 600;
+  const STREAM_JOB_TTL_MS = 15 * 60_000;
+  const MAX_JOB_EVENTS = 2400;
 
   const updateJobSnapshot = (job, eventName, data = {}) => {
     if (!job || !data || typeof data !== "object") return;

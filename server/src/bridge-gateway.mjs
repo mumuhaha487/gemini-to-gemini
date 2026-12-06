@@ -8,7 +8,7 @@ import {
 
 export const DEFAULT_POLL_HOLD_MS = 10_000;
 export const DEFAULT_QUEUE_TIMEOUT_MS = 30_000;
-export const DEFAULT_EXEC_TIMEOUT_MS = 45_000;
+export const DEFAULT_EXEC_TIMEOUT_MS = 75_000;
 export const MAX_OUTPUT_BYTES = 16 * 1024; // 16KB output truncation rule
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
