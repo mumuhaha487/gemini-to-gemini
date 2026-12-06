@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import { ensureBridgeAndMigrationSchema } from "./db.mjs";
 import { renderSlotMigrationContextPrompt } from "./bridge-protocol.mjs";
 
-export const MAX_MIGRATION_CONTEXT_BYTES = 20 * 1024; // Hard 20KB flat packing ceiling
+export const MAX_MIGRATION_CONTEXT_BYTES = 20 * 1024; // History flat-packing budget (20KB)
+export const MAX_MIGRATION_TOTAL_BYTES = 64 * 1024; // Single-request migration protocol ceiling (never silently truncates latestUserMessage)
 export const DEFAULT_RECENT_TURNS_MAX = 6;
 export const DEFAULT_RECENT_TURNS_MIN = 4;
 
@@ -495,37 +496,113 @@ export function createConversationMigrationManager({
     return getCleanTimeline(cleanLocal);
   }
 
+  function resolveDisplayTurnRow(localConvId, displayTurnIndex) {
+    const cleanLocal = normalizeConvId(localConvId);
+    const idx = Math.trunc(Number(displayTurnIndex));
+    if (!cleanLocal || !Number.isInteger(idx) || idx < 0) return null;
+    const rows = dbHandle
+      .prepare(
+        `SELECT id, turn_index, role, source_slot_id, source_upstream_cid
+         FROM conversation_turns
+         WHERE local_conv_id = ? AND is_migration_injection = 0 AND role != 'bridge_result'
+         ORDER BY turn_index ASC`
+      )
+      .all(cleanLocal);
+    return rows[idx] || null;
+  }
+
   function syncRegenerateTimeline(
     localConvId,
-    { newAssistantMarkdown = "", thinking = {}, extra = {}, sourceSlotId = "", sourceUpstreamCid = "" } = {}
+    {
+      targetTurnIndex = null,
+      displayTurnIndex = null,
+      truncateAfter = false,
+      newAssistantMarkdown = "",
+      thinking = {},
+      extra = {},
+      sourceSlotId = "",
+      sourceUpstreamCid = "",
+    } = {}
   ) {
     const cleanLocal = normalizeConvId(localConvId);
     const ts = now();
-    const lastAsst = dbHandle
-      .prepare(
-        `SELECT id, turn_index FROM conversation_turns
-         WHERE local_conv_id = ? AND is_migration_injection = 0 AND role = 'assistant'
-         ORDER BY turn_index DESC LIMIT 1`
-      )
-      .get(cleanLocal);
 
-    if (lastAsst) {
-      dbHandle
+    const hasExplicitTarget =
+      (targetTurnIndex !== null && targetTurnIndex !== undefined) ||
+      (displayTurnIndex !== null && displayTurnIndex !== undefined);
+
+    let targetAsst = null;
+    if (targetTurnIndex !== null && targetTurnIndex !== undefined) {
+      const idx = Math.trunc(Number(targetTurnIndex));
+      if (!Number.isInteger(idx) || idx < 0) {
+        const err = new Error("目标重新生成轮次索引无效");
+        err.status = 400;
+        err.code = "INVALID_TURN_INDEX";
+        throw err;
+      }
+      targetAsst = dbHandle
         .prepare(
-          `UPDATE conversation_turns
-           SET markdown = ?, thinking_json = ?, extra_json = ?, source_slot_id = ?, source_upstream_cid = ?, updated_at = ?
-           WHERE id = ?`
+          `SELECT id, turn_index, role FROM conversation_turns
+           WHERE local_conv_id = ? AND is_migration_injection = 0 AND turn_index = ? AND role = 'assistant'
+           LIMIT 1`
         )
-        .run(
-          String(newAssistantMarkdown ?? ""),
-          JSON.stringify(thinking && typeof thinking === "object" ? thinking : {}),
-          JSON.stringify(extra && typeof extra === "object" ? extra : {}),
-          String(sourceSlotId || ""),
-          String(sourceUpstreamCid || ""),
-          ts,
-          lastAsst.id
-        );
-      dbHandle.prepare("UPDATE logical_conversations SET updated_at = ? WHERE local_conv_id = ?").run(ts, cleanLocal);
+        .get(cleanLocal, idx);
+    } else if (displayTurnIndex !== null && displayTurnIndex !== undefined) {
+      const resolved = resolveDisplayTurnRow(cleanLocal, displayTurnIndex);
+      if (resolved && resolved.role === "assistant") {
+        targetAsst = resolved;
+      }
+    } else {
+      targetAsst = dbHandle
+        .prepare(
+          `SELECT id, turn_index, role FROM conversation_turns
+           WHERE local_conv_id = ? AND is_migration_injection = 0 AND role = 'assistant'
+           ORDER BY turn_index DESC LIMIT 1`
+        )
+        .get(cleanLocal);
+    }
+
+    if (hasExplicitTarget && !targetAsst) {
+      const err = new Error("未找到对应的助手回复轮次，已中止同步以防覆盖错误轮次");
+      err.status = 404;
+      err.code = "TARGET_TURN_NOT_FOUND";
+      throw err;
+    }
+
+    if (targetAsst) {
+      dbHandle.exec("BEGIN IMMEDIATE;");
+      try {
+        dbHandle
+          .prepare(
+            `UPDATE conversation_turns
+             SET markdown = ?, thinking_json = ?, extra_json = ?, source_slot_id = ?, source_upstream_cid = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            String(newAssistantMarkdown ?? ""),
+            JSON.stringify(thinking && typeof thinking === "object" ? thinking : {}),
+            JSON.stringify(extra && typeof extra === "object" ? extra : {}),
+            String(sourceSlotId || ""),
+            String(sourceUpstreamCid || ""),
+            ts,
+            targetAsst.id
+          );
+        if (truncateAfter === true) {
+          dbHandle
+            .prepare(
+              `DELETE FROM conversation_turns
+               WHERE local_conv_id = ? AND is_migration_injection = 0 AND turn_index > ?`
+            )
+            .run(cleanLocal, targetAsst.turn_index);
+        }
+        dbHandle.prepare("UPDATE logical_conversations SET updated_at = ? WHERE local_conv_id = ?").run(ts, cleanLocal);
+        dbHandle.exec("COMMIT;");
+      } catch (err) {
+        try {
+          dbHandle.exec("ROLLBACK;");
+        } catch {}
+        throw err;
+      }
     } else {
       appendCleanTurn(cleanLocal, {
         role: "assistant",
@@ -587,7 +664,11 @@ export function createConversationMigrationManager({
   function packFlatMigrationContext(
     localConvId,
     latestUserMessage,
-    { maxBytes = MAX_MIGRATION_CONTEXT_BYTES, extraBridgeResultMarkdown = "" } = {}
+    {
+      maxBytes = MAX_MIGRATION_CONTEXT_BYTES,
+      maxTotalBytes = MAX_MIGRATION_TOTAL_BYTES,
+      extraBridgeResultMarkdown = "",
+    } = {}
   ) {
     const logical = getLogicalConversation(localConvId);
     const cleanTurns = getCleanTimeline(localConvId);
@@ -622,7 +703,31 @@ export function createConversationMigrationManager({
       });
     }
 
-    // Try recent window of 6 turns, then 4 turns, shrinking early summary if needed so UTF-8 size <= 20KB strictly!
+    const effectiveTotalLimit = Math.max(Number(maxBytes) || MAX_MIGRATION_CONTEXT_BYTES, Number(maxTotalBytes) || MAX_MIGRATION_TOTAL_BYTES);
+    const minimalText = renderSlotMigrationContextPrompt({
+      bridgeAnchor,
+      earlySummary: "",
+      recentTurns: [],
+      latestUserMessage,
+    });
+    const minimalBytes = utf8Bytes(minimalText);
+
+    // HARD RULE (Group1-#3): NEVER silently truncate `latestUserMessage`!
+    // If even with zero packed history the single-turn migration payload exceeds protocol ceiling,
+    // reject BEFORE sending so the client keeps the draft intact and DB commits zero false records.
+    if (minimalBytes > effectiveTotalLimit) {
+      const err = new Error(
+        `本轮消息过长（${utf8Bytes(latestUserMessage)} 字节），跨槽位迁移单次请求上限为 ${effectiveTotalLimit} 字节；消息未发送且草稿已保留，请精简或分段发送。`
+      );
+      err.status = 413;
+      err.code = "MIGRATION_MESSAGE_TOO_LARGE";
+      err.latestBytes = utf8Bytes(latestUserMessage);
+      err.maxTotalBytes = effectiveTotalLimit;
+      throw err;
+    }
+
+    // Try recent window of 6 turns, then 4 turns, shrinking early summary if needed so history stays within budget
+    // while ALWAYS guaranteeing 100% of `latestUserMessage` is preserved intact!
     let recentCount = Math.min(DEFAULT_RECENT_TURNS_MAX, effectiveTurns.length);
     const buildWith = (rc, earlyCapBytes, recentPerTurnMaxBytes = 0) => {
       const splitAt = Math.max(0, effectiveTurns.length - rc);
@@ -644,62 +749,43 @@ export function createConversationMigrationManager({
         bridgeAnchorIncluded: Boolean(bridgeAnchor),
         earlyTurnCount: earlyTurns.length,
         recentTurnCount: recentTurns.length,
+        latestUserTruncated: false,
       };
     };
 
+    // Normal messages: keep total packed context <= maxBytes (20KB)
+    // Large latestUserMessage (minimalBytes > maxBytes but <= effectiveTotalLimit):
+    // give history whatever budget fits up to min(maxBytes, effectiveTotalLimit - minimalBytes) without EVER truncating latestUserMessage!
+    const targetCeiling = minimalBytes <= maxBytes ? maxBytes : effectiveTotalLimit;
+
     let packed = buildWith(recentCount, 4096, 0);
-    if (packed.bytes > maxBytes) {
+    if (packed.bytes > targetCeiling) {
       packed = buildWith(recentCount, 2048, 0);
     }
-    if (packed.bytes > maxBytes && recentCount > DEFAULT_RECENT_TURNS_MIN) {
+    if (packed.bytes > targetCeiling && recentCount > DEFAULT_RECENT_TURNS_MIN) {
       recentCount = Math.min(DEFAULT_RECENT_TURNS_MIN, effectiveTurns.length);
       packed = buildWith(recentCount, 1536, 0);
     }
-    if (packed.bytes > maxBytes) {
-      // Preserve immutable bridgeAnchor & latestUserMessage; tighten early summary & per-turn recent cap
-      const baseOverhead = utf8Bytes(
-        renderSlotMigrationContextPrompt({
-          bridgeAnchor,
-          earlySummary: "",
-          recentTurns: [],
-          latestUserMessage,
-        })
-      );
-      const remaining = Math.max(512, maxBytes - baseOverhead - 256);
-      const perTurnCap = Math.max(256, Math.floor((remaining * 0.8) / Math.max(1, recentCount)));
-      const earlyCap = Math.max(0, Math.floor(remaining * 0.2));
-      packed = buildWith(recentCount, earlyCap, perTurnCap);
+    if (packed.bytes > targetCeiling) {
+      const remaining = Math.max(0, targetCeiling - minimalBytes - 256);
+      if (remaining >= 512) {
+        const perTurnCap = Math.max(256, Math.floor((remaining * 0.8) / Math.max(1, recentCount)));
+        const earlyCap = Math.max(0, Math.floor(remaining * 0.2));
+        packed = buildWith(recentCount, earlyCap, perTurnCap);
+      }
     }
-    if (packed.bytes > maxBytes) {
-      packed = buildWith(Math.min(2, effectiveTurns.length), 0, 1024);
+    if (packed.bytes > targetCeiling && targetCeiling - minimalBytes >= 1200) {
+      packed = buildWith(Math.min(2, effectiveTurns.length), 0, Math.max(256, Math.floor((targetCeiling - minimalBytes - 256) / 2)));
     }
-    if (packed.bytes > maxBytes) {
-      // Absolute hard ceiling: even if latestUserMessage itself exceeds 20KB, clamp cleanly to <= maxBytes!
-      const headerOverhead = utf8Bytes(
-        renderSlotMigrationContextPrompt({
-          bridgeAnchor,
-          earlySummary: "",
-          recentTurns: [],
-          latestUserMessage: "",
-        })
-      );
-      const allowedLatest = Math.max(256, maxBytes - headerOverhead - 32);
-      const clampedLatest = truncateUtf8(latestUserMessage, allowedLatest);
-      const finalText = truncateUtf8(
-        renderSlotMigrationContextPrompt({
-          bridgeAnchor,
-          earlySummary: "",
-          recentTurns: [],
-          latestUserMessage: clampedLatest,
-        }),
-        maxBytes
-      );
+    if (packed.bytes > targetCeiling) {
+      // Drop packed history turns rather than EVER truncating latestUserMessage!
       packed = {
-        text: finalText,
-        bytes: utf8Bytes(finalText),
+        text: minimalText,
+        bytes: minimalBytes,
         bridgeAnchorIncluded: Boolean(bridgeAnchor),
         earlyTurnCount: 0,
         recentTurnCount: 0,
+        latestUserTruncated: false,
       };
     }
     return packed;

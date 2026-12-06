@@ -3141,16 +3141,35 @@ function createAppController() {
           if (activeChatStream?.requestId !== requestId) {
             return;
           }
+          const errCodeUpper = String(err?.code || "").toUpperCase();
           const rawErrMsg = String(err?.adminDetail || err?.message || "").trim();
+          const isMigrationTooLarge =
+            errCodeUpper === "MIGRATION_MESSAGE_TOO_LARGE" || Boolean(err?.preserveDraft);
+          if (isMigrationTooLarge && payload?.prompt) {
+            const currentInput = String(composerCtrl?.getText?.() || "");
+            if (!currentInput.trim()) {
+              composerCtrl?.setText?.(payload.prompt);
+              if (!isTemporary) {
+                draftStore.saveInputText(currentStreamCid || payload.cid || "", payload.prompt, {
+                  isTemporary: false,
+                });
+              }
+            }
+          }
           const translated = translateError(err, { role: appStore.getState().role });
           const showDetailedTimeout =
-            String(err?.code || "").toUpperCase() === "UPSTREAM_TIMEOUT" &&
+            errCodeUpper === "UPSTREAM_TIMEOUT" &&
             rawErrMsg.includes("上游") &&
             rawErrMsg.length <= 160;
+          const displayErrMsg = isMigrationTooLarge
+            ? rawErrMsg || "本轮消息超出跨槽迁移单次协议上限，未发送到上游，草稿已完整保留，请精简或拆分后再发。"
+            : showDetailedTimeout
+              ? rawErrMsg
+              : translated.message;
           handleChatStreamFailure(
             requestId,
             modelTurnIndex,
-            showDetailedTimeout ? rawErrMsg : translated.message,
+            displayErrMsg,
           );
         },
         onDone: () => {

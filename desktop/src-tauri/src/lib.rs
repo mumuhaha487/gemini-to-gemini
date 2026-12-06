@@ -196,6 +196,66 @@ pub struct TestFaultState {
     pub scale_override: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigWritePolicy {
+    /// Normal operational mutations (pause/resume, auto-bind): MUST refuse if config is Corrupt, Unreadable, or unconfigured FirstRun!
+    RequireHealthyConfig,
+    /// Explicit user save / recovery: refuses Unreadable, backs up Corrupt to `.corrupt-<ts>.bak` BEFORE replacing!
+    AllowCorruptBackupRecovery,
+}
+
+/// Unified write guard shared by EVERY config persistence entrypoint (save, pause/resume, tray, auto-bind, reset).
+/// Guarantees a corrupt or unreadable config file can NEVER be silently overwritten without explicit backup & recovery.
+pub fn persist_config_guarded(
+    path: &Path,
+    current_status: &ConfigStatus,
+    candidate: &DesktopConfig,
+    policy: ConfigWritePolicy,
+) -> Result<Option<PathBuf>, String> {
+    match policy {
+        ConfigWritePolicy::RequireHealthyConfig => match current_status {
+            ConfigStatus::Corrupt => {
+                return Err(
+                    "配置文件已损坏且原文件已完整保留，已阻止写入以免覆盖损坏配置；请先在设置页执行备份并恢复。"
+                        .to_string(),
+                );
+            }
+            ConfigStatus::Unreadable => {
+                return Err(
+                    "配置文件不可读，已阻止写入以免覆盖原文件；请先检查文件权限后点击「重新读取配置」。"
+                        .to_string(),
+                );
+            }
+            ConfigStatus::FirstRun if !candidate.has_server_url() => {
+                return Err("尚未完成首次服务器配置，请先保存有效服务器地址后再执行此操作。".to_string());
+            }
+            ConfigStatus::Ready | ConfigStatus::FirstRun => {
+                save_config(path, candidate)?;
+                Ok(None)
+            }
+        },
+        ConfigWritePolicy::AllowCorruptBackupRecovery => match current_status {
+            ConfigStatus::Unreadable => Err(
+                "原配置文件当前不可读，已阻止直接覆盖；请先修复文件权限后点击「重新读取配置」。"
+                    .to_string(),
+            ),
+            ConfigStatus::Corrupt => {
+                let backup = if path.exists() {
+                    Some(backup_corrupt_config(path)?)
+                } else {
+                    None
+                };
+                save_config(path, candidate)?;
+                Ok(backup)
+            }
+            ConfigStatus::FirstRun | ConfigStatus::Ready => {
+                save_config(path, candidate)?;
+                Ok(None)
+            }
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedConfig {
     pub candidate: DesktopConfig,
@@ -1041,8 +1101,12 @@ fn spawn_auto_bind_loopback_server(app: AppHandle, std_listener: std::net::TcpLi
                         return;
                     }
 
-                    // Write-first transactional commit: NEVER mutate runtime state before disk write succeeds!
-                    let mut candidate = st.config.lock().await.clone();
+                    // Write-first transactional commit via unified guard: NEVER overwrite corrupt/unreadable config!
+                    let (mut candidate, current_status) = {
+                        let c = st.config.lock().await.clone();
+                        let s = st.config_report.lock().await.status.clone();
+                        (c, s)
+                    };
                     let cur_origin = candidate.server_origin();
                     if cur_origin.is_empty() || !cur_origin.eq_ignore_ascii_case(origin.trim_end_matches('/')) {
                         write_loopback_http(&mut socket, "403 Forbidden", &origin, r#"{"ok":false,"error":"origin_mismatch"}"#).await;
@@ -1070,9 +1134,14 @@ fn spawn_auto_bind_loopback_server(app: AppHandle, std_listener: std::net::TcpLi
                     }
                     candidate.paused = false;
 
-                    if let Err(e) = save_config(&st.config_path, &candidate) {
+                    if let Err(e) = persist_config_guarded(
+                        &st.config_path,
+                        &current_status,
+                        &candidate,
+                        ConfigWritePolicy::RequireHealthyConfig,
+                    ) {
                         let err_json = json!({ "ok": false, "error": e }).to_string();
-                        write_loopback_http(&mut socket, "500 Internal Server Error", &origin, &err_json).await;
+                        write_loopback_http(&mut socket, "409 Conflict", &origin, &err_json).await;
                         return;
                     }
 
@@ -1402,47 +1471,30 @@ async fn save_desktop_settings(
         }
     };
 
-    // 2. If recovering from a corrupt config file, ALWAYS preserve a backup copy BEFORE replacing!
-    let mut backup_path: Option<String> = None;
-    if current_status == ConfigStatus::Corrupt && state.config_path.exists() {
-        match backup_corrupt_config(&state.config_path) {
-            Ok(bp) => {
-                backup_path = Some(bp.to_string_lossy().to_string());
-            }
-            Err(err) => {
-                let snap = state.snapshot(&app).await;
-                return Ok(SaveSettingsResult {
-                    local_ok: false,
-                    local_message: format!("保存前备份原损坏配置失败，已中止覆盖：{err}"),
-                    origin_switched: prepared.origin_switched,
-                    credentials_cleared: prepared.credentials_cleared,
-                    transport_coerced: prepared.transport_coerced,
-                    backup_path: None,
-                    remote_attempted: false,
-                    remote_ok: false,
-                    remote_message: "本地保存未执行，已跳过远端同步".to_string(),
-                    snapshot: snap,
-                });
-            }
+    // 2-3. Unified write-first transactional commit (automatically backs up Corrupt file first; refuses Unreadable)!
+    let backup_path = match persist_config_guarded(
+        &state.config_path,
+        &current_status,
+        &prepared.candidate,
+        ConfigWritePolicy::AllowCorruptBackupRecovery,
+    ) {
+        Ok(bp) => bp.map(|p| p.to_string_lossy().to_string()),
+        Err(write_err) => {
+            let snap = state.snapshot(&app).await;
+            return Ok(SaveSettingsResult {
+                local_ok: false,
+                local_message: format!("本地配置文件写入失败（当前运行状态未改动）：{write_err}"),
+                origin_switched: prepared.origin_switched,
+                credentials_cleared: prepared.credentials_cleared,
+                transport_coerced: prepared.transport_coerced,
+                backup_path: None,
+                remote_attempted: false,
+                remote_ok: false,
+                remote_message: "本地保存失败，已跳过远端同步".to_string(),
+                snapshot: snap,
+            });
         }
-    }
-
-    // 3. WRITE-FIRST transactional commit: write to disk BEFORE touching ANY runtime state!
-    if let Err(write_err) = save_config(&state.config_path, &prepared.candidate) {
-        let snap = state.snapshot(&app).await;
-        return Ok(SaveSettingsResult {
-            local_ok: false,
-            local_message: format!("本地配置文件写入失败（当前运行状态未改动）：{write_err}"),
-            origin_switched: prepared.origin_switched,
-            credentials_cleared: prepared.credentials_cleared,
-            transport_coerced: prepared.transport_coerced,
-            backup_path,
-            remote_attempted: false,
-            remote_ok: false,
-            remote_message: "本地保存失败，已跳过远端同步".to_string(),
-            snapshot: snap,
-        });
-    }
+    };
 
     // 4. Disk write succeeded! NOW commit candidate into runtime state!
     {
@@ -1604,15 +1656,15 @@ async fn backup_and_reset_config(
 ) -> Result<BackupResetResult, String> {
     consume_ipc_fault(&state).await?;
 
-    let backup_path = if state.config_path.exists() {
-        let bp = backup_corrupt_config(&state.config_path)?;
-        Some(bp.to_string_lossy().to_string())
-    } else {
-        None
-    };
-
+    let current_status = state.config_report.lock().await.status.clone();
     let fresh = DesktopConfig::default();
-    save_config(&state.config_path, &fresh)?;
+    let backup_path = persist_config_guarded(
+        &state.config_path,
+        &current_status,
+        &fresh,
+        ConfigWritePolicy::AllowCorruptBackupRecovery,
+    )?
+    .map(|p| p.to_string_lossy().to_string());
 
     {
         let mut cfg = state.config.lock().await;
@@ -1677,17 +1729,23 @@ async fn pick_workspace_dir(app: AppHandle) -> Result<Option<String>, String> {
         .map(|p| p.to_string_lossy().to_string()))
 }
 
-#[tauri::command]
-async fn toggle_bridge_pause(
-    app: AppHandle,
-    state: State<'_, AppState>,
+async fn execute_pause_toggle_guarded(
+    app: &AppHandle,
+    state: &AppState,
     paused: bool,
 ) -> Result<DesktopAppSnapshot, String> {
-    consume_ipc_fault(&state).await?;
-    // Write-first transactional commit: never mutate in-memory paused state if disk write fails!
-    let mut candidate = state.config.lock().await.clone();
+    let (mut candidate, current_status) = {
+        let c = state.config.lock().await.clone();
+        let s = state.config_report.lock().await.status.clone();
+        (c, s)
+    };
     candidate.paused = paused;
-    save_config(&state.config_path, &candidate)?;
+    persist_config_guarded(
+        &state.config_path,
+        &current_status,
+        &candidate,
+        ConfigWritePolicy::RequireHealthyConfig,
+    )?;
     {
         let mut cfg = state.config.lock().await;
         cfg.paused = paused;
@@ -1696,8 +1754,18 @@ async fn toggle_bridge_pause(
         let _ = sync_pause_to_server(&candidate, paused).await;
     }
     state.reload_notify.notify_waiters();
-    emit_snapshot(&app, &state).await;
-    Ok(state.snapshot(&app).await)
+    emit_snapshot(app, state).await;
+    Ok(state.snapshot(app).await)
+}
+
+#[tauri::command]
+async fn toggle_bridge_pause(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> Result<DesktopAppSnapshot, String> {
+    consume_ipc_fault(&state).await?;
+    execute_pause_toggle_guarded(&app, &state, paused).await
 }
 
 #[tauri::command]
@@ -2086,32 +2154,22 @@ pub fn run() {
                         let ah = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
                             let st = ah.state::<AppState>();
-                            let mut candidate = st.config.lock().await.clone();
-                            candidate.paused = true;
-                            if save_config(&st.config_path, &candidate).is_ok() {
-                                st.config.lock().await.paused = true;
-                                if candidate.credentials_match_server() {
-                                    let _ = sync_pause_to_server(&candidate, true).await;
-                                }
-                                st.reload_notify.notify_waiters();
+                            if let Err(err) = execute_pause_toggle_guarded(&ah, &st, true).await {
+                                *st.native_error.lock().await = err.clone();
+                                st.worker.lock().await.push_log("tray_pause", "pause", "error", &err, 0);
+                                emit_snapshot(&ah, &st).await;
                             }
-                            emit_snapshot(&ah, &st).await;
                         });
                     }
                     "tray_resume" => {
                         let ah = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
                             let st = ah.state::<AppState>();
-                            let mut candidate = st.config.lock().await.clone();
-                            candidate.paused = false;
-                            if save_config(&st.config_path, &candidate).is_ok() {
-                                st.config.lock().await.paused = false;
-                                if candidate.credentials_match_server() {
-                                    let _ = sync_pause_to_server(&candidate, false).await;
-                                }
-                                st.reload_notify.notify_waiters();
+                            if let Err(err) = execute_pause_toggle_guarded(&ah, &st, false).await {
+                                *st.native_error.lock().await = err.clone();
+                                st.worker.lock().await.push_log("tray_resume", "resume", "error", &err, 0);
+                                emit_snapshot(&ah, &st).await;
                             }
-                            emit_snapshot(&ah, &st).await;
                         });
                     }
                     "tray_quit" => {
@@ -2275,5 +2333,92 @@ mod tests {
         assert_eq!(res2.candidate.host_id, "host_server_b");
         assert!(res2.candidate.credentials_match_server());
         assert_eq!(res2.candidate.decrypt_host_secret().unwrap(), "secret_from_b");
+    }
+
+    #[test]
+    fn group1_corrupt_or_unreadable_config_blocks_pause_and_resume_writes_while_normal_persists() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Corrupt config: RequireHealthyConfig (pause/resume/tray/auto-bind) MUST refuse & keep exact original bytes + 0 backups
+        let corrupt_path = dir.path().join("corrupt.json");
+        let raw_corrupt = r#"{ "server_url": "http://127.0.0.1:18848", BROKEN"#;
+        std::fs::write(&corrupt_path, raw_corrupt).unwrap();
+        let (loaded_c, rep_c) = load_config_detailed(&corrupt_path);
+        assert_eq!(rep_c.status, ConfigStatus::Corrupt);
+
+        let mut cand_pause = loaded_c.clone();
+        cand_pause.paused = true;
+        let err_pause = persist_config_guarded(
+            &corrupt_path,
+            &rep_c.status,
+            &cand_pause,
+            ConfigWritePolicy::RequireHealthyConfig,
+        );
+        assert!(err_pause.is_err());
+        assert_eq!(std::fs::read_to_string(&corrupt_path).unwrap(), raw_corrupt);
+
+        cand_pause.paused = false;
+        let err_resume = persist_config_guarded(
+            &corrupt_path,
+            &rep_c.status,
+            &cand_pause,
+            ConfigWritePolicy::RequireHealthyConfig,
+        );
+        assert!(err_resume.is_err());
+        assert_eq!(std::fs::read_to_string(&corrupt_path).unwrap(), raw_corrupt);
+        let baks_before: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(baks_before.len(), 0);
+
+        // Explicit recovery (AllowCorruptBackupRecovery) creates backup with exact original bytes BEFORE writing
+        let mut recovery_cfg = DesktopConfig::default();
+        recovery_cfg.server_url = "http://127.0.0.1:18848".to_string();
+        let bak_opt = persist_config_guarded(
+            &corrupt_path,
+            &rep_c.status,
+            &recovery_cfg,
+            ConfigWritePolicy::AllowCorruptBackupRecovery,
+        )
+        .unwrap();
+        let bak_path = bak_opt.expect("expected corrupt backup path");
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), raw_corrupt);
+
+        // 2. Unreadable config (directory collision): BOTH RequireHealthyConfig and AllowCorruptBackupRecovery MUST refuse!
+        let unreadable_dir = dir.path().join("unreadable.json");
+        std::fs::create_dir_all(&unreadable_dir).unwrap();
+        let (_u_cfg, rep_u) = load_config_detailed(&unreadable_dir);
+        assert_eq!(rep_u.status, ConfigStatus::Unreadable);
+        assert!(persist_config_guarded(
+            &unreadable_dir,
+            &rep_u.status,
+            &recovery_cfg,
+            ConfigWritePolicy::RequireHealthyConfig
+        )
+        .is_err());
+        assert!(persist_config_guarded(
+            &unreadable_dir,
+            &rep_u.status,
+            &recovery_cfg,
+            ConfigWritePolicy::AllowCorruptBackupRecovery
+        )
+        .is_err());
+
+        // 3. Normal Ready config: pause and resume persist cleanly to disk!
+        let (ready_cfg, rep_ready) = load_config_detailed(&corrupt_path);
+        assert_eq!(rep_ready.status, ConfigStatus::Ready);
+        let mut ready_paused = ready_cfg.clone();
+        ready_paused.paused = true;
+        persist_config_guarded(
+            &corrupt_path,
+            &rep_ready.status,
+            &ready_paused,
+            ConfigWritePolicy::RequireHealthyConfig,
+        )
+        .unwrap();
+        let (reloaded_paused, _) = load_config_detailed(&corrupt_path);
+        assert!(reloaded_paused.paused);
     }
 }

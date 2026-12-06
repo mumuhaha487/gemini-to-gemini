@@ -332,6 +332,10 @@
     els.btnCloseDrawer.classList.toggle("is-hidden", !hasWorkspace);
     els.btnCloseDrawer.disabled = !hasWorkspace;
     els.btnWebBridge.disabled = !hasWorkspace;
+    // Group1-#1: Disable Pause toggle when config is Corrupt, Unreadable, or unconfigured FirstRun
+    const configUnhealthy =
+      rep.status === "corrupt" || rep.status === "unreadable" || !snap.configured;
+    els.btnPause.disabled = busyPause || configUnhealthy;
 
     if (rep.status === "corrupt") {
       els.statusPill.textContent = "配置损坏 · 点此恢复";
@@ -587,6 +591,7 @@
     }
 
     const v = resolved.values;
+    const saveStartVersion = editTracker.currentVersion();
     busySave = true;
     els.btnSave.disabled = true;
     setSaveResults("本地保存：正在加密并原子写入配置文件…", "", "远端同步：等待本地保存完成…", "");
@@ -605,21 +610,37 @@
         },
       });
 
+      let concurrentNotice = "";
       if (result.local_ok) {
         clearGlobalError();
-        els.inpImportJson.value = "";
-        els.inpHostSecret.value = "";
-        els.inpHostSalt.value = "";
-        editTracker.reset();
-        formHydrated = false;
-        formDirty = false;
-        applyState(result.snapshot);
+        const liveNow = { ...getFormValues(), importJson: els.inpImportJson.value };
+        const merged = logic.mergeSavedSnapshotWithConcurrentEdits({
+          saveStartVersion,
+          tracker: editTracker,
+          liveForm: liveNow,
+          savedConfig: result.snapshot?.config || {},
+        });
+        writeFormValues(merged.nextValues);
+        els.inpImportJson.value = merged.nextValues.importJson;
+        if (merged.hasConcurrentEdits) {
+          // Group1-#5: Preserve new edits typed/picked while Save IPC was in flight & keep dirty state!
+          formHydrated = true;
+          formDirty = true;
+          concurrentNotice = `（保存期间检测到新的未保存修改：${merged.editedLabels.join("、")}，已完整保留，请再次点击保存生效）`;
+          updateServerSwitchNotice();
+          applyState(result.snapshot);
+        } else {
+          editTracker.reset();
+          formHydrated = false;
+          formDirty = false;
+          applyState(result.snapshot);
+        }
       } else if (result.snapshot) {
         applyState(result.snapshot);
       }
 
       const localPrefix = result.local_ok ? "本地保存成功：" : "本地保存失败：";
-      const localKind = result.local_ok ? "ok" : "err";
+      const localKind = result.local_ok ? (concurrentNotice ? "warn" : "ok") : "err";
       const remotePrefix = !result.remote_attempted
         ? "远端同步（已跳过）："
         : result.remote_ok
@@ -628,7 +649,7 @@
       const remoteKind = !result.remote_attempted ? "warn" : result.remote_ok ? "ok" : "err";
 
       setSaveResults(
-        `${localPrefix}${result.local_message || ""}`,
+        `${localPrefix}${result.local_message || ""}${concurrentNotice}`,
         localKind,
         `${remotePrefix}${result.remote_message || ""}`,
         remoteKind

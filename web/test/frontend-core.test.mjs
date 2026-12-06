@@ -1237,3 +1237,84 @@ test("app-store: 按站内账号在本地仅存储会话 ID (gem_owned_cids_v1:<
 
   store.destroy();
 });
+
+test("Group1-#4 draft-store: QuotaExceededError falls back per-key without hiding other drafts or resurrecting deleted drafts on reload", () => {
+  const backing = new Map();
+  let quotaFull = false;
+  const mockStorage = {
+    get length() {
+      return backing.size;
+    },
+    key(i) {
+      return Array.from(backing.keys())[i] ?? null;
+    },
+    getItem(k) {
+      return backing.has(k) ? backing.get(k) : null;
+    },
+    setItem(k, v) {
+      if (quotaFull) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      backing.set(String(k), String(v));
+    },
+    removeItem(k) {
+      backing.delete(String(k));
+    },
+  };
+
+  const drafts = createDraftStore({ storage: mockStorage });
+
+  // 1. Save draft A cleanly to primary storage
+  drafts.saveDraft("conv_a", { text: "Draft A important content" });
+  assert.equal(drafts.loadDraft("conv_a").text, "Draft A important content");
+
+  // 2. Simulate QuotaExceededError when writing draft B
+  quotaFull = true;
+  const saveB = drafts.saveDraft("conv_b", { text: "Draft B overflow content" });
+  assert.equal(saveB.saved, true);
+
+  // 3. Same tab MUST still read BOTH A (from primary) and B (from per-key fallback)!
+  assert.equal(drafts.loadDraft("conv_a").text, "Draft A important content");
+  assert.equal(drafts.loadDraft("conv_b").text, "Draft B overflow content");
+
+  // 4. Overwriting A while quota full updates A cleanly in fallback and does not return stale A
+  drafts.saveDraft("conv_a", { text: "Draft A updated while full" });
+  assert.equal(drafts.loadDraft("conv_a").text, "Draft A updated while full");
+
+  // 5. Deleting A while quota full MUST also remove A from primary storage so A never resurrects after reload!
+  drafts.discardDraft("conv_a");
+  assert.equal(drafts.loadDraft("conv_a").text, "");
+  assert.equal(backing.has(drafts.getStorageKey("conv_a")), false, "deleted A must be removed from primary storage");
+
+  // 5b. Even if primary removeItem transiently throws, tombstone hides key and flushes once primary recovers
+  let blockRemove = true;
+  backing.set(drafts.getStorageKey("conv_c"), JSON.stringify({ v: 1, cid: "conv_c", text: "Draft C", attachments: [], canvasEdits: {}, updatedAt: Date.now() }));
+  const origRemove = mockStorage.removeItem;
+  mockStorage.removeItem = (k) => {
+    if (blockRemove) throw new Error("Storage temporarily locked");
+    origRemove(k);
+  };
+  drafts.discardDraft("conv_c");
+  assert.equal(drafts.loadDraft("conv_c").text, "", "tombstone must hide conv_c immediately even when removeItem throws");
+  blockRemove = false;
+  mockStorage.removeItem = origRemove;
+
+  // 6. Quota recovers -> saving B persists B to primary storage and flushes pending tombstones
+  quotaFull = false;
+  drafts.saveDraft("conv_b", { text: "Draft B persisted after recovery" });
+  assert.equal(backing.has(drafts.getStorageKey("conv_b")), true);
+  assert.equal(backing.has(drafts.getStorageKey("conv_c")), false, "pending tombstone conv_c must flush to primary on recovery");
+
+  // 7. Temporary chat is NEVER persisted to primary or fallback
+  drafts.saveDraft("temp_ephemeral_1", { text: "secret temp" });
+  assert.equal(drafts.loadDraft("temp_ephemeral_1").text, "");
+  assert.equal(backing.has(drafts.getStorageKey("temp_ephemeral_1")), false);
+
+  // 8. Simulated page reload with same primary storage: deleted A & C do NOT resurrect, B survives!
+  const reloadedDrafts = createDraftStore({ storage: mockStorage });
+  assert.equal(reloadedDrafts.loadDraft("conv_a").text, "");
+  assert.equal(reloadedDrafts.loadDraft("conv_c").text, "");
+  assert.equal(reloadedDrafts.loadDraft("conv_b").text, "Draft B persisted after recovery");
+});

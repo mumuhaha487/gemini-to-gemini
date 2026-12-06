@@ -416,7 +416,59 @@ test("in-flight bridge drain lock waits for active bridge call before executing 
   }
 });
 
-test("hardening: 25KB oversized latestUserMessage still strictly respects <=20KB flat packer hard cap", () => {
+test("Group1-#2: regenerating first assistant turn A1 updates A1 in-place without corrupting last turn A2 (plus reload, next migration, and last-turn regen control)", async () => {
+  const db = createTestDbWithSlots();
+  const mgr = createConversationMigrationManager({ dbHandle: db });
+
+  mgr.ensureLogicalConversation({
+    localConvId: "regen_1",
+    ownerUserId: "u1",
+    activeSlotId: "slot_a",
+    upstreamConvId: "regen_1",
+  });
+  mgr.appendCleanTurn("regen_1", { role: "user", markdown: "Q1", sourceSlotId: "slot_a", sourceUpstreamCid: "regen_1" });
+  mgr.appendCleanTurn("regen_1", { role: "assistant", markdown: "A1", sourceSlotId: "slot_a", sourceUpstreamCid: "regen_1" });
+  mgr.appendCleanTurn("regen_1", { role: "user", markdown: "Q2", sourceSlotId: "slot_a", sourceUpstreamCid: "regen_1" });
+  mgr.appendCleanTurn("regen_1", { role: "assistant", markdown: "A2", sourceSlotId: "slot_a", sourceUpstreamCid: "regen_1" });
+
+  // Regenerate turnIndex 1 (A1) -> MUST update A1, NEVER overwrite A2!
+  const afterA1 = mgr.syncRegenerateTimeline("regen_1", {
+    targetTurnIndex: 1,
+    newAssistantMarkdown: "新版A1",
+    sourceSlotId: "slot_a",
+    sourceUpstreamCid: "regen_1",
+  });
+  assert.deepEqual(
+    afterA1.map((t) => `${t.role}:${t.markdown}`),
+    ["user:Q1", "assistant:新版A1", "user:Q2", "assistant:A2"]
+  );
+
+  // Reload / fresh read from SQLite preserves exact order
+  const reloaded = mgr.getCleanTimeline("regen_1");
+  assert.deepEqual(
+    reloaded.map((t) => `${t.role}:${t.markdown}`),
+    ["user:Q1", "assistant:新版A1", "user:Q2", "assistant:A2"]
+  );
+
+  // Next migration packs 新版A1 and A2 intact
+  const packed = mgr.packFlatMigrationContext("regen_1", "Q3");
+  assert.ok(packed.text.includes("新版A1"));
+  assert.ok(packed.text.includes("A2"));
+
+  // Control case: regenerating the LAST assistant turn (turnIndex 3 -> A2) updates A2 only
+  const afterA2 = mgr.syncRegenerateTimeline("regen_1", {
+    targetTurnIndex: 3,
+    newAssistantMarkdown: "新版A2",
+    sourceSlotId: "slot_a",
+    sourceUpstreamCid: "regen_1",
+  });
+  assert.deepEqual(
+    afterA2.map((t) => `${t.role}:${t.markdown}`),
+    ["user:Q1", "assistant:新版A1", "user:Q2", "assistant:新版A2"]
+  );
+});
+
+test("Group1-#3: migration NEVER silently truncates 22,816-byte Chinese latestUserMessage; rejects before sending if over protocol ceiling", async () => {
   const db = createTestDbWithSlots();
   const mgr = createConversationMigrationManager({ dbHandle: db });
 
@@ -429,11 +481,52 @@ test("hardening: 25KB oversized latestUserMessage still strictly respects <=20KB
   mgr.appendCleanTurn("huge_msg_1", { role: "user", markdown: "前文目标" });
   mgr.appendCleanTurn("huge_msg_1", { role: "assistant", markdown: "前文回答" });
 
-  const hugePrompt = "超长用户消息测试".repeat(1400); // ~33.6KB UTF-8
-  const packed = mgr.packFlatMigrationContext("huge_msg_1", hugePrompt);
-  assert.ok(
-    packed.bytes <= MAX_MIGRATION_CONTEXT_BYTES,
-    `expected hard cap <= ${MAX_MIGRATION_CONTEXT_BYTES}, got ${packed.bytes}`
+  // Build exact 22,816-byte Chinese prompt with explicit tail marker
+  const tailMarker = "<<<TAIL_MARKER_22816_END>>>";
+  const prefix = "中文长指令测试内容。"; // 30 UTF-8 bytes
+  const padBytes = 22816 - Buffer.byteLength(tailMarker, "utf8");
+  const repeatCount = Math.floor(padBytes / Buffer.byteLength(prefix, "utf8"));
+  const rem = padBytes - repeatCount * Buffer.byteLength(prefix, "utf8");
+  const longPrompt = prefix.repeat(repeatCount) + "x".repeat(rem) + tailMarker;
+  assert.equal(Buffer.byteLength(longPrompt, "utf8"), 22816);
+
+  // Case A: Default protocol limit allows full 22,816-byte message -> upstream MUST receive tail marker intact ONCE
+  const receivedPrompts = [];
+  const res = await mgr.executeLazyMigrationOrSend({
+    localConvId: "huge_msg_1",
+    ownerUserId: "u1",
+    targetSlotId: "slot_b",
+    latestUserMessage: longPrompt,
+    sendOnSlotFn: async (req) => {
+      receivedPrompts.push(req.prompt);
+      return { upstreamConvId: "b_long_1", assistantMarkdown: "完整收到尾标" };
+    },
+  });
+  assert.equal(res.migrated, true);
+  assert.equal(receivedPrompts.length, 1);
+  assert.ok(receivedPrompts[0].includes(tailMarker), "upstream MUST receive complete latestUserMessage including tail marker");
+  const cleanAfter = mgr.getCleanTimeline("huge_msg_1");
+  assert.equal(cleanAfter[cleanAfter.length - 2].markdown, longPrompt);
+
+  // Case B: Message exceeding single-request protocol limit MUST be rejected BEFORE sending, with 0 upstream calls & 0 fake DB writes
+  let sendCallsWhenOverLimit = 0;
+  const turnsCountBefore = mgr.getCleanTimeline("huge_msg_1").length;
+  const tooBigPrompt = "超大消息不可静默截断".repeat(3000) + "<<<OVER_LIMIT_TAIL>>>"; // ~90KB UTF-8
+  await assert.rejects(
+    () =>
+      mgr.executeLazyMigrationOrSend({
+        localConvId: "huge_msg_1",
+        ownerUserId: "u1",
+        targetSlotId: "slot_c",
+        latestUserMessage: tooBigPrompt,
+        sendOnSlotFn: async () => {
+          sendCallsWhenOverLimit += 1;
+          return { upstreamConvId: "c_never", assistantMarkdown: "should never run" };
+        },
+      }),
+    (err) => err && err.code === "MIGRATION_MESSAGE_TOO_LARGE" && err.status === 413
   );
-  assert.ok(Buffer.byteLength(packed.text, "utf8") <= MAX_MIGRATION_CONTEXT_BYTES);
+  assert.equal(sendCallsWhenOverLimit, 0, "oversized migration message must NEVER be sent truncated");
+  assert.equal(mgr.getLogicalConversation("huge_msg_1").activeSlotId, "slot_b", "slot must NOT flip on rejected migration");
+  assert.equal(mgr.getCleanTimeline("huge_msg_1").length, turnsCountBefore, "must NOT commit fake user turn when rejected");
 });

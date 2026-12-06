@@ -155,66 +155,90 @@ function resolveSessionStorage(injectedStorage) {
 export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PREFIX } = {}) {
   const primaryStorage = resolveSessionStorage(storage);
   const fallbackStorage = createMemoryStorageAdapter();
-  let useFallback = false;
+  const deletedKeys = new Set();
   const temporaryIds = new Set();
 
-  function activeStorage() {
-    return useFallback ? fallbackStorage : primaryStorage;
+  function flushPendingPrimaryDeletes() {
+    if (deletedKeys.size === 0) return;
+    for (const k of Array.from(deletedKeys)) {
+      try {
+        primaryStorage.removeItem(k);
+        deletedKeys.delete(k);
+      } catch {
+        // Keep tombstone until primary storage becomes writable/accessible again
+      }
+    }
   }
 
   function safeGetItem(key) {
+    const k = String(key);
+    if (deletedKeys.has(k)) return null;
+    const fb = fallbackStorage.getItem(k);
+    if (fb !== null) return fb;
     try {
-      return activeStorage().getItem(key);
+      return primaryStorage.getItem(k);
     } catch {
-      useFallback = true;
-      return fallbackStorage.getItem(key);
+      return null;
     }
   }
 
   function safeSetItem(key, value) {
+    const k = String(key);
+    const v = String(value);
+    deletedKeys.delete(k);
     try {
-      activeStorage().setItem(key, value);
+      primaryStorage.setItem(k, v);
+      // Primary succeeded: remove any stale fallback shadow for this key and flush tombstones
+      fallbackStorage.removeItem(k);
+      flushPendingPrimaryDeletes();
     } catch {
-      useFallback = true;
-      fallbackStorage.setItem(key, value);
+      // Per-key fallback: NEVER switch globally so other drafts in primaryStorage remain readable!
+      // Best-effort remove stale copy of THIS key from primaryStorage so old content won't survive reload.
+      try {
+        primaryStorage.removeItem(k);
+      } catch {
+        // ignore if primary remove also fails
+      }
+      fallbackStorage.setItem(k, v);
     }
   }
 
   function safeRemoveItem(key) {
+    const k = String(key);
+    fallbackStorage.removeItem(k);
     try {
-      activeStorage().removeItem(key);
+      primaryStorage.removeItem(k);
+      deletedKeys.delete(k);
     } catch {
-      useFallback = true;
+      deletedKeys.add(k);
     }
-    fallbackStorage.removeItem(key);
   }
 
   function listMatchingKeys() {
-    const keys = [];
-    const store = activeStorage();
+    const seen = new Set();
     try {
-      if (typeof store.length === "number" && typeof store.key === "function") {
-        for (let i = 0; i < store.length; i += 1) {
-          const k = store.key(i);
-          if (typeof k === "string" && k.startsWith(keyPrefix)) {
-            keys.push(k);
+      if (typeof primaryStorage.length === "number" && typeof primaryStorage.key === "function") {
+        for (let i = 0; i < primaryStorage.length; i += 1) {
+          const k = primaryStorage.key(i);
+          if (typeof k === "string" && k.startsWith(keyPrefix) && !deletedKeys.has(k)) {
+            seen.add(k);
           }
         }
-        return keys;
-      }
-      if (typeof Object.keys === "function") {
-        for (const k of Object.keys(store)) {
-          if (k.startsWith(keyPrefix)) keys.push(k);
+      } else if (typeof Object.keys === "function") {
+        for (const k of Object.keys(primaryStorage)) {
+          if (k.startsWith(keyPrefix) && !deletedKeys.has(k)) seen.add(k);
         }
       }
     } catch {
-      useFallback = true;
-      for (let i = 0; i < fallbackStorage.length; i += 1) {
-        const k = fallbackStorage.key(i);
-        if (typeof k === "string" && k.startsWith(keyPrefix)) keys.push(k);
+      // Fallback keys still enumerated below
+    }
+    for (let i = 0; i < fallbackStorage.length; i += 1) {
+      const k = fallbackStorage.key(i);
+      if (typeof k === "string" && k.startsWith(keyPrefix) && !deletedKeys.has(k)) {
+        seen.add(k);
       }
     }
-    return keys;
+    return Array.from(seen);
   }
 
   function normalizeCid(cid) {

@@ -2401,13 +2401,26 @@ export function createWorkspaceRouter({
       }
       invalidateSlotListSwr(ctx.slotId);
       if (!job.terminalEmitted) {
-        const mapped = classifySlotError(err);
-        broadcastEvent("error", {
-          code: mapped.code,
-          status: mapped.status,
-          message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
-          error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
-        });
+        if (String(err?.code || "").toUpperCase() === "MIGRATION_MESSAGE_TOO_LARGE") {
+          const safeMsg =
+            String(err?.message || "").trim() ||
+            "本轮消息超出跨槽迁移单次协议上限，未发送到上游，请精简或分段后重试。";
+          broadcastEvent("error", {
+            code: "MIGRATION_MESSAGE_TOO_LARGE",
+            status: 413,
+            preserveDraft: true,
+            message: safeMsg,
+            error: safeMsg,
+          });
+        } else {
+          const mapped = classifySlotError(err);
+          broadcastEvent("error", {
+            code: mapped.code,
+            status: mapped.status,
+            message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+            error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+          });
+        }
       }
     } finally {
       job.done = true;
@@ -2694,6 +2707,7 @@ export function createWorkspaceRouter({
       if (migrationManager && ctx.cid && regenRes?.turn?.markdown !== undefined) {
         try {
           migrationManager.syncRegenerateTimeline(ctx.cid, {
+            displayTurnIndex: turnIndex,
             newAssistantMarkdown: regenRes.turn.markdown,
             thinking: regenRes.turn.thinking || {},
             sourceSlotId: ctx.slotId,
@@ -2782,7 +2796,7 @@ export function createWorkspaceRouter({
 
     const upstreamCid = resolveUpstreamCid(ctx);
     try {
-      await chatApi.modifyResponse(
+      const modRes = await chatApi.modifyResponse(
         ctx.runtime,
         {
           userId: ctx.userId,
@@ -2795,6 +2809,17 @@ export function createWorkspaceRouter({
         },
         sse.emit
       );
+      if (migrationManager && ctx.cid && modRes?.turn?.markdown !== undefined) {
+        try {
+          migrationManager.syncRegenerateTimeline(ctx.cid, {
+            displayTurnIndex: turnIndex,
+            newAssistantMarkdown: modRes.turn.markdown,
+            thinking: modRes.turn.thinking || {},
+            sourceSlotId: ctx.slotId,
+            sourceUpstreamCid: upstreamCid,
+          });
+        } catch {}
+      }
       slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
     } catch (err) {
       sse.emitErrorOnce(err);
@@ -3172,13 +3197,26 @@ export function createWorkspaceRouter({
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       if (!job.terminalEmitted) {
-        const mapped = classifySlotError(err);
-        broadcastEvent("error", {
-          code: mapped.code,
-          status: mapped.status,
-          message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
-          error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
-        });
+        if (String(err?.code || "").toUpperCase() === "MIGRATION_MESSAGE_TOO_LARGE") {
+          const safeMsg =
+            String(err?.message || "").trim() ||
+            "本轮消息超出跨槽迁移单次协议上限，未发送到上游，请精简或分段后重试。";
+          broadcastEvent("error", {
+            code: "MIGRATION_MESSAGE_TOO_LARGE",
+            status: 413,
+            preserveDraft: true,
+            message: safeMsg,
+            error: safeMsg,
+          });
+        } else {
+          const mapped = classifySlotError(err);
+          broadcastEvent("error", {
+            code: mapped.code,
+            status: mapped.status,
+            message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+            error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+          });
+        }
       }
     } finally {
       job.done = true;
@@ -3616,13 +3654,26 @@ export function createWorkspaceRouter({
       }
       invalidateSlotListSwr(ctx.slotId);
       if (!job.terminalEmitted) {
-        const mapped = classifySlotError(err);
-        broadcastEvent("error", {
-          code: mapped.code,
-          status: mapped.status,
-          message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
-          error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
-        });
+        if (String(err?.code || "").toUpperCase() === "MIGRATION_MESSAGE_TOO_LARGE") {
+          const safeMsg =
+            String(err?.message || "").trim() ||
+            "本轮消息超出跨槽迁移单次协议上限，未发送到上游，请精简或分段后重试。";
+          broadcastEvent("error", {
+            code: "MIGRATION_MESSAGE_TOO_LARGE",
+            status: 413,
+            preserveDraft: true,
+            message: safeMsg,
+            error: safeMsg,
+          });
+        } else {
+          const mapped = classifySlotError(err);
+          broadcastEvent("error", {
+            code: mapped.code,
+            status: mapped.status,
+            message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+            error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+          });
+        }
       }
     } finally {
       job.done = true;

@@ -179,6 +179,20 @@
     let fieldEditSeq = Object.create(null);
 
     return {
+      currentVersion() {
+        return seq;
+      },
+
+      getFieldsEditedAfter(version) {
+        const threshold = Number(version) || 0;
+        const out = [];
+        for (const key of Object.keys(fieldEditSeq)) {
+          if (fieldEditSeq[key] > threshold) out.push(key);
+        }
+        if (importSeq > threshold) out.push("importJson");
+        return out;
+      },
+
       markImportInput(rawText) {
         const trimmed = String(rawText || "").trim();
         if (trimmed !== lastAppliedImportText) {
@@ -200,7 +214,10 @@
         seq += 1;
         importSeq = seq;
         lastAppliedImportText = trimmed;
-        const nextValues = applyParsedFields(currentValues, res.data);
+        const nextValues = applyParsedFields(currentValues, res.data, (fieldKey) => {
+          fieldEditSeq[fieldKey] = seq;
+          return true;
+        });
         return { ok: true, data: res.data, nextValues };
       },
 
@@ -271,11 +288,60 @@
     return `服务器来源将切换为 ${nextOrigin}。`;
   }
 
+  const FIELD_LABELS = Object.freeze({
+    serverUrl: "公网服务器地址",
+    hostId: "Host ID",
+    hostSecret: "Host Secret",
+    hostSecretSalt: "Secret Salt",
+    deviceName: "设备名称",
+    workspaceDir: "默认授权工作目录",
+    permMode: "权限档位",
+    transportMode: "传输通道",
+    importJson: "绑定配置导入框",
+  });
+
+  function mergeSavedSnapshotWithConcurrentEdits({
+    saveStartVersion = 0,
+    tracker,
+    liveForm = {},
+    savedConfig = {},
+  } = {}) {
+    const editedKeys =
+      tracker && typeof tracker.getFieldsEditedAfter === "function"
+        ? tracker.getFieldsEditedAfter(saveStartVersion)
+        : [];
+    const editedSet = new Set(editedKeys);
+    const hasConcurrentEdits = editedSet.size > 0;
+
+    const pick = (key, fromSaved) => (editedSet.has(key) ? liveForm[key] : fromSaved);
+
+    const nextValues = {
+      serverUrl: pick("serverUrl", savedConfig.server_url || ""),
+      hostId: pick("hostId", savedConfig.host_id || ""),
+      hostSecret: editedSet.has("hostSecret") ? liveForm.hostSecret || "" : "",
+      hostSecretSalt: editedSet.has("hostSecretSalt") ? liveForm.hostSecretSalt || "" : "",
+      deviceName: pick("deviceName", savedConfig.device_name || ""),
+      workspaceDir: pick("workspaceDir", savedConfig.workspace_dir || ""),
+      permMode: pick("permMode", savedConfig.permission_mode || "workspace_standard"),
+      transportMode: "http_poll",
+      importJson: editedSet.has("importJson") ? liveForm.importJson || "" : "",
+    };
+
+    const editedLabels = editedKeys.map((k) => FIELD_LABELS[k] || k);
+    return {
+      hasConcurrentEdits,
+      editedKeys,
+      editedLabels,
+      nextValues,
+    };
+  }
+
   return {
     TRACKED_FIELDS,
     normalizeClientOrigin,
     parseBindingInputText,
     createImportEditTracker,
     computeServerSwitchNotice,
+    mergeSavedSnapshotWithConcurrentEdits,
   };
 });
