@@ -63,6 +63,8 @@ html, body {
   background: var(--surface-container);
   color: var(--on-surface-muted);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-pill.is-online { color: var(--green); }
@@ -74,6 +76,9 @@ html, body {
 }
 
 .pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 30px;
   padding: 0 12px;
   border-radius: 9999px;
@@ -82,6 +87,8 @@ html, body {
   color: var(--on-surface);
   font-size: 12.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background-color 140ms ease, opacity 140ms ease;
 }
@@ -177,6 +184,16 @@ html, body {
   display: flex;
   gap: 8px;
   align-items: flex-start;
+}
+
+.field-row > .text-input,
+.field-row > .text-area {
+  flex: 1;
+  min-width: 0;
+}
+
+.field-row > .pill-btn {
+  margin-top: 2px;
 }
 
 .text-input, .text-area {

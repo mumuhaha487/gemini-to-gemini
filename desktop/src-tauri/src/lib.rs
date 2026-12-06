@@ -255,17 +255,32 @@ fn spawn_auto_bind_loopback_server(app: AppHandle, std_listener: std::net::TcpLi
 
                 let mut origin = String::new();
                 let mut req_nonce = String::new();
+                let mut req_wake = String::new();
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("origin") {
                             origin = v.trim().to_string();
                         } else if k.trim().eq_ignore_ascii_case("x-desktop-bind-nonce") {
                             req_nonce = v.trim().to_string();
+                        } else if k.trim().eq_ignore_ascii_case("x-desktop-wake-token") {
+                            req_wake = v.trim().to_string();
                         }
                     }
                 }
 
                 let st = ah.state::<AppState>();
+
+                // Local-only second-instance wake endpoint (called by local Rust TcpStream, no browser Origin)
+                if method.eq_ignore_ascii_case("POST") && path == "/show-window" {
+                    if !constant_time_eq(&req_wake, &st.auto_bind_nonce) {
+                        write_loopback_http(&mut socket, "403 Forbidden", "", r#"{"ok":false,"error":"unauthorized"}"#).await;
+                        return;
+                    }
+                    bring_main_window_to_front(&ah);
+                    write_loopback_http(&mut socket, "200 OK", "", r#"{"ok":true}"#).await;
+                    return;
+                }
+
                 let expected_origin = st.config.lock().await.server_url.trim_end_matches('/').to_string();
                 let origin_ok = !expected_origin.is_empty()
                     && origin.trim_end_matches('/').eq_ignore_ascii_case(&expected_origin);
@@ -653,13 +668,107 @@ async fn navigate_remote_path(
     Ok(())
 }
 
+fn instance_lock_info_path(config_path: &std::path::Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| p.join(".instance.json"))
+        .unwrap_or_else(|| PathBuf::from(".instance.json"))
+}
+
+fn bring_main_window_to_front(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let configured = st.configured_flag.load(Ordering::SeqCst);
+    let drawer = st.drawer_open_flag.load(Ordering::SeqCst);
+    if let Some(win) = app.get_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        // Proven Windows foreground-pop pattern: brief topmost toggle guarantees the window surfaces
+        // above Explorer / Browser when restored from tray or second-instance double-click!
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_focus();
+        let _ = win.set_always_on_top(false);
+    }
+    layout_webviews(app, configured, drawer);
+}
+
 #[cfg(windows)]
-fn acquire_single_instance_guard() -> Option<isize> {
+fn enable_per_monitor_v2_dpi_awareness() {
+    // MinGW ld.exe can drop Tauri's embedded XML manifest during .rsrc merge; explicitly invoking
+    // SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2 = -4) guarantees crisp 1:1 HiDPI scaling
+    // at 125% / 150% / 200% so WebView2 NEVER overflows or clips the right-side topbar buttons!
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        fn SetProcessDPIAware() -> i32;
+    }
+    unsafe {
+        if SetProcessDpiAwarenessContext(-4) == 0 {
+            SetProcessDPIAware();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn try_wake_running_instance(config_path: &std::path::Path) -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    }
+
+    let info_path = instance_lock_info_path(config_path);
+    let Ok(raw) = std::fs::read_to_string(&info_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let pid = val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let port = val.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let wake_token = val.get("wake_token").and_then(|v| v.as_str()).unwrap_or("");
+    if port == 0 || wake_token.is_empty() {
+        return false;
+    }
+    if pid > 0 {
+        unsafe {
+            AllowSetForegroundWindow(pid);
+        }
+    }
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let req = format!(
+        "POST /show-window HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Desktop-Wake-Token: {wake_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp_buf = [0u8; 128];
+    if let Ok(n) = stream.read(&mut resp_buf) {
+        let head = String::from_utf8_lossy(&resp_buf[..n]);
+        return head.contains("200 OK");
+    }
+    false
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_guard(config_path: &std::path::Path) -> Option<isize> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateMutexW(attrs: *mut std::ffi::c_void, initial_owner: i32, name: *const u16) -> isize;
@@ -670,6 +779,7 @@ fn acquire_single_instance_guard() -> Option<isize> {
     extern "system" {
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> isize;
         fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
     }
     let mutex_name: Vec<u16> = OsStr::new("Local\\GeminiDesktopSingleInstanceMutex_v1")
@@ -678,7 +788,12 @@ fn acquire_single_instance_guard() -> Option<isize> {
         .collect();
     let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr()) };
     if handle != 0 && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe { CloseHandle(handle) };
+        // 1. Prefer waking the existing running instance via its authenticated loopback /show-window endpoint!
+        if try_wake_running_instance(config_path) {
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        // 2. Fallback: find an existing top-level "Gemini Desktop" window directly and surface it
         let title: Vec<u16> = OsStr::new("Gemini Desktop")
             .encode_wide()
             .chain(std::iter::once(0))
@@ -688,22 +803,31 @@ fn acquire_single_instance_guard() -> Option<isize> {
             unsafe {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 SetForegroundWindow(hwnd);
+                CloseHandle(handle);
             }
+            return None;
         }
-        return None;
+        // 3. If NO live window & NO responsive loopback server exists, do NOT silently exit ("没反应")!
+        // Continue launching so the user ALWAYS gets a visible window cleanly.
     }
     Some(handle)
 }
 
 pub fn run() {
     #[cfg(windows)]
-    let _single_instance_handle = match acquire_single_instance_guard() {
+    enable_per_monitor_v2_dpi_awareness();
+
+    let config_path = default_config_path();
+
+    #[cfg(windows)]
+    let _single_instance_handle = match acquire_single_instance_guard(&config_path) {
         Some(h) => h,
         None => return,
     };
 
-    let config_path = default_config_path();
     let initial_cfg = load_config(&config_path);
     let initially_configured = initial_cfg.has_server_url();
 
@@ -741,6 +865,8 @@ pub fn run() {
                 .title("Gemini Desktop")
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(860.0, 560.0)
+                .center()
+                .visible(true)
                 .build()?;
 
             let phys = main_win.inner_size()?;
@@ -755,7 +881,7 @@ pub fn run() {
                 LogicalSize::new(w, h),
             )?;
 
-            // Bind ephemeral loopback auto-bind server BEFORE mounting remote WebView so port is immediately ready
+            // Bind ephemeral loopback auto-bind & single-instance wake server BEFORE mounting remote WebView
             if let Ok(std_listener) = std::net::TcpListener::bind("127.0.0.1:0") {
                 if let Ok(addr) = std_listener.local_addr() {
                     let _ = std_listener.set_nonblocking(true);
@@ -764,6 +890,17 @@ pub fn run() {
                     if let Ok(mut guard) = st_port.auto_bind_port.try_lock() {
                         *guard = port;
                     }
+                    let lock_path = instance_lock_info_path(&st_port.config_path);
+                    if let Some(parent) = lock_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let info_json = json!({
+                        "pid": std::process::id(),
+                        "port": port,
+                        "wake_token": st_port.auto_bind_nonce,
+                    })
+                    .to_string();
+                    let _ = std::fs::write(&lock_path, info_json.as_bytes());
                     spawn_auto_bind_loopback_server(app.handle().clone(), std_listener);
                 }
             }
@@ -781,11 +918,7 @@ pub fn run() {
                 .tooltip("Gemini Desktop · 本地桥接守护运行中")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "tray_open" => {
-                        if let Some(win) = app_handle.get_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        bring_main_window_to_front(app_handle);
                     }
                     "tray_pause" => {
                         let ah = app_handle.clone();
@@ -816,6 +949,8 @@ pub fn run() {
                         });
                     }
                     "tray_quit" => {
+                        let st = app_handle.state::<AppState>();
+                        let _ = std::fs::remove_file(instance_lock_info_path(&st.config_path));
                         app_handle.exit(0);
                     }
                     _ => {}
@@ -827,11 +962,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        if let Some(win) = tray.app_handle().get_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
+                        bring_main_window_to_front(tray.app_handle());
                     }
                 });
 
