@@ -12,6 +12,7 @@ import { Icons, geminiSparkleSvg } from "./icons.js";
 import { UI_COPY } from "./core/ui-copy.js";
 import { appStore } from "./core/app-store.js";
 import { draftStore } from "./core/draft-store.js";
+import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
 import { createApiClient, generateRequestId, translateError } from "./core/api-client.js";
 import { registerDefaultLightbox } from "./features/media-gallery.js";
@@ -65,7 +66,7 @@ function buildRemoteLoginHash(slotId, slotName = "", nodeId = "") {
 // 登录页与工作台壳层词条（严格遵循 workflow_plan/ui_copy_lexicon.md 第一节）
 const AUTH_COPY = Object.freeze({
   title: "登录 Gemini 工作台",
-  subtitle: "纯流式中转工作台 · 零业务数据落盘",
+  subtitle: "媒体纯流式中转 · 普通会话文本按需本地保存以支持跨槽迁移 · 临时对话不落盘",
   username: "用户名",
   password: "密码",
   submit: "立即登录",
@@ -3922,11 +3923,18 @@ function createAppController() {
       }
     }
 
+    if (Array.isArray(window.__geminiPendingNativeShares) && window.__geminiPendingNativeShares.length > 0) {
+      const earlyShares = window.__geminiPendingNativeShares.splice(0);
+      for (const item of earlyShares) {
+        void nativeShareQueue.receive(item);
+      }
+    }
     if (window.__geminiPendingNativeShare) {
       const queuedShare = window.__geminiPendingNativeShare;
       window.__geminiPendingNativeShare = null;
-      void receiveNativeSharePayload(queuedShare);
+      void nativeShareQueue.receive(queuedShare);
     }
+    void nativeShareQueue.drain();
   }
 
   async function routeCurrentHash(rawHash = window.location.hash, { fromHistory = false } = {}) {
@@ -3961,7 +3969,6 @@ function createAppController() {
   async function receiveNativeSharePayload(payload) {
     if (!payload || typeof payload !== "object") return false;
     if (!composerCtrl) {
-      window.__geminiPendingNativeShare = payload;
       return false;
     }
     if (appStore.getState().view !== "chat") {
@@ -4002,8 +4009,14 @@ function createAppController() {
     return true;
   }
 
+  const nativeShareQueue = createNativeShareQueueController({
+    getBridge: () => window.GeminiAndroidBridge ?? null,
+    isReady: () => Boolean(composerCtrl),
+    onImport: (payload) => receiveNativeSharePayload(payload),
+  });
+
   window.__geminiReceiveNativeShare = (payload) => {
-    void receiveNativeSharePayload(payload);
+    void nativeShareQueue.receive(payload);
   };
 
   async function start() {

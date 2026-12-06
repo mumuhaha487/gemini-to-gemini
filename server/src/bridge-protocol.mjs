@@ -589,7 +589,17 @@ export function renderSlotMigrationContextPrompt({
     const rendered = recentTurns
       .map((t) => {
         const tag = t.role === "user" ? "用户" : t.role === "bridge_result" ? "本机桥接返回" : "助手";
-        return `[${tag}]\n${String(t.markdown || "").trim()}`;
+        const atts = Array.isArray(t.attachmentsMeta) ? t.attachmentsMeta : [];
+        const attNotes = atts
+          .map((a) => {
+            const name = String(a?.name || a?.filename || "未命名附件").trim();
+            const mime = String(a?.mimeType || a?.kind || "file").trim();
+            return `[历史云端附件：${name} (${mime}) — 跨槽位不可直接读取，如需查看请用本机 fs_read 重新读取或重新上传]`;
+          })
+          .join("\n");
+        const body = String(t.markdown || "").trim();
+        const combined = [body, attNotes].filter(Boolean).join("\n");
+        return `[${tag}]\n${combined}`;
       })
       .join("\n\n");
     sections.push(`### 【近期对话原文】\n${rendered}`);

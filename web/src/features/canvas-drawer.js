@@ -10,6 +10,7 @@
  */
 
 import { UI_COPY } from "../core/ui-copy.js";
+import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 import { appStore } from "../core/app-store.js";
 import { draftStore, isTemporaryChatId } from "../core/draft-store.js";
 import { OVERLAY_TYPES, overlayManager } from "../core/overlay-manager.js";
@@ -352,23 +353,25 @@ function encodeUtf8ToBase64(text) {
   return "";
 }
 
-function defaultTriggerDownload({ filename, mimeType, content, downloadUrl, doc }) {
+async function defaultTriggerDownload({ filename, mimeType, content, downloadUrl, doc, win = globalThis.window ?? null }) {
   if (!downloadUrl) {
-    const androidBridge = globalThis.window?.__geminiAndroidDownload ?? null;
-    if (androidBridge && typeof androidBridge.saveBase64File === "function") {
+    const androidBridge = win?.__geminiAndroidDownload ?? globalThis.window?.__geminiAndroidDownload ?? null;
+    if (
+      androidBridge &&
+      (typeof androidBridge.saveBase64FileAsync === "function" ||
+        typeof androidBridge.saveBase64File === "function")
+    ) {
       const b64 = encodeUtf8ToBase64(String(content ?? ""));
-      if (b64) {
-        try {
-          androidBridge.saveBase64File(
-            String(filename || "canvas.txt"),
-            String(mimeType || "application/octet-stream"),
-            b64,
-          );
-          return true;
-        } catch {
-          // 降级到标准浏览器下载
-        }
+      if (!b64) {
+        throw new Error("导出内容为空");
       }
+      // Group3-#12: STRICTLY await verified disk write from Android native layer before declaring saved!
+      return await saveBase64ViaAndroidBridge(androidBridge, {
+        filename: String(filename || "canvas.txt"),
+        mimeType: String(mimeType || "application/octet-stream"),
+        base64: b64,
+        win: win ?? globalThis.window ?? null,
+      });
     }
   }
   if (!doc || typeof doc.createElement !== "function") return false;
@@ -1859,12 +1862,14 @@ export function createCanvasDrawer(options = {}) {
       renderedHtml,
     });
 
-    const invokeDownload = (artifact) => {
-      if (triggerDownload) {
-        triggerDownload(artifact);
-      } else {
-        defaultTriggerDownload({ ...artifact, doc });
+    const invokeDownload = async (artifact) => {
+      const res = triggerDownload
+        ? await triggerDownload(artifact)
+        : await defaultTriggerDownload({ ...artifact, doc, win });
+      if (res === false || (res && typeof res === "object" && res.ok === false)) {
+        throw new Error(res?.error || UI_COPY.feedback.actionRollback);
       }
+      return res;
     };
 
     if (preferUpstream && activeCid && typeof api?.exportCanvas === "function") {
@@ -1881,7 +1886,7 @@ export function createCanvasDrawer(options = {}) {
         const filename = String(res?.filename || localArtifact.filename);
         const mimeType = String(res?.mimeType || localArtifact.mimeType);
         if (downloadUrl) {
-          invokeDownload({ filename, mimeType, downloadUrl, format: normFormat });
+          await invokeDownload({ filename, mimeType, downloadUrl, format: normFormat });
           overlays.toast(UI_COPY.confirmToast.saved, { type: "success" });
           return {
             ok: true,
@@ -1893,7 +1898,7 @@ export function createCanvasDrawer(options = {}) {
           };
         }
         const upstreamBody = typeof res?.content === "string" ? res.content : localArtifact.content;
-        invokeDownload({ filename, mimeType, content: upstreamBody, format: normFormat });
+        await invokeDownload({ filename, mimeType, content: upstreamBody, format: normFormat });
         overlays.toast(UI_COPY.confirmToast.saved, { type: "success" });
         return {
           ok: true,
@@ -1903,8 +1908,8 @@ export function createCanvasDrawer(options = {}) {
           mimeType,
         };
       } catch (err) {
-        if (!fallbackToLocalDownload) {
-          overlays.toast(UI_COPY.feedback.actionRollback, { type: "error" });
+        if (!fallbackToLocalDownload || err?.code === "EXPORT_FAILED" || err?.code === "EXPORT_CANCELLED" || err?.code === "EXPORT_TIMEOUT") {
+          overlays.toast(String(err?.message || "").trim() || UI_COPY.feedback.actionRollback, { type: "error" });
           return {
             ok: false,
             format: normFormat,
@@ -1914,15 +1919,25 @@ export function createCanvasDrawer(options = {}) {
       }
     }
 
-    invokeDownload(localArtifact);
-    overlays.toast(UI_COPY.confirmToast.saved, { type: "success" });
-    return {
-      ok: true,
-      format: normFormat,
-      source: "local",
-      filename: localArtifact.filename,
-      mimeType: localArtifact.mimeType,
-    };
+    try {
+      const dlRes = await invokeDownload(localArtifact);
+      overlays.toast(UI_COPY.confirmToast.saved, { type: "success" });
+      return {
+        ok: true,
+        format: normFormat,
+        source: "local",
+        filename: dlRes?.savedName || localArtifact.filename,
+        mimeType: localArtifact.mimeType,
+      };
+    } catch (err) {
+      overlays.toast(String(err?.message || "").trim() || UI_COPY.feedback.actionRollback, { type: "error" });
+      return {
+        ok: false,
+        format: normFormat,
+        source: "local",
+        error: err,
+      };
+    }
   }
 
   async function copyContent() {

@@ -1353,3 +1353,105 @@ test("Pre-JSON mount order (matching server.mjs): sendBeacon stop variants retur
     await srv.close();
   }
 });
+
+test("Group3-#13: DELETE /api/admin/slots/:id surfaces disk cleanup failure, tracks retryable task inside slotsRoot, and succeeds once unlocked", async () => {
+  const srv = await startTestServer();
+  let holderProc = null;
+  try {
+    const sCreate = await rawHttpRequest(srv.baseUrl, "POST", "/api/admin/slots", {
+      token: srv.ctx.adminToken,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Gemini-Slot-Locked", description: "测试占用清理" }),
+    });
+    assert.equal(sCreate.status, 201);
+    const slotId = sCreate.json.id;
+    const profileDir = sCreate.json.slot.profile_dir;
+    const lockFile = path.join(profileDir, "SingletonLock.dat");
+    fs.writeFileSync(lockFile, "locked-by-test");
+
+    // Spawn an isolated child process with cwd=profileDir (OS-level directory lock on Windows -> real EBUSY on fs.rmSync!)
+    const { spawn } = await import("node:child_process");
+    holderProc = spawn(process.execPath, ["-e", "process.stdout.write('READY'); setInterval(() => {}, 60000);"], {
+      cwd: profileDir,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    await new Promise((resolve, reject) => {
+      holderProc.stdout.once("data", () => resolve());
+      holderProc.once("error", reject);
+      setTimeout(resolve, 1500);
+    });
+
+    const delRes = await rawHttpRequest(srv.baseUrl, "DELETE", `/api/admin/slots/${slotId}`, {
+      token: srv.ctx.adminToken,
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.dbRemoved, true, "DB row must be reported removed");
+    assert.equal(delRes.json.diskCleaned, false, "MUST NOT claim diskCleaned=true when profile dir could not be removed!");
+    assert.ok(delRes.json.cleanupError, "MUST expose cleanupError instead of swallowing");
+    assert.ok(delRes.json.cleanupTask?.id, "MUST persist a retryable cleanupTask");
+
+    // GET /api/admin/slots exposes pendingCleanups visibly
+    const listRes = await rawHttpRequest(srv.baseUrl, "GET", "/api/admin/slots", {
+      token: srv.ctx.adminToken,
+    });
+    assert.equal(listRes.status, 200);
+    assert.ok(
+      Array.isArray(listRes.json.pendingCleanups) &&
+        listRes.json.pendingCleanups.some((t) => t.id === delRes.json.cleanupTask.id),
+      "GET /api/admin/slots must expose pending cleanup tasks"
+    );
+
+    // Retry while still locked -> fails cleanly with diskCleaned=false
+    const retryLocked = await rawHttpRequest(
+      srv.baseUrl,
+      "POST",
+      `/api/admin/slots/cleanups/${delRes.json.cleanupTask.id}/retry`,
+      { token: srv.ctx.adminToken }
+    );
+    assert.equal(retryLocked.status, 200);
+    assert.equal(retryLocked.json.diskCleaned, false);
+
+    // Release lock -> terminate holder child and wait for exit -> retry now removes residual directory cleanly!
+    const exitWait = new Promise((resolve) => holderProc.once("exit", resolve));
+    holderProc.kill("SIGKILL");
+    await exitWait;
+    holderProc = null;
+
+    const retryUnlocked = await rawHttpRequest(
+      srv.baseUrl,
+      "POST",
+      `/api/admin/slots/cleanups/${delRes.json.cleanupTask.id}/retry`,
+      { token: srv.ctx.adminToken }
+    );
+    assert.equal(retryUnlocked.status, 200);
+    assert.equal(retryUnlocked.json.diskCleaned, true);
+    assert.equal(fs.existsSync(profileDir), false, "residual slot profile dir must be removed after retry");
+
+    // Safety guard: tampered path outside slotsRoot MUST NEVER be deleted!
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "outside-slots-guard-"));
+    try {
+      srv.ctx.db
+        .prepare(
+          `INSERT INTO slot_cleanup_tasks(id, slot_id, slot_name, target_dir, cache_dir, status, attempts, last_error, created_at, updated_at)
+           VALUES (?, ?, ?, ?, '', 'pending', 1, 'tampered', ?, ?)`
+        )
+        .run("cleanup_tampered", "slot-evil", "evil", outsideDir, new Date().toISOString(), new Date().toISOString());
+
+      const tamperRes = await rawHttpRequest(
+        srv.baseUrl,
+        "POST",
+        "/api/admin/slots/cleanups/cleanup_tampered/retry",
+        { token: srv.ctx.adminToken }
+      );
+      assert.equal(tamperRes.status, 400);
+      assert.equal(fs.existsSync(outsideDir), true, "MUST NEVER recursively delete paths outside slotsRoot!");
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (holderProc) {
+      try { holderProc.kill("SIGKILL"); } catch {}
+    }
+    await srv.close();
+  }
+});

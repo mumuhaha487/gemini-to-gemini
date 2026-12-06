@@ -56,8 +56,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -68,10 +70,39 @@ public class MainActivity extends Activity {
     private static final String ACTION_CHANGE_SERVER = "com.geminitogemini.app.ACTION_CHANGE_SERVER";
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_AUDIO_PERMISSION = 1002;
+    private static final int REQ_EXPORT_SAF = 1003;
     private static final long MAX_SHARE_FILE_BYTES = 20L * 1024L * 1024L;
     private static final long MAX_SHARE_TOTAL_BYTES = 25L * 1024L * 1024L;
     private static final int MAX_SHARE_FILES = 10;
+    private static final int MAX_SHARE_QUEUE_ITEMS = 10;
+    private static final long MAX_SHARE_QUEUE_TOTAL_BYTES = 32L * 1024L * 1024L;
     private static final long MAX_DOWNLOAD_BYTES = 25L * 1024L * 1024L;
+
+    private static final class QueuedShare {
+        final String shareId;
+        final String payloadJson;
+        final long byteSize;
+
+        QueuedShare(String shareId, String payloadJson, long byteSize) {
+            this.shareId = shareId;
+            this.payloadJson = payloadJson;
+            this.byteSize = byteSize;
+        }
+    }
+
+    private static final class PendingSafExport {
+        final String requestId;
+        final String fileName;
+        final String mimeType;
+        final byte[] bytes;
+
+        PendingSafExport(String requestId, String fileName, String mimeType, byte[] bytes) {
+            this.requestId = requestId;
+            this.fileName = fileName;
+            this.mimeType = mimeType;
+            this.bytes = bytes;
+        }
+    }
 
     private FrameLayout rootLayout;
     private WebView webView;
@@ -83,7 +114,10 @@ public class MainActivity extends Activity {
 
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingWebPermission;
-    private volatile String pendingShareJson = null;
+    private final Object shareQueueLock = new Object();
+    private final ArrayDeque<QueuedShare> pendingShareQueue = new ArrayDeque<>();
+    private long pendingShareQueueBytes = 0L;
+    private PendingSafExport activeSafExport = null;
     private volatile boolean pageLoaded = false;
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
@@ -658,11 +692,24 @@ public class MainActivity extends Activity {
                     return;
                 }
 
+                String shareId = UUID.randomUUID().toString();
+                payload.put("shareId", shareId);
                 payload.put("files", filesArr);
-                pendingShareJson = payload.toString();
+                String serialized = payload.toString();
+                long payloadBytes = serialized.getBytes("UTF-8").length;
+
+                boolean queuedOk = enqueuePendingShare(shareId, serialized, payloadBytes);
+                if (!queuedOk) {
+                    runOnUiThread(() -> Toast.makeText(
+                            this,
+                            "待导入分享队列已满（上限 10 条 / 32MB），请先进入对话完成导入后再分享",
+                            Toast.LENGTH_LONG
+                    ).show());
+                    return;
+                }
                 runOnUiThread(() -> {
                     if (getSavedServerUrl().isEmpty()) {
-                        Toast.makeText(this, "请先填写服务器地址，保存后将自动导入分享内容", Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, "请先填写服务器地址，保存后将自动按序导入分享内容", Toast.LENGTH_LONG).show();
                     } else if (pageLoaded) {
                         dispatchPendingShareToWeb();
                     }
@@ -766,18 +813,46 @@ public class MainActivity extends Activity {
         return last != null ? last : "";
     }
 
+    private boolean enqueuePendingShare(String shareId, String payloadJson, long payloadBytes) {
+        synchronized (shareQueueLock) {
+            if (payloadBytes > MAX_SHARE_QUEUE_TOTAL_BYTES) {
+                return false;
+            }
+            if (pendingShareQueue.size() >= MAX_SHARE_QUEUE_ITEMS) {
+                return false;
+            }
+            if (pendingShareQueueBytes + payloadBytes > MAX_SHARE_QUEUE_TOTAL_BYTES) {
+                return false;
+            }
+            pendingShareQueue.addLast(new QueuedShare(shareId, payloadJson, payloadBytes));
+            pendingShareQueueBytes += payloadBytes;
+            return true;
+        }
+    }
+
+    private boolean hasPendingShares() {
+        synchronized (shareQueueLock) {
+            return !pendingShareQueue.isEmpty();
+        }
+    }
+
     private void dispatchPendingShareToWeb() {
-        if (pendingShareJson == null || webView == null) return;
+        if (!hasPendingShares() || webView == null) return;
+        // Group3-#11: Peek head item WITHOUT removing until web confirms receipt via ackPendingShare(shareId)!
         final String js =
                 "(function(){" +
                 "  try {" +
-                "    var raw = window.GeminiAndroidBridge && window.GeminiAndroidBridge.consumePendingShare();" +
+                "    var br = window.GeminiAndroidBridge;" +
+                "    if (!br) return;" +
+                "    var raw = typeof br.peekPendingShare === 'function' ? br.peekPendingShare() : '';" +
                 "    if (!raw) return;" +
                 "    var payload = JSON.parse(raw);" +
                 "    if (typeof window.__geminiReceiveNativeShare === 'function') {" +
                 "      window.__geminiReceiveNativeShare(payload);" +
                 "    } else {" +
-                "      window.__geminiPendingNativeShare = payload;" +
+                "      window.__geminiPendingNativeShares = window.__geminiPendingNativeShares || [];" +
+                "      var exists = window.__geminiPendingNativeShares.some(function(x){ return x && x.shareId && x.shareId === payload.shareId; });" +
+                "      if (!exists) window.__geminiPendingNativeShares.push(payload);" +
                 "    }" +
                 "  } catch (e) {}" +
                 "})();";
@@ -853,56 +928,175 @@ public class MainActivity extends Activity {
         webView.evaluateJavascript(js, null);
     }
 
+    private void dispatchDownloadResult(String requestId, boolean ok, String savedName, long bytesWritten, String errorMsg, boolean cancelled) {
+        if (requestId == null || requestId.trim().isEmpty() || webView == null) return;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ok", ok);
+            obj.put("savedName", savedName != null ? savedName : "");
+            obj.put("bytesWritten", bytesWritten);
+            obj.put("error", errorMsg != null ? errorMsg : "");
+            obj.put("cancelled", cancelled);
+            final String js =
+                    "if (typeof window.__geminiAndroidDownloadResult === 'function') {" +
+                    "  window.__geminiAndroidDownloadResult(" + JSONObject.quote(requestId) + ", " + obj.toString() + ");" +
+                    "}";
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.evaluateJavascript(js, null);
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    private File allocateNonCollidingFile(File dir, String safeName) throws Exception {
+        String base = safeName;
+        String ext = "";
+        int dot = safeName.lastIndexOf('.');
+        if (dot > 0 && dot < safeName.length() - 1) {
+            base = safeName.substring(0, dot);
+            ext = safeName.substring(dot);
+        }
+        for (int attempt = 0; attempt < 1000; attempt++) {
+            String candidateName = attempt == 0 ? safeName : base + " (" + attempt + ")" + ext;
+            File candidate = new File(dir, candidateName);
+            if (candidate.createNewFile()) {
+                return candidate;
+            }
+        }
+        throw new IllegalStateException("同名文件过多，无法分配不冲突的文件名");
+    }
+
+    private void launchSafCreateDocument(String requestId, String safeName, String mime, byte[] bytes) {
+        runOnUiThread(() -> {
+            if (activeSafExport != null) {
+                dispatchDownloadResult(requestId, false, "", 0L, "已有另一个保存对话框正在等待确认，请稍后重试", false);
+                return;
+            }
+            try {
+                activeSafExport = new PendingSafExport(requestId, safeName, mime, bytes);
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType(mime);
+                intent.putExtra(Intent.EXTRA_TITLE, safeName);
+                startActivityForResult(intent, REQ_EXPORT_SAF);
+            } catch (Exception e) {
+                activeSafExport = null;
+                String msg = "无法打开系统保存对话框：" + e.getMessage();
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                dispatchDownloadResult(requestId, false, "", 0L, msg, false);
+            }
+        });
+    }
+
     private void saveBase64ToDownloads(String rawFileName, String rawMimeType, String base64Data) {
+        saveBase64ToDownloadsWithCallback("", rawFileName, rawMimeType, base64Data);
+    }
+
+    private void saveBase64ToDownloadsWithCallback(String requestId, String rawFileName, String rawMimeType, String base64Data) {
         final String mime = (rawMimeType != null && !rawMimeType.trim().isEmpty())
                 ? rawMimeType.trim()
                 : "application/octet-stream";
         final String safeName = sanitizeDownloadFileName(rawFileName, mime);
         if (base64Data == null || base64Data.trim().isEmpty()) {
             runOnUiThread(() -> Toast.makeText(this, "导出文件内容为空", Toast.LENGTH_SHORT).show());
+            dispatchDownloadResult(requestId, false, "", 0L, "导出文件内容为空", false);
             return;
         }
         ioExecutor.execute(() -> {
             try {
                 byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
                 if (bytes.length > MAX_DOWNLOAD_BYTES) {
-                    runOnUiThread(() -> Toast.makeText(this, "导出文件超过 25MB 上限", Toast.LENGTH_SHORT).show());
+                    String errMsg = "导出文件超过 25MB 上限";
+                    runOnUiThread(() -> Toast.makeText(this, errMsg, Toast.LENGTH_SHORT).show());
+                    dispatchDownloadResult(requestId, false, "", 0L, errMsg, false);
                     return;
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    // API 29+: MediaStore.Downloads with IS_PENDING=1 -> flush -> IS_PENDING=0 + readback verify!
                     ContentValues values = new ContentValues();
                     values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
                     values.put(MediaStore.Downloads.MIME_TYPE, mime);
                     values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
                     ContentResolver resolver = getContentResolver();
                     Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                     if (uri == null) {
                         throw new IllegalStateException("无法创建下载文件");
                     }
-                    try (OutputStream out = resolver.openOutputStream(uri)) {
-                        if (out == null) throw new IllegalStateException("无法打开输出流");
-                        out.write(bytes);
-                        out.flush();
+                    try {
+                        try (OutputStream out = resolver.openOutputStream(uri)) {
+                            if (out == null) throw new IllegalStateException("无法打开输出流");
+                            out.write(bytes);
+                            out.flush();
+                        }
+                        ContentValues doneVals = new ContentValues();
+                        doneVals.put(MediaStore.Downloads.IS_PENDING, 0);
+                        resolver.update(uri, doneVals, null, null);
+
+                        String finalName = queryDisplayName(uri);
+                        if (finalName == null || finalName.trim().isEmpty()) finalName = safeName;
+                        long writtenSize = queryFileSize(uri);
+                        if (writtenSize >= 0 && writtenSize != bytes.length) {
+                            throw new IllegalStateException("落盘字节校验不一致");
+                        }
+                        final String okName = finalName;
+                        runOnUiThread(() -> Toast.makeText(this, "已保存到下载目录：" + okName, Toast.LENGTH_SHORT).show());
+                        dispatchDownloadResult(requestId, true, okName, bytes.length, "", false);
+                    } catch (Exception writeErr) {
+                        try {
+                            resolver.delete(uri, null, null);
+                        } catch (Exception ignored) {}
+                        throw writeErr;
                     }
                 } else {
-                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                    if (dir != null && !dir.exists()) {
-                        dir.mkdirs();
+                    // API 24-28: Verify WRITE_EXTERNAL_STORAGE runtime permission; if not granted, fall back to SAF picker!
+                    boolean hasLegacyWritePerm =
+                            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+                    if (!hasLegacyWritePerm) {
+                        launchSafCreateDocument(requestId, safeName, mime, bytes);
+                        return;
                     }
-                    File outFile = new File(dir, safeName);
+                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir == null || (!dir.exists() && !dir.mkdirs())) {
+                        launchSafCreateDocument(requestId, safeName, mime, bytes);
+                        return;
+                    }
+                    // NEVER overwrite existing file with the same name! Allocate unique filename atomically.
+                    File outFile = allocateNonCollidingFile(dir, safeName);
                     try (FileOutputStream fos = new FileOutputStream(outFile)) {
                         fos.write(bytes);
                         fos.flush();
+                        try {
+                            fos.getFD().sync();
+                        } catch (Exception ignored) {}
                     }
+                    if (!outFile.exists() || outFile.length() != bytes.length) {
+                        throw new IllegalStateException("落盘字节校验失败");
+                    }
+                    final String actualName = outFile.getName();
+                    runOnUiThread(() -> Toast.makeText(this, "已保存到下载目录：" + actualName, Toast.LENGTH_SHORT).show());
+                    dispatchDownloadResult(requestId, true, actualName, bytes.length, "", false);
                 }
-                runOnUiThread(() -> Toast.makeText(this, "已保存到下载目录：" + safeName, Toast.LENGTH_SHORT).show());
             } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this, "保存文件失败：" + e.getMessage(), Toast.LENGTH_SHORT).show());
+                String errMsg = "保存文件失败：" + e.getMessage();
+                runOnUiThread(() -> Toast.makeText(this, errMsg, Toast.LENGTH_SHORT).show());
+                dispatchDownloadResult(requestId, false, "", 0L, errMsg, false);
             }
         });
     }
 
     private class AndroidDownloadBridge {
+        @JavascriptInterface
+        public boolean saveBase64FileAsync(String requestId, String fileName, String mimeType, String base64Data) {
+            if (requestId == null || requestId.trim().isEmpty()) {
+                return false;
+            }
+            saveBase64ToDownloadsWithCallback(requestId.trim(), fileName, mimeType, base64Data);
+            return true;
+        }
+
         @JavascriptInterface
         public boolean saveBase64File(String fileName, String mimeType, String base64Data) {
             saveBase64ToDownloads(fileName, mimeType, base64Data);
@@ -912,10 +1106,50 @@ public class MainActivity extends Activity {
 
     private class AndroidShareBridge {
         @JavascriptInterface
+        public String peekPendingShare() {
+            synchronized (shareQueueLock) {
+                QueuedShare head = pendingShareQueue.peekFirst();
+                return head != null ? head.payloadJson : "";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean ackPendingShare(String shareId) {
+            if (shareId == null || shareId.trim().isEmpty()) return false;
+            boolean removed = false;
+            boolean hasMore = false;
+            synchronized (shareQueueLock) {
+                QueuedShare head = pendingShareQueue.peekFirst();
+                if (head != null && head.shareId.equals(shareId.trim())) {
+                    pendingShareQueue.removeFirst();
+                    pendingShareQueueBytes = Math.max(0L, pendingShareQueueBytes - head.byteSize);
+                    removed = true;
+                } else {
+                    for (QueuedShare q : pendingShareQueue) {
+                        if (q.shareId.equals(shareId.trim())) {
+                            pendingShareQueue.remove(q);
+                            pendingShareQueueBytes = Math.max(0L, pendingShareQueueBytes - q.byteSize);
+                            removed = true;
+                            break;
+                        }
+                    }
+                }
+                hasMore = !pendingShareQueue.isEmpty();
+            }
+            if (hasMore && pageLoaded) {
+                runOnUiThread(() -> dispatchPendingShareToWeb());
+            }
+            return removed;
+        }
+
+        @JavascriptInterface
         public String consumePendingShare() {
-            String out = pendingShareJson;
-            pendingShareJson = null;
-            return out != null ? out : "";
+            synchronized (shareQueueLock) {
+                QueuedShare head = pendingShareQueue.pollFirst();
+                if (head == null) return "";
+                pendingShareQueueBytes = Math.max(0L, pendingShareQueueBytes - head.byteSize);
+                return head.payloadJson;
+            }
         }
 
         @JavascriptInterface
@@ -927,6 +1161,37 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_EXPORT_SAF) {
+            final PendingSafExport pending = activeSafExport;
+            activeSafExport = null;
+            if (pending == null) return;
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                String msg = "已取消保存或未授予存储权限";
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                dispatchDownloadResult(pending.requestId, false, "", 0L, msg, true);
+                return;
+            }
+            final Uri targetUri = data.getData();
+            ioExecutor.execute(() -> {
+                try {
+                    try (OutputStream out = getContentResolver().openOutputStream(targetUri)) {
+                        if (out == null) throw new IllegalStateException("无法打开目标文件输出流");
+                        out.write(pending.bytes);
+                        out.flush();
+                    }
+                    String savedName = queryDisplayName(targetUri);
+                    if (savedName == null || savedName.trim().isEmpty()) savedName = pending.fileName;
+                    final String finalName = savedName;
+                    runOnUiThread(() -> Toast.makeText(this, "已保存文件：" + finalName, Toast.LENGTH_SHORT).show());
+                    dispatchDownloadResult(pending.requestId, true, finalName, pending.bytes.length, "", false);
+                } catch (Exception e) {
+                    String msg = "保存文件失败：" + e.getMessage();
+                    runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
+                    dispatchDownloadResult(pending.requestId, false, "", 0L, msg, false);
+                }
+            });
+            return;
+        }
         if (requestCode == REQ_FILE_CHOOSER && filePathCallback != null) {
             Uri[] results = null;
             if (resultCode == RESULT_OK && data != null) {

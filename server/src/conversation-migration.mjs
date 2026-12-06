@@ -445,7 +445,10 @@ export function createConversationMigrationManager({
     { newUserMarkdown = "", newAssistantMarkdown = "", thinking = {}, extra = {}, sourceSlotId = "", sourceUpstreamCid = "" } = {}
   ) {
     const cleanLocal = normalizeConvId(localConvId);
-    const cutIdx = Math.max(0, Math.trunc(Number(editTurnIndex) || 0));
+    const resolvedDisplayRow = resolveDisplayTurnRow(cleanLocal, editTurnIndex);
+    const cutIdx = resolvedDisplayRow
+      ? Number(resolvedDisplayRow.turn_index)
+      : Math.max(0, Math.trunc(Number(editTurnIndex) || 0));
     const ts = now();
 
     dbHandle.exec("BEGIN IMMEDIATE;");
@@ -509,6 +512,107 @@ export function createConversationMigrationManager({
       )
       .all(cleanLocal);
     return rows[idx] || null;
+  }
+
+  /**
+   * Computes display-ready turns along with exact active-slot upstream DOM turn indices.
+   * - Excludes migration injection & bridge_result from the returned display array (matching UI display order),
+   *   while counting bridge_result turns on the ACTIVE (slotId, upstreamConvId) so upstream indices never drift!
+   * - Marks turns belonging to older slots/upstream conversations as non-editable (`canEdit/canRedo/canModify: false`)
+   *   so historical cross-slot turns can NEVER accidentally mutate the wrong turn on the new slot!
+   */
+  function getDisplayTimelineWithMapping(localConvId) {
+    const cleanLocal = normalizeConvId(localConvId);
+    if (!cleanLocal) return [];
+    const logical = getLogicalConversation(cleanLocal);
+    const rawTurns = getCleanTimeline(cleanLocal);
+    const activeSlotId = String(logical?.activeSlotId || "");
+    const activeUpstreamCid = normalizeConvId(logical?.upstreamConvId || "");
+    const migrationGen = Number(logical?.migrationGen || 0);
+
+    let activeUpstreamCounter = 0;
+    const out = [];
+
+    for (const t of rawTurns) {
+      if (!t || t.isMigrationInjection) continue;
+      const srcSlot = String(t.sourceSlotId || "");
+      const srcUpstream = normalizeConvId(t.sourceUpstreamCid || "");
+      const belongsToActiveUpstream =
+        !logical || !activeSlotId
+          ? true
+          : migrationGen === 0 && !srcSlot
+            ? true
+            : srcSlot === activeSlotId && (!activeUpstreamCid || !srcUpstream || srcUpstream === activeUpstreamCid);
+
+      let upstreamTurnIndex = null;
+      if (belongsToActiveUpstream) {
+        upstreamTurnIndex = activeUpstreamCounter;
+        activeUpstreamCounter += 1;
+      }
+
+      if (t.role === "bridge_result") {
+        // Hidden from display timeline, but its upstream DOM turn slot was already counted above!
+        continue;
+      }
+
+      const displayRole = t.role === "assistant" ? "model" : t.role;
+      const editableOnUpstream = belongsToActiveUpstream && upstreamTurnIndex !== null;
+      const baseExtra = t.extra && typeof t.extra === "object" ? t.extra : {};
+      const existingActions =
+        baseExtra.turnActions && typeof baseExtra.turnActions === "object" ? baseExtra.turnActions : {};
+      const turnActions = editableOnUpstream
+        ? {
+            canEdit: existingActions.canEdit !== undefined ? Boolean(existingActions.canEdit) : displayRole === "user",
+            canRedo: existingActions.canRedo !== undefined ? Boolean(existingActions.canRedo) : displayRole === "model",
+            canModify:
+              existingActions.canModify !== undefined ? Boolean(existingActions.canModify) : displayRole === "model",
+            canShare: existingActions.canShare !== undefined ? Boolean(existingActions.canShare) : displayRole === "model",
+            canListen:
+              existingActions.canListen !== undefined ? Boolean(existingActions.canListen) : displayRole === "model",
+          }
+        : {
+            canEdit: false,
+            canRedo: false,
+            canModify: false,
+            canShare: false,
+            canListen: displayRole === "model",
+          };
+
+      out.push({
+        ...baseExtra,
+        turnIndex: out.length,
+        logicalTurnIndex: t.turnIndex,
+        upstreamTurnIndex,
+        editableOnUpstream,
+        sourceSlotId: srcSlot,
+        sourceUpstreamCid: srcUpstream,
+        role: displayRole,
+        markdown: t.markdown || "",
+        turnActions,
+        ...(t.thinking && Object.keys(t.thinking).length > 0 ? { thinking: t.thinking } : {}),
+        ...(Array.isArray(t.attachmentsMeta) && t.attachmentsMeta.length > 0
+          ? { attachmentsMeta: t.attachmentsMeta }
+          : {}),
+      });
+    }
+    return out;
+  }
+
+  function resolveTurnUpstreamMapping(localConvId, displayTurnIndex) {
+    const idx = Math.trunc(Number(displayTurnIndex));
+    if (!Number.isInteger(idx) || idx < 0) return null;
+    const display = getDisplayTimelineWithMapping(localConvId);
+    if (!display.length || idx >= display.length) return null;
+    const item = display[idx];
+    return {
+      displayTurnIndex: idx,
+      logicalTurnIndex: item.logicalTurnIndex,
+      upstreamTurnIndex: item.upstreamTurnIndex,
+      editableOnUpstream: Boolean(item.editableOnUpstream),
+      role: item.role,
+      sourceSlotId: item.sourceSlotId,
+      sourceUpstreamCid: item.sourceUpstreamCid,
+    };
   }
 
   function syncRegenerateTimeline(
@@ -735,6 +839,7 @@ export function createConversationMigrationManager({
       const recentTurns = effectiveTurns.slice(splitAt).map((t) => ({
         role: t.role,
         markdown: recentPerTurnMaxBytes > 0 ? truncateUtf8(t.markdown, recentPerTurnMaxBytes) : t.markdown,
+        attachmentsMeta: Array.isArray(t.attachmentsMeta) ? t.attachmentsMeta : [],
       }));
       const earlySummary = earlyCapBytes > 0 ? summarizeEarlyTurnsSingleLayer(earlyTurns, earlyCapBytes) : "";
       const text = renderSlotMigrationContextPrompt({
@@ -809,6 +914,7 @@ export function createConversationMigrationManager({
     targetSlotId,
     targetSlotName = "",
     latestUserMessage = "",
+    latestAttachmentsMeta = [],
     inFlightBridgeResult = "",
     isTemporary = false,
     sendOnSlotFn,
@@ -996,6 +1102,7 @@ export function createConversationMigrationManager({
             appendCleanTurn(cleanLocal, {
               role: "user",
               markdown: latestUserMessage,
+              attachmentsMeta: Array.isArray(latestAttachmentsMeta) ? latestAttachmentsMeta : [],
               sourceSlotId: cand.slotId,
               sourceUpstreamCid: newUpstreamCid,
             });
@@ -1071,6 +1178,8 @@ export function createConversationMigrationManager({
     getRouteMeta,
     recordActiveBridgeHandshake,
     getCleanTimeline,
+    getDisplayTimelineWithMapping,
+    resolveTurnUpstreamMapping,
     appendCleanTurn,
     syncEditAndResendTimeline,
     syncRegenerateTimeline,

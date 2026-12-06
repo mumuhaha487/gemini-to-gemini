@@ -341,6 +341,104 @@ export function createAdminRouter({
     }
   } catch {}
 
+  // Group3-#13: Track residual slot disk cleanup tasks reliably so failed rmSync is NEVER silently swallowed!
+  try {
+    dbHandle.exec(`
+      CREATE TABLE IF NOT EXISTS slot_cleanup_tasks (
+        id TEXT PRIMARY KEY,
+        slot_id TEXT NOT NULL,
+        slot_name TEXT NOT NULL DEFAULT '',
+        target_dir TEXT NOT NULL,
+        cache_dir TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+  } catch {}
+
+  const resolveSafeSlotCleanupTarget = (rawProfileOrSlotDir) => {
+    const slotsRoot = path.resolve(resolveSlotsDir());
+    const rawStr = String(rawProfileOrSlotDir || "").trim();
+    if (!rawStr) {
+      return { ok: false, error: "待清理路径为空，已拒绝执行删除" };
+    }
+    const candidate =
+      path.basename(rawStr) === "profile" ? path.resolve(path.dirname(rawStr)) : path.resolve(rawStr);
+    const rel = path.relative(slotsRoot, candidate);
+    if (
+      !rel ||
+      rel === "." ||
+      rel.startsWith("..") ||
+      path.isAbsolute(rel)
+    ) {
+      return { ok: false, error: "待清理路径不在受管槽位目录范围内，已拒绝递归删除" };
+    }
+    try {
+      if (fs.existsSync(candidate)) {
+        const st = fs.lstatSync(candidate);
+        if (st.isSymbolicLink()) {
+          return { ok: false, error: "待清理路径为符号链接，已拒绝递归删除" };
+        }
+      }
+    } catch (err) {
+      return { ok: false, error: `检查待清理路径失败：${String(err?.message || err)}` };
+    }
+    return { ok: true, targetDir: candidate };
+  };
+
+  const listPendingSlotCleanups = () => {
+    try {
+      return dbHandle
+        .prepare("SELECT * FROM slot_cleanup_tasks WHERE status != 'completed' ORDER BY updated_at DESC")
+        .all()
+        .map((r) => ({
+          id: r.id,
+          slotId: r.slot_id,
+          slotName: r.slot_name,
+          targetDir: r.target_dir,
+          cacheDir: r.cache_dir,
+          status: r.status,
+          attempts: Number(r.attempts || 1),
+          lastError: r.last_error || "",
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        }));
+    } catch {
+      return [];
+    }
+  };
+
+  const attemptSlotDiskCleanup = (targetDir) => {
+    const validated = resolveSafeSlotCleanupTarget(targetDir);
+    if (!validated.ok) {
+      return { ok: false, unsafePath: true, error: validated.error, targetDir: "" };
+    }
+    try {
+      if (fs.existsSync(validated.targetDir)) {
+        fs.rmSync(validated.targetDir, { recursive: true, force: true });
+      }
+      if (fs.existsSync(validated.targetDir)) {
+        return {
+          ok: false,
+          unsafePath: false,
+          error: "目标目录清理后仍存在残留文件（可能仍被进程占用）",
+          targetDir: validated.targetDir,
+        };
+      }
+      return { ok: true, unsafePath: false, error: "", targetDir: validated.targetDir };
+    } catch (err) {
+      return {
+        ok: false,
+        unsafePath: false,
+        error: String(err?.code || err?.message || "磁盘目录清理失败").slice(0, 240),
+        targetDir: validated.targetDir,
+      };
+    }
+  };
+
   const buildRemoteNodeMap = () => {
     const map = new Map();
     if (clusterManager && typeof clusterManager.listNodes === "function") {
@@ -1032,9 +1130,65 @@ export function createAdminRouter({
   adminSubRouter.get("/slots", async (req, res) => {
     try {
       const slots = await buildMergedSlots();
-      res.json({ ok: true, slots });
+      const pendingCleanups = listPendingSlotCleanups();
+      res.json({ ok: true, slots, pendingCleanups });
     } catch (err) {
       sendError(res, err, 500, "UPSTREAM_BUSY", "获取槽位列表失败");
+    }
+  });
+
+  adminSubRouter.get("/slots/cleanups", (req, res) => {
+    try {
+      res.json({ ok: true, pendingCleanups: listPendingSlotCleanups() });
+    } catch (err) {
+      sendError(res, err, 500, "UPSTREAM_BUSY", "获取待清理槽位任务失败");
+    }
+  });
+
+  adminSubRouter.post("/slots/cleanups/:cleanupId/retry", (req, res) => {
+    try {
+      const cleanupId = String(req.params.cleanupId || "").trim();
+      const row = dbHandle.prepare("SELECT * FROM slot_cleanup_tasks WHERE id = ?").get(cleanupId);
+      if (!row) {
+        throw createRouteError(404, "NOT_FOUND", "清理任务不存在");
+      }
+      const attempt = attemptSlotDiskCleanup(row.target_dir);
+      if (attempt.unsafePath) {
+        throw createRouteError(400, "FORBIDDEN", attempt.error);
+      }
+      if (row.slot_id) {
+        cleanSlotCacheDir(resolvedCacheBaseDir, row.slot_id);
+      }
+      const nowIso = new Date().toISOString();
+      const nextAttempts = Number(row.attempts || 0) + 1;
+      if (attempt.ok) {
+        dbHandle
+          .prepare("UPDATE slot_cleanup_tasks SET status = 'completed', attempts = ?, last_error = '', updated_at = ? WHERE id = ?")
+          .run(nextAttempts, nowIso, cleanupId);
+        res.json({
+          ok: true,
+          id: cleanupId,
+          slotId: row.slot_id,
+          diskCleaned: true,
+          status: "completed",
+          attempts: nextAttempts,
+        });
+        return;
+      }
+      dbHandle
+        .prepare("UPDATE slot_cleanup_tasks SET status = 'pending', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?")
+        .run(nextAttempts, attempt.error, nowIso, cleanupId);
+      res.json({
+        ok: true,
+        id: cleanupId,
+        slotId: row.slot_id,
+        diskCleaned: false,
+        status: "pending",
+        attempts: nextAttempts,
+        cleanupError: attempt.error,
+      });
+    } catch (err) {
+      sendError(res, err, 400, "FORBIDDEN", "重试清理槽位目录失败");
     }
   });
 
@@ -1165,21 +1319,47 @@ export function createAdminRouter({
       await safeInvoke(() => reclaimProfileLockFn(existing.profile_dir));
       dbHandle.prepare("DELETE FROM gemini_slots WHERE id = ?").run(id);
 
-      try {
-        const parentDir = path.dirname(existing.profile_dir);
-        if (path.basename(existing.profile_dir) === "profile") {
-          fs.rmSync(parentDir, { recursive: true, force: true });
-        } else {
-          fs.rmSync(existing.profile_dir, { recursive: true, force: true });
-        }
-      } catch {}
-      cleanSlotCacheDir(resolvedCacheBaseDir, id);
+      const diskResult = attemptSlotDiskCleanup(existing.profile_dir);
+      const cacheCleaned = cleanSlotCacheDir(resolvedCacheBaseDir, id);
+
+      let cleanupTask = null;
+      if (!diskResult.ok) {
+        const taskId = `cleanup_${crypto.randomBytes(6).toString("hex")}`;
+        const nowIso = new Date().toISOString();
+        const storedTarget = diskResult.targetDir || String(existing.profile_dir || "");
+        dbHandle
+          .prepare(
+            `INSERT INTO slot_cleanup_tasks(id, slot_id, slot_name, target_dir, cache_dir, status, attempts, last_error, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?)`
+          )
+          .run(taskId, id, String(existing.name || ""), storedTarget, resolvedCacheBaseDir, diskResult.error, nowIso, nowIso);
+        cleanupTask = {
+          id: taskId,
+          slotId: id,
+          slotName: String(existing.name || ""),
+          targetDir: storedTarget,
+          status: "pending",
+          attempts: 1,
+          lastError: diskResult.error,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+      }
 
       if (typeof slotPool?.reloadSlots === "function") {
         await safeInvoke(() => slotPool.reloadSlots());
       }
 
-      res.json({ ok: true, id, deleted: true });
+      res.json({
+        ok: true,
+        id,
+        deleted: true,
+        dbRemoved: true,
+        diskCleaned: Boolean(diskResult.ok),
+        cacheCleaned: Boolean(cacheCleaned),
+        cleanupError: diskResult.ok ? "" : diskResult.error,
+        cleanupTask,
+      });
     } catch (err) {
       sendError(res, err, 400, "FORBIDDEN", "删除槽位失败");
     }

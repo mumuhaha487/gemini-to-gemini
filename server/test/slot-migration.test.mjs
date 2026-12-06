@@ -530,3 +530,118 @@ test("Group1-#3: migration NEVER silently truncates 22,816-byte Chinese latestUs
   assert.equal(mgr.getLogicalConversation("huge_msg_1").activeSlotId, "slot_b", "slot must NOT flip on rejected migration");
   assert.equal(mgr.getCleanTimeline("huge_msg_1").length, turnsCountBefore, "must NOT commit fake user turn when rejected");
 });
+
+test("Group3-#10a: recent PDF attachment metadata (no content) is preserved before & after migration with cross-slot non-readable notice", async () => {
+  const db = createTestDbWithSlots();
+  const mgr = createConversationMigrationManager({ dbHandle: db });
+  mgr.ensureLogicalConversation({
+    localConvId: "att_recent_1",
+    ownerUserId: "u1",
+    activeSlotId: "slot_a",
+    upstreamConvId: "up_att_a",
+  });
+  mgr.appendCleanTurn("att_recent_1", {
+    role: "user",
+    markdown: "请帮我分析这份财报 PDF",
+    attachmentsMeta: [{ name: "Q4-report.pdf", mimeType: "application/pdf", size: 102400, kind: "document" }],
+    sourceSlotId: "slot_a",
+    sourceUpstreamCid: "up_att_a",
+  });
+  mgr.appendCleanTurn("att_recent_1", {
+    role: "assistant",
+    markdown: "已阅读 Q4-report.pdf，营收增长 20%。",
+    sourceSlotId: "slot_a",
+    sourceUpstreamCid: "up_att_a",
+  });
+
+  // Only 2 turns exist -> BOTH are in recentTurns (NOT earlySummary!)
+  const packed = mgr.packFlatMigrationContext("att_recent_1", "请结合刚才的财报继续总结风险点");
+  assert.ok(
+    packed.text.includes("Q4-report.pdf"),
+    "recent turn PDF filename MUST appear in packed migration context!"
+  );
+  assert.ok(
+    packed.text.includes("跨槽位不可直接读取"),
+    "packed migration context MUST include cross-slot non-readable attachment explanation"
+  );
+});
+
+test("Group3-#10b: cross-slot & bridge_result turn mapping disables old-slot edits and maps post-migration edits to exact upstream index", async () => {
+  const db = createTestDbWithSlots();
+  const mgr = createConversationMigrationManager({ dbHandle: db });
+  // 2 turns (Q1/A1, Q2/A2) on slot_a
+  mgr.ensureLogicalConversation({
+    localConvId: "map_conv_1",
+    ownerUserId: "u1",
+    activeSlotId: "slot_a",
+    upstreamConvId: "up_slot_a",
+  });
+  mgr.appendCleanTurn("map_conv_1", { role: "user", markdown: "Old Q1", sourceSlotId: "slot_a", sourceUpstreamCid: "up_slot_a" });
+  mgr.appendCleanTurn("map_conv_1", { role: "assistant", markdown: "Old A1", sourceSlotId: "slot_a", sourceUpstreamCid: "up_slot_a" });
+  mgr.appendCleanTurn("map_conv_1", { role: "user", markdown: "Old Q2", sourceSlotId: "slot_a", sourceUpstreamCid: "up_slot_a" });
+  mgr.appendCleanTurn("map_conv_1", { role: "assistant", markdown: "Old A2", sourceSlotId: "slot_a", sourceUpstreamCid: "up_slot_a" });
+
+  // Migrate to slot_b (first post-migration pair: Q3/A3 -> upstream indices 0 and 1 on up_slot_b)
+  await mgr.executeLazyMigrationOrSend({
+    localConvId: "map_conv_1",
+    ownerUserId: "u1",
+    targetSlotId: "slot_b",
+    latestUserMessage: "New Q3 on slot_b",
+    sendOnSlotFn: async () => ({ upstreamConvId: "up_slot_b", assistantMarkdown: "New A3 initial" }),
+  });
+
+  // Interleaved hidden bridge_result + follow-up assistant reply on slot_b (upstream indices 2 and 3 on up_slot_b!)
+  mgr.appendCleanTurn("map_conv_1", {
+    role: "bridge_result",
+    markdown: "[LOCAL_BRIDGE_RESULT] ok",
+    sourceSlotId: "slot_b",
+    sourceUpstreamCid: "up_slot_b",
+  });
+  mgr.appendCleanTurn("map_conv_1", {
+    role: "assistant",
+    markdown: "New A3 after bridge",
+    sourceSlotId: "slot_b",
+    sourceUpstreamCid: "up_slot_b",
+  });
+  // Second post-migration user turn Q4 + A4 (display indices 7 & 8, but upstream indices 4 & 5 on up_slot_b!)
+  mgr.appendCleanTurn("map_conv_1", { role: "user", markdown: "New Q4", sourceSlotId: "slot_b", sourceUpstreamCid: "up_slot_b" });
+  mgr.appendCleanTurn("map_conv_1", { role: "assistant", markdown: "New A4", sourceSlotId: "slot_b", sourceUpstreamCid: "up_slot_b" });
+
+  assert.equal(typeof mgr.getDisplayTimelineWithMapping, "function", "must expose getDisplayTimelineWithMapping");
+  assert.equal(typeof mgr.resolveTurnUpstreamMapping, "function", "must expose resolveTurnUpstreamMapping");
+
+  const display = mgr.getDisplayTimelineWithMapping("map_conv_1");
+  // Display turns exclude bridge_result: [Old Q1(0), Old A1(1), Old Q2(2), Old A2(3), New Q3(4), New A3 initial(5), New A3 after bridge(6), New Q4(7), New A4(8)]
+  assert.equal(display.length, 9);
+
+  // Old-slot turns (0..3) MUST be explicitly non-editable & non-regeneratable!
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(display[i].editableOnUpstream, false, `old slot turn ${i} must NOT be editable on new slot`);
+    assert.equal(display[i].turnActions.canEdit, false);
+    assert.equal(display[i].turnActions.canRedo, false);
+    assert.equal(display[i].turnActions.canModify, false);
+  }
+
+  // Post-migration turns map to exact upstream indices accounting for bridge_result!
+  const mapQ3 = mgr.resolveTurnUpstreamMapping("map_conv_1", 4);
+  assert.equal(mapQ3.editableOnUpstream, true);
+  assert.equal(mapQ3.upstreamTurnIndex, 0, "New Q3 is upstream index 0 on slot_b");
+
+  const mapQ4 = mgr.resolveTurnUpstreamMapping("map_conv_1", 7);
+  assert.equal(mapQ4.editableOnUpstream, true);
+  assert.equal(mapQ4.upstreamTurnIndex, 4, "New Q4 must skip slot_a turns AND count bridge_result -> upstream index 4");
+
+  // Editing New Q4 (display index 7) updates ONLY New Q4/A4 cleanly, NEVER corrupting Old Q1..A3!
+  mgr.syncEditAndResendTimeline("map_conv_1", 7, {
+    newUserMarkdown: "New Q4 edited",
+    newAssistantMarkdown: "New A4 edited",
+    sourceSlotId: "slot_b",
+    sourceUpstreamCid: "up_slot_b",
+  });
+  const afterEdit = mgr.getDisplayTimelineWithMapping("map_conv_1");
+  assert.equal(afterEdit[0].markdown, "Old Q1");
+  assert.equal(afterEdit[4].markdown, "New Q3 on slot_b");
+  assert.equal(afterEdit[6].markdown, "New A3 after bridge");
+  assert.equal(afterEdit[7].markdown, "New Q4 edited");
+  assert.equal(afterEdit[8].markdown, "New A4 edited");
+});

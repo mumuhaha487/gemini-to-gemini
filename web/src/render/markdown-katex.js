@@ -22,6 +22,7 @@ import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/common";
 import { UI_COPY } from "../core/ui-copy.js";
 import { overlayManager } from "../core/overlay-manager.js";
+import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 import { Icons } from "../icons.js";
 
 export const RENDER_EXTENDED_COPY = Object.freeze({
@@ -2055,22 +2056,28 @@ function encodeUtf8ToBase64(text) {
   return "";
 }
 
-function defaultTriggerCsvDownload(
+async function defaultTriggerCsvDownload(
   csvContent,
   filename,
   { doc = globalThis.document ?? null, win = globalThis.window ?? null } = {},
 ) {
   const androidBridge = win?.__geminiAndroidDownload ?? globalThis.window?.__geminiAndroidDownload ?? null;
-  if (androidBridge && typeof androidBridge.saveBase64File === "function") {
+  if (
+    androidBridge &&
+    (typeof androidBridge.saveBase64FileAsync === "function" ||
+      typeof androidBridge.saveBase64File === "function")
+  ) {
     const b64 = encodeUtf8ToBase64(csvContent);
-    if (b64) {
-      try {
-        androidBridge.saveBase64File(String(filename || "table.csv"), "text/csv;charset=utf-8", b64);
-        return true;
-      } catch {
-        // 降级到标准浏览器下载
-      }
+    if (!b64) {
+      throw new Error("导出内容为空");
     }
+    // Group3-#12: STRICTLY await real disk write completion from Android before returning success!
+    return await saveBase64ViaAndroidBridge(androidBridge, {
+      filename: String(filename || "table.csv"),
+      mimeType: "text/csv;charset=utf-8",
+      base64: b64,
+      win: win ?? globalThis.window ?? null,
+    });
   }
   const urlApi = win?.URL ?? globalThis.URL ?? null;
   const BlobCtor = win?.Blob ?? globalThis.Blob ?? null;
@@ -2265,10 +2272,14 @@ export function bindMarkdownInteractions(
       const csv = serializeTableToCsv(headers, rows, { includeBom: true });
       const filename = `gemini-table-${tableIdx}.csv`;
       try {
-        downloadFn(csv, filename);
+        const res = await downloadFn(csv, filename);
+        if (res === false || (res && typeof res === "object" && res.ok === false)) {
+          throw new Error(res?.error || UI_COPY.feedback.actionRollback);
+        }
         overlays?.toast?.(RENDER_EXTENDED_COPY.csvExported, { type: "success" });
-      } catch {
-        overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      } catch (err) {
+        const msg = String(err?.message || "").trim();
+        overlays?.toast?.(msg || UI_COPY.feedback.actionRollback, { type: "error" });
       }
       return;
     }

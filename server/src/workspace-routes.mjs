@@ -1006,8 +1006,31 @@ export function createWorkspaceRouter({
   const isPendingLazyMigration = (ctx) =>
     Boolean(ctx?.logicalConv?.activeSlotId && ctx.logicalConv.activeSlotId !== ctx.slotId);
 
+  const buildTurnAttachmentsMeta = (uploads = [], stagedFiles = []) => {
+    const out = [];
+    const seen = new Set();
+    const addMeta = (item) => {
+      if (!item || typeof item !== "object") return;
+      const name = String(item.name || item.filename || item.originalName || "").trim();
+      if (!name) return;
+      const mimeType = String(item.mimeType || item.mime || item.type || "application/octet-stream").trim();
+      const size = Number.isFinite(Number(item.size)) ? Math.max(0, Math.floor(Number(item.size))) : 0;
+      const kind = String(item.kind || (mimeType.startsWith("image/") ? "image" : "file")).trim();
+      const key = `${name}|${mimeType}|${size}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ name: name.slice(0, 240), mimeType: mimeType.slice(0, 120), size, kind: kind.slice(0, 32) });
+    };
+    if (Array.isArray(uploads)) uploads.forEach(addMeta);
+    if (Array.isArray(stagedFiles)) stagedFiles.forEach(addMeta);
+    return out;
+  };
+
   const formatCleanTimelineTurns = (cid) => {
     if (!migrationManager) return [];
+    if (typeof migrationManager.getDisplayTimelineWithMapping === "function") {
+      return migrationManager.getDisplayTimelineWithMapping(cid);
+    }
     const rawTurns = migrationManager.getCleanTimeline(cid);
     const out = [];
     for (const t of rawTurns) {
@@ -1024,6 +1047,24 @@ export function createWorkspaceRouter({
       });
     }
     return out;
+  };
+
+  const resolveMappedUpstreamTurnIndex = (ctx, displayTurnIndex) => {
+    if (!migrationManager || !ctx?.cid || typeof migrationManager.resolveTurnUpstreamMapping !== "function") {
+      return { upstreamTurnIndex: displayTurnIndex, mapping: null };
+    }
+    const mapping = migrationManager.resolveTurnUpstreamMapping(ctx.cid, displayTurnIndex);
+    if (!mapping) {
+      return { upstreamTurnIndex: displayTurnIndex, mapping: null };
+    }
+    if (!mapping.editableOnUpstream || mapping.upstreamTurnIndex === null) {
+      throw createSlotError(
+        409,
+        "UPSTREAM_BUSY",
+        "该轮次属于跨槽位迁移前的历史记录，在当前上游槽位不可编辑或重新生成"
+      );
+    }
+    return { upstreamTurnIndex: mapping.upstreamTurnIndex, mapping };
   };
 
   function syncUserSlotBindingMiddleware(req, res, next) {
@@ -2152,11 +2193,13 @@ export function createWorkspaceRouter({
           } catch {}
         }
 
+        const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles);
         const migOutcome = await migrationManager.executeLazyMigrationOrSend({
           localConvId: resolvedLocalCid,
           ownerUserId: ctx.userId,
           targetSlotId: ctx.slotId,
           latestUserMessage: body.prompt,
+          latestAttachmentsMeta: turnAttachmentsMeta,
           isTemporary: false,
           fallbackSlots,
           sendOnSlotFn: async ({ slotId: sendSlotId, upstreamConvId: sendUpstreamCid, prompt: sendPrompt }) => {
@@ -2252,9 +2295,11 @@ export function createWorkspaceRouter({
                 mode: body.mode || "chat",
                 model: body.model || "",
               });
+              const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles);
               migrationManager.appendCleanTurn(resolvedLocalCid, {
                 role: "user",
                 markdown: String(body.prompt || ""),
+                attachmentsMeta: turnAttachmentsMeta,
                 sourceSlotId: ctx.slotId,
                 sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
               });
@@ -2574,6 +2619,7 @@ export function createWorkspaceRouter({
     const body = req.body && typeof req.body === "object" ? req.body : {};
     let ctx;
     let turnIndex;
+    let upstreamTurnIndex;
     try {
       ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       turnIndex = parseTurnIndexParam(req.params.turnIndex);
@@ -2584,6 +2630,7 @@ export function createWorkspaceRouter({
           "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再编辑历史轮次"
         );
       }
+      ({ upstreamTurnIndex } = resolveMappedUpstreamTurnIndex(ctx, turnIndex));
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -2619,7 +2666,7 @@ export function createWorkspaceRouter({
           userId: ctx.userId,
           cid: upstreamCid,
           requestId,
-          turnIndex,
+          turnIndex: upstreamTurnIndex,
           prompt: body.prompt,
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
@@ -2653,6 +2700,7 @@ export function createWorkspaceRouter({
     const body = req.body && typeof req.body === "object" ? req.body : {};
     let ctx;
     let turnIndex;
+    let upstreamTurnIndex;
     try {
       ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       turnIndex = parseTurnIndexParam(req.params.turnIndex);
@@ -2663,6 +2711,7 @@ export function createWorkspaceRouter({
           "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再重新生成回复"
         );
       }
+      ({ upstreamTurnIndex } = resolveMappedUpstreamTurnIndex(ctx, turnIndex));
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -2698,7 +2747,7 @@ export function createWorkspaceRouter({
           userId: ctx.userId,
           cid: upstreamCid,
           requestId,
-          turnIndex,
+          turnIndex: upstreamTurnIndex,
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -2731,11 +2780,12 @@ export function createWorkspaceRouter({
       const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       const upstreamCid = resolveUpstreamCid(ctx);
       const turnIndex = parseTurnIndexParam(req.params.turnIndex);
+      const { upstreamTurnIndex } = resolveMappedUpstreamTurnIndex(ctx, turnIndex);
       const draftIndex = Number(req.body?.draftIndex ?? 0);
       const result = await chatApi.switchDraft(ctx.runtime, {
         userId: ctx.userId,
         cid: upstreamCid,
-        turnIndex,
+        turnIndex: upstreamTurnIndex,
         draftIndex,
         signal: tracker.signal,
       });
@@ -2755,6 +2805,7 @@ export function createWorkspaceRouter({
     const body = req.body && typeof req.body === "object" ? req.body : {};
     let ctx;
     let turnIndex;
+    let upstreamTurnIndex;
     let validStyle;
     try {
       ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
@@ -2767,6 +2818,7 @@ export function createWorkspaceRouter({
           "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再调整回复风格"
         );
       }
+      ({ upstreamTurnIndex } = resolveMappedUpstreamTurnIndex(ctx, turnIndex));
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -2802,7 +2854,7 @@ export function createWorkspaceRouter({
           userId: ctx.userId,
           cid: upstreamCid,
           requestId,
-          turnIndex,
+          turnIndex: upstreamTurnIndex,
           style: validStyle,
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,

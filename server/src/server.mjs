@@ -473,13 +473,21 @@ export function createServerRuntime({
     } else if (Date.now() - lastProxyCheckAt >= HEALTH_PROBE_TTL_MS) {
       void refreshProxyHealth({ force: false });
     }
+    const localTextCacheEnabled = Boolean(slotPoolInstance?.localTextCache?.enabled);
     res.json({
       ok: true,
       service: "gemini-native-relay-platform",
       nodeType: resolvedNodeType,
       isSlave: resolvedNodeType === "slave",
       isMaster: resolvedNodeType === "master",
-      storagePolicy: "zero-business-data-on-disk",
+      storagePolicy: "media-zero-disk-streaming-with-migration-history",
+      storageDetails: {
+        mediaRelay: "zero-disk-streaming",
+        localTextCacheEnabled,
+        migrationHistoryStorage: "sqlite-logical-turns",
+        temporaryChatsPersisted: false,
+        deletedConversationPurgesHistory: true,
+      },
       proxy: maskProxyUrl(resolveDefaultProxy()),
       relayMode: RELAY_MODE_LOCAL_10808,
       proxyReachable: Boolean(proxyReachable),
