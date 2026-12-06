@@ -287,17 +287,18 @@ jobs:
             "SHA256SUMS.txt"
           )
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             echo "Updating existing release $TAG..."
             # Remove superseded legacy Gemini-Desktop-* assets if present
-            OLD_ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name' | grep '^Gemini-Desktop-' || true)
+            OLD_ASSETS=$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' | grep '^Gemini-Desktop-' || true)
             for old in $OLD_ASSETS; do
               echo "Removing legacy asset: $old"
-              gh release delete-asset "$TAG" "$old" --yes || true
+              gh release delete-asset "$TAG" "$old" -R "$REPO" --yes || true
             done
-            gh release edit "$TAG" --title "GTG Clients $TAG" --notes-file release-notes.md
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" -R "$REPO" --title "GTG Clients $TAG" --notes-file release-notes.md
+            gh release upload "$TAG" "${ASSETS[@]}" -R "$REPO" --clobber
           else
             echo "Creating new release $TAG..."
-            gh release create "$TAG" "${ASSETS[@]}" --title "GTG Clients $TAG" --notes-file release-notes.md --target "${{ github.sha }}"
+            gh release create "$TAG" "${ASSETS[@]}" -R "$REPO" --title "GTG Clients $TAG" --notes-file release-notes.md --target "${{ github.sha }}"
           fi
