@@ -293,7 +293,7 @@ test("Sidebar Settings menu hides Local Bridge entry on Web browsers and shows i
       addEventListener() {},
       removeEventListener() {},
       ...(hasDesktopBridge
-        ? { __GEMINI_DESKTOP_BRIDGE__: { version: "1.5.1", autoBind() {}, openSettings() {} } }
+        ? { __GEMINI_DESKTOP_BRIDGE__: { version: "1.5.2", autoBind() {}, openSettings() {} } }
         : {}),
     };
     const store = createAppStore();

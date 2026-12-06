@@ -4,7 +4,7 @@
 #   2. Portable Archive:       Gemini-Desktop-<ver>-x64-portable.zip
 param(
   [string]$OutDir = "",
-  [string]$Version = "1.5.1",
+  [string]$Version = "1.5.2",
   [switch]$SkipTests
 )
 

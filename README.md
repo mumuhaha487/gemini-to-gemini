@@ -589,8 +589,8 @@ The [`desktop/`](./desktop) directory provides a native **Tauri 2 (Rust + Micros
 
 | Format | Artifact Name | Highlights |
 | :--- | :--- | :--- |
-| **Windows Installer** | `Gemini-Desktop-1.5.1-x64-setup.exe` | Bilingual (Simplified Chinese / English) NSIS wizard installing per-user into `%LOCALAPPDATA%\GeminiDesktop` (zero UAC friction), with Start Menu & Desktop shortcuts, clean Windows Uninstaller, and safe upgrade termination. |
-| **Portable Archive** | `Gemini-Desktop-1.5.1-x64-portable.zip` | Extract anywhere and double-click `gemini-desktop.exe` directly—no installation required. |
+| **Windows Installer** | `Gemini-Desktop-1.5.2-x64-setup.exe` | Bilingual (Simplified Chinese / English) NSIS wizard installing per-user into `%LOCALAPPDATA%\GeminiDesktop` (zero UAC friction), with Start Menu & Desktop shortcuts, clean Windows Uninstaller, and safe path-scoped upgrade termination. |
+| **Portable Archive** | `Gemini-Desktop-1.5.2-x64-portable.zip` | Extract anywhere and double-click `gemini-desktop.exe` directly—no installation required. |
 
 **Key Desktop Capabilities**:
 - **Origin-Scoped Server & Credential Isolation**: Enter any self-hosted domain or LAN IP (`https://gemini.example.com`, `192.168.x.x:18848`) on first launch and switch servers anytime. Host credentials (`host_id`, DPAPI-encrypted `HOST_SECRET`, `host_secret_salt`) are bound strictly to `bound_server_origin`—switching servers automatically clears old credentials unless new ones are supplied. Config writes use write-first Win32 `MoveFileExW` atomic replacement (runtime state only updates after disk persistence succeeds), with separate local-save and remote-sync status reporting.

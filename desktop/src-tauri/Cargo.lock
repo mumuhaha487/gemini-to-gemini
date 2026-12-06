@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "gemini-desktop"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",

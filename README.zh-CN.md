@@ -676,8 +676,8 @@ sudo systemctl restart gemini-platform.service
 
 | 发行形态 | 文件名 | 特点说明 |
 | :--- | :--- | :--- |
-| **Windows 安装包版** | `Gemini-Desktop-1.5.1-x64-setup.exe` | 中英文向导式 NSIS 安装器，默认安装到当前用户目录 `%LOCALAPPDATA%\GeminiDesktop`（无需管理员 UAC 弹窗），自动创建桌面与开始菜单快捷方式及系统卸载入口，覆盖升级时自动安全关闭旧进程。 |
-| **免安装压缩包版** | `Gemini-Desktop-1.5.1-x64-portable.zip` | 解压到任意目录后直接双击 `gemini-desktop.exe` 即可运行，绿色便携。 |
+| **Windows 安装包版** | `Gemini-Desktop-1.5.2-x64-setup.exe` | 中英文向导式 NSIS 安装器，默认安装到当前用户目录 `%LOCALAPPDATA%\GeminiDesktop`（无需管理员 UAC 弹窗），自动创建桌面与开始菜单快捷方式及系统卸载入口，覆盖升级/卸载仅按目标安装路径安全退出对应实例（绝不误杀其他便携版）。 |
+| **免安装压缩包版** | `Gemini-Desktop-1.5.2-x64-portable.zip` | 解压到任意目录后直接双击 `gemini-desktop.exe` 即可运行，绿色便携。 |
 
 **核心特性**：
 - **按服务器来源隔离凭据与写盘先行事务提交**：支持随时切换自托管公网域名或内网 IP；主机根密钥（`HOST_SECRET`）经 Windows DPAPI 加密并与 `bound_server_origin` 强绑定，切换服务器时自动清空旧服务器凭据（绝不跨源串用）；采用 Win32 `MoveFileExW` 先原子写盘再提交运行态，并在界面中独立展示「本地保存结果」与「远端同步结果」。

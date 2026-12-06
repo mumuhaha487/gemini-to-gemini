@@ -1,11 +1,11 @@
 ; Gemini Desktop Windows NSIS Installer Script (Unicode, Per-User, Zero-UAC)
-; Build with: makensis /DAPP_VERSION="1.5.1" /DEXE_PATH="..." /DICON_PATH="..." /DOUT_FILE="..." installer.nsi
+; Build with: makensis /DAPP_VERSION="1.5.2" /DEXE_PATH="..." /DICON_PATH="..." /DOUT_FILE="..." installer.nsi
 
 Unicode True
 SetCompressor /SOLID lzma
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.5.1"
+  !define APP_VERSION "1.5.2"
 !endif
 !ifndef APP_NAME
   !define APP_NAME "Gemini Desktop"
