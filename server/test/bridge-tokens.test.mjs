@@ -496,6 +496,76 @@ test("hardening: canonicalizeArgs Rust parity, tokenless any_caller dispatch blo
     const disabledCheck = store.verifyAccessToken(validTok.plaintextToken, { callerUserId: "u_other" });
     assert.equal(disabledCheck.ok, false);
     assert.equal(disabledCheck.reason, "owner_disabled");
+
+    // Re-enable owner and test per-token custom workspaceDir scoping!
+    db.prepare("UPDATE users SET enabled = 1 WHERE id = ?").run("u_owner");
+    const scopedTokRes = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/tokens`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tokenType: "tmp",
+        label: "scoped-ws-tok",
+        ttlHours: 2,
+        workspaceDir: '"D:\\project\\gemini\\workspace"',
+      }),
+    });
+    assert.equal(scopedTokRes.status, 201);
+    const scopedTokData = await scopedTokRes.json();
+    assert.equal(scopedTokData.token.workspaceDir, "D:\\project\\gemini\\workspace");
+    assert.equal(scopedTokData.effectiveWorkspaceDir, "D:\\project\\gemini\\workspace");
+    assert.ok(scopedTokData.initPrompt.includes("D:\\project\\gemini\\workspace"));
+    assert.ok(scopedTokData.initPrompt.includes("set_workspace"));
+    const verifiedScoped = store.verifyAccessToken(scopedTokData.plaintextToken, { callerUserId: "u_owner" });
+    assert.equal(verifiedScoped.ok, true);
+    assert.equal(verifiedScoped.effectiveWorkspaceDir, "D:\\project\\gemini\\workspace");
+
+    // CDN-safe POST /api/bridge/poll receives commands immediately & returns X-Accel-Buffering: no
+    const postPollPromise = fetch(`${srv.baseUrl}/api/bridge/poll`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bridge-Host-Id": bound.host.hostId,
+        "X-Bridge-Host-Secret": bound.hostSecret,
+      },
+      body: JSON.stringify({
+        hold_ms: 4000,
+        max: 4,
+        device_name: "WIN-POST-POLL",
+        workspace_dir: "D:\\project\\gemini\\workspace",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const dispatchP = gateway.dispatchCall({
+      hostId: bound.host.hostId,
+      tokenId: scopedTokData.token.tokenId,
+      callerUserId: "u_owner",
+      callId: "post_poll_1",
+      action: "ping",
+      args: {},
+      permissionMode: "workspace_standard",
+      workspaceDir: "D:\\project\\gemini\\workspace",
+      workspaceRoot: "D:\\project\\gemini\\workspace",
+      timeoutMs: 4000,
+    });
+    const postPollRes = await postPollPromise;
+    assert.equal(postPollRes.status, 200);
+    assert.equal(postPollRes.headers.get("x-accel-buffering"), "no");
+    const postPollBody = await postPollRes.json();
+    assert.equal(postPollBody.ok, true);
+    assert.equal(postPollBody.calls.length, 1);
+    assert.equal(postPollBody.calls[0].call_id, "post_poll_1");
+    assert.equal(postPollBody.calls[0].workspace_dir, "D:\\project\\gemini\\workspace");
+    assert.equal(postPollBody.calls[0].workspace_root, "D:\\project\\gemini\\workspace");
+    gateway.submitHostResult(bound.host.hostId, {
+      dispatch_id: postPollBody.calls[0].dispatch_id,
+      call_id: "post_poll_1",
+      status: "ok",
+      exit_code: 0,
+      output: "post-poll-ok",
+    });
+    const dispatched = await dispatchP;
+    assert.equal(dispatched.status, "ok");
+    assert.equal(dispatched.output, "post-poll-ok");
   } finally {
     await srv.close();
     gateway.dispose();

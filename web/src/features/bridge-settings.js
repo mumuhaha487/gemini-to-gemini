@@ -323,7 +323,9 @@ export function createBridgeSettingsView({
   let detailErrorByHost = new Map();
   let draftWorkspaceByHost = new Map();
   let draftTmpLabel = "";
+  let draftTmpWorkspace = "";
   let draftPermLabel = "";
+  let draftPermWorkspace = "";
   let selectedTempHours = 2;
   let activeSubTab = "tokens"; // tokens | audit
   let pingResultText = "";
@@ -687,6 +689,7 @@ export function createBridgeSettingsView({
       const res = await api.generateBridgeQuickPrompt(host.hostId, {
         ttlHours: safeHours,
         ttlMs: Math.round(safeHours * 3600 * 1000),
+        ...(draftTmpWorkspace.trim() ? { workspaceDir: draftTmpWorkspace.trim() } : {}),
       });
       const ok = await copyTextSafe(res?.initPrompt || "", win, doc);
       await loadHostDetails(host.hostId);
@@ -711,25 +714,33 @@ export function createBridgeSettingsView({
     }
   }
 
-  async function handleCreateToken(host, { tokenType, label, ttlHours }) {
+  async function handleCreateToken(host, { tokenType, label, ttlHours, workspaceDir = "" }) {
     const busyKey = tokenType === "perm" ? "createPerm" : "createTmp";
     if (busyActions.has(busyKey)) return;
     busyActions.add(busyKey);
     render();
     try {
+      const cleanWs = String(workspaceDir || "").trim();
       const body =
         tokenType === "perm"
-          ? { tokenType: "perm", label: label || "永久访问令牌" }
+          ? {
+              tokenType: "perm",
+              label: label || "永久访问令牌",
+              ...(cleanWs ? { workspaceDir: cleanWs } : {}),
+            }
           : {
               tokenType: "tmp",
               label: label || `${ttlHours}小时临时令牌`,
               ttlMs: Math.round(Number(ttlHours || 2) * 3600 * 1000),
+              ...(cleanWs ? { workspaceDir: cleanWs } : {}),
             };
       const res = await api.createBridgeToken(host.hostId, body);
       if (tokenType === "perm") {
         draftPermLabel = "";
+        draftPermWorkspace = "";
       } else {
         draftTmpLabel = "";
+        draftTmpWorkspace = "";
       }
       await loadHostDetails(host.hostId);
       showOneTimeTokenModal({
@@ -1282,6 +1293,18 @@ export function createBridgeSettingsView({
             selectedTempHours = parsed;
           }
         });
+        const tmpWsInput = doc.createElement("input");
+        tmpWsInput.type = "text";
+        tmpWsInput.className = "gem-bridge-input";
+        tmpWsInput.setAttribute("data-tmp-workspace-input", "true");
+        tmpWsInput.placeholder = activeHost.workspaceDir
+          ? `限定工作目录（可选，留空继承：${activeHost.workspaceDir}）`
+          : "限定工作目录（可选，如：D:\\project\\gemini\\workspace）";
+        tmpWsInput.value = draftTmpWorkspace;
+        tmpWsInput.addEventListener("input", () => {
+          draftTmpWorkspace = tmpWsInput.value;
+        });
+
         const createTmpBtn = doc.createElement("button");
         createTmpBtn.type = "button";
         createTmpBtn.className = "gem-bridge-btn gem-bridge-btn--outline";
@@ -1299,12 +1322,14 @@ export function createBridgeSettingsView({
             tokenType: "tmp",
             label: tmpLabelInput.value.trim(),
             ttlHours: hrs,
+            workspaceDir: tmpWsInput.value.trim(),
           });
         });
         tmpControls.appendChild(tmpLabelInput);
         tmpControls.appendChild(customHoursInput);
         tmpControls.appendChild(createTmpBtn);
         tmpBox.appendChild(tmpControls);
+        tmpBox.appendChild(tmpWsInput);
 
         // Creator B: Permanent Token (one-time plaintext modal)
         const permBox = doc.createElement("div");
@@ -1325,6 +1350,17 @@ export function createBridgeSettingsView({
         permLabelInput.addEventListener("input", () => {
           draftPermLabel = permLabelInput.value;
         });
+        const permWsInput = doc.createElement("input");
+        permWsInput.type = "text";
+        permWsInput.className = "gem-bridge-input";
+        permWsInput.setAttribute("data-perm-workspace-input", "true");
+        permWsInput.placeholder = activeHost.workspaceDir
+          ? `限定工作目录（可选，留空继承：${activeHost.workspaceDir}）`
+          : "限定工作目录（可选，如：D:\\project\\gemini\\workspace）";
+        permWsInput.value = draftPermWorkspace;
+        permWsInput.addEventListener("input", () => {
+          draftPermWorkspace = permWsInput.value;
+        });
         const createPermBtn = doc.createElement("button");
         createPermBtn.type = "button";
         createPermBtn.className = "gem-bridge-btn gem-bridge-btn--primary";
@@ -1335,11 +1371,13 @@ export function createBridgeSettingsView({
           void handleCreateToken(activeHost, {
             tokenType: "perm",
             label: permLabelInput.value.trim(),
+            workspaceDir: permWsInput.value.trim(),
           });
         });
         permControls.appendChild(permLabelInput);
         permControls.appendChild(createPermBtn);
         permBox.appendChild(permControls);
+        permBox.appendChild(permWsInput);
 
         createGrid.appendChild(tmpBox);
         createGrid.appendChild(permBox);
@@ -1381,7 +1419,8 @@ export function createBridgeSettingsView({
             line2.className = "gem-bridge-token-line2";
             const statusTxt = tok.revoked ? "已吊销" : tok.expired ? "已过期" : "有效";
             const expTxt = tok.tokenType === "perm" ? "永不过期（可随时吊销）" : `过期：${formatTs(tok.expiresAt)}`;
-            line2.textContent = `状态：${statusTxt} · ${expTxt} · 最近使用：${formatTs(tok.lastUsedAt)}`;
+            const wsTxt = tok.workspaceDir ? ` · 限定目录：${tok.workspaceDir}` : "";
+            line2.textContent = `状态：${statusTxt} · ${expTxt}${wsTxt} · 最近使用：${formatTs(tok.lastUsedAt)}`;
 
             info.appendChild(line1);
             info.appendChild(line2);

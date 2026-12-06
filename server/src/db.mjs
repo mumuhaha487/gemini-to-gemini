@@ -324,6 +324,13 @@ export function ensureBridgeAndMigrationSchema(targetDb) {
       targetDb.exec("ALTER TABLE user_conversations ADD COLUMN local_conv_id TEXT NOT NULL DEFAULT '';");
     }
   } catch {}
+
+  try {
+    const btCols = new Set(targetDb.prepare("PRAGMA table_info(bridge_tokens)").all().map((c) => c.name));
+    if (btCols.size > 0 && !btCols.has("workspace_dir")) {
+      targetDb.exec("ALTER TABLE bridge_tokens ADD COLUMN workspace_dir TEXT NOT NULL DEFAULT '';");
+    }
+  } catch {}
 }
 
 ensureBridgeAndMigrationSchema(db);

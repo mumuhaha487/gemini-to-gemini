@@ -191,14 +191,41 @@ export function extractLocalBridgeCallFromAssistantText(
     return { matched: false };
   }
 
-  // Rule 2: Closed tag match (works whether bare or wrapped inside ```...``` fences)
+  // Rule 2: Closed tag match (supports bare XML, Markdown code fences, and HTML-entity-escaped tags)
+  const normalizedTagText = text
+    .replace(/&lt;\s*local_bridge_call\s*&gt;/gi, "<local_bridge_call>")
+    .replace(/&lt;\s*\/\s*local_bridge_call\s*&gt;/gi, "</local_bridge_call>");
   const tagRe = /<local_bridge_call>\s*([\s\S]*?)\s*<\/local_bridge_call>/gi;
   const matches = [];
   let m;
-  while ((m = tagRe.exec(text)) !== null) {
+  while ((m = tagRe.exec(normalizedTagText)) !== null) {
     matches.push(m[1]);
     if (matches.length >= 8) break;
   }
+
+  // Fallback for live Gemini Web/Task DOM where Angular DomSanitizer stripped unknown bare <local_bridge_call> tags:
+  // ONLY matches fenced JSON blocks or JSON objects that carry BOTH a real g2g_tmp_/g2g_perm_ token AND call_id + action!
+  if (matches.length === 0 && /\bg2g_(?:tmp|perm)_[0-9a-fA-F]{16,}/.test(text)) {
+    const fenceRe = /```(?:json|xml|local_bridge_call|text|)?\s*([\s\S]*?)```/gi;
+    let fm;
+    while ((fm = fenceRe.exec(text)) !== null) {
+      const candidate = String(fm[1] || "").trim();
+      if (candidate.includes('"call_id"') && candidate.includes('"action"') && /\bg2g_(?:tmp|perm)_[0-9a-fA-F]{16,}/.test(candidate)) {
+        matches.push(candidate);
+        if (matches.length >= 4) break;
+      }
+    }
+    if (matches.length === 0) {
+      // Bare JSON object left behind after Angular stripped <local_bridge_call>
+      const bareObjRe = /\{[\s\S]*?"call_id"\s*:\s*"[^"]+"[\s\S]*?"token"\s*:\s*"g2g_(?:tmp|perm)_[0-9a-fA-F]{16,}"[\s\S]*?\}/g;
+      let bm;
+      while ((bm = bareObjRe.exec(text)) !== null) {
+        matches.push(bm[0]);
+        if (matches.length >= 4) break;
+      }
+    }
+  }
+
   if (matches.length === 0) {
     return { matched: false };
   }
@@ -355,7 +382,9 @@ export function renderLocalBridgeInitPrompt({
         : "workspace_standard（标准工作区模式：默认限定在授权目录内，高危操作需确认）";
 
   return `[LOCAL_BRIDGE_INIT]
-你现在已通过本地桥接通道连接到用户的 Windows 电脑，可以直接协助读写文件、运行 PowerShell/CMD 命令或打开本机程序。
+你现在已通过本地桥接通道连接到用户的 Windows 电脑，可以直接协助读写授权工作目录内的文件、运行 PowerShell/CMD 命令、切换工作目录或打开本机程序。
+
+> **重要（含 Task / Computer Use 模式）**：用户的本地 Windows 文件位于用户本机，不在云端沙箱浏览器中。需要操作用户本机文件或终端时，**切勿**尝试在云端浏览器中寻找本机路径，请直接按下方协议输出 \`<local_bridge_call>\` 调用块，由宿主机网关自动执行并回传 \`[LOCAL_BRIDGE_RESULT]\`。
 
 ### 一、当前环境与连接上下文
 - Device: ${deviceName}
@@ -370,31 +399,35 @@ export function renderLocalBridgeInitPrompt({
 - 权限级别: ${permDesc}
 
 ### 二、指令调用协议（严格遵守）
-每当需要操作本机时，请**只输出一个**闭合的调用块，然后**立即停止输出**，等待系统自动回传 \`[LOCAL_BRIDGE_RESULT]\`：
+每当需要操作本机时，请**务必用 Markdown 代码块（\`\`\`xml）包裹并只输出一个**闭合的调用块，然后**立即停止输出**，等待系统自动回传 \`[LOCAL_BRIDGE_RESULT]\`：
 
+\`\`\`xml
 <local_bridge_call>
 {
   "call_id": "step_001",
   "session": "${bridgeSessionId}",
   "token": "${bridgeToken}",
-  "action": "ping | fs_list | fs_read | fs_write | shell_exec | open_app",
+  "action": "ping | set_workspace | fs_list | fs_read | fs_write | shell_exec | open_app",
   "args": {}
 }
 </local_bridge_call>
+\`\`\`
 
 各 action 参数规范：
 - \`ping\`: \`{}\` — 检测本机连通性并返回系统信息与当前工作目录
+- \`set_workspace\`: \`{"path": "子目录或目录路径", "create": true}\` — 切换当前会话工作目录（标准工作区模式下仅允许在授权工作目录及其子目录内切换/创建，全权限模式支持任意目录）
 - \`fs_list\`: \`{"path": "相对或绝对路径", "depth": 2}\` — 列出目录结构
 - \`fs_read\`: \`{"path": "文件路径", "start_line": 1, "max_lines": 200}\` — 分段读取文本文件
-- \`fs_write\`: \`{"path": "文件路径", "content": "完整内容", "mode": "overwrite | append"}\` — 写入或追加文件
+- \`fs_write\`: \`{"path": "文件路径", "content": "完整内容", "mode": "overwrite | append"}\` — 写入或追加文件（一般文件只在当前工作目录内创建与修改）
 - \`shell_exec\`: \`{"command": "PowerShell 命令", "shell": "powershell | cmd", "cwd": "可选工作目录", "timeout_sec": 30}\` — 执行终端命令
 - \`open_app\`: \`{"target": "程序路径、文件绝对路径或网址"}\` — 在用户桌面打开指定目标
 
 ### 三、硬性执行与安全规范
 1. **严禁编造结果**：未收到 \`[LOCAL_BRIDGE_RESULT]\` 前，绝不猜测或假装命令已执行成功。
-2. **Windows 路径规范**：JSON 中的 Windows 路径请优先使用双反斜杠（如 \`D:\\\\work\\\\demo.txt\`）或正斜杠（如 \`D:/work/demo.txt\`）。
-3. **单步推进**：每次回复最多输出一个 \`<local_bridge_call>\`，拿到真实返回后再决定下一步。
-4. **失败熔断**：同一动作连续失败 2 次立即停止重试，向用户说明具体报错并等待进一步指示。
+2. **工作目录约束**：一般新建或修改文件均应在当前授权工作目录内完成（可用 \`set_workspace\` 切换至工作区子目录），不要向工作目录外部随意创建文件。
+3. **Windows 路径规范**：JSON 中的 Windows 路径请优先使用双反斜杠（如 \`D:\\\\work\\\\demo.txt\`）或正斜杠（如 \`D:/work/demo.txt\`）。
+4. **单步推进**：每次回复最多输出一个 \`<local_bridge_call>\`，拿到真实返回后再决定下一步。
+5. **失败熔断**：同一动作连续失败 2 次立即停止重试，向用户说明具体报错并等待进一步指示。
 
 ### 四、立即握手
 收到本消息后，请立刻输出一次 \`ping\` 调用块验证连接；收到回传结果后，用简短中文回复“已连接到本机 ${deviceName}”并汇报当前权限档位（\`${permissionMode}\`）与工作目录。`;
@@ -488,7 +521,7 @@ export async function executeBridgeInterceptCycle({
   migrationManager = null,
   continueWithPromptFn = null,
   emit = null,
-  maxSteps = 8,
+  maxSteps = 12,
   signal = null,
 } = {}) {
   if (!bridgeStore || !bridgeGateway) {
@@ -499,7 +532,7 @@ export async function executeBridgeInterceptCycle({
   let currentText = String(assistantText ?? "");
   let currentRole = String(role || "assistant");
   let circuitTripped = false;
-  const safeMax = Math.max(1, Math.min(16, Number(maxSteps) || 8));
+  const safeMax = Math.max(1, Math.min(20, Number(maxSteps) || 12));
 
   for (let step = 0; step < safeMax; step += 1) {
     if (signal?.aborted) break;
@@ -560,6 +593,8 @@ export async function executeBridgeInterceptCycle({
         action: call.action,
         args: call.args,
         permissionMode: auth.effectivePermissionMode,
+        workspaceDir: auth.effectiveWorkspaceDir || auth.host.workspaceDir || "",
+        workspaceRoot: auth.effectiveWorkspaceDir || auth.host.workspaceDir || "",
         signal,
       });
     }

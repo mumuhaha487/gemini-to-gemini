@@ -25,9 +25,10 @@ export const BRIDGE_ACTIONS = Object.freeze([
   "fs_write",
   "shell_exec",
   "open_app",
+  "set_workspace",
 ]);
 
-export const READ_ONLY_BRIDGE_ACTIONS = Object.freeze(["ping", "fs_list", "fs_read"]);
+export const READ_ONLY_BRIDGE_ACTIONS = Object.freeze(["ping", "fs_list", "fs_read", "set_workspace"]);
 
 export const TMP_TOKEN_PREFIX = "g2g_tmp_";
 export const PERM_TOKEN_PREFIX = "g2g_perm_";
@@ -186,6 +187,7 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
       tokenMask: row.token_mask,
       permissionModeOverride: row.permission_mode_override || null,
       accessScopeOverride: row.access_scope_override || null,
+      workspaceDir: row.workspace_dir || "",
       expiresAt,
       revokedAt,
       lastUsedAt: row.last_used_at ? Number(row.last_used_at) : null,
@@ -506,6 +508,7 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
     expiresAt: explicitExpiresAt = null,
     permissionModeOverride = null,
     accessScopeOverride = null,
+    workspaceDir = "",
     isAdmin = false,
   } = {}) {
     const cleanHostId = String(hostId ?? "").trim();
@@ -560,15 +563,16 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
         : null;
     const cleanLabel =
       String(label ?? "").trim().slice(0, 80) || (type === "perm" ? "永久访问令牌" : "临时访问令牌");
+    const cleanTokenWorkspace = sanitizeWorkspaceDir(workspaceDir);
 
     dbHandle
       .prepare(
         `INSERT INTO bridge_tokens(
            token_id, host_id, owner_user_id, token_type, label,
            token_prefix, token_mask, token_salt, token_hash,
-           permission_mode_override, access_scope_override,
+           permission_mode_override, access_scope_override, workspace_dir,
            expires_at, revoked_at, last_used_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`
       )
       .run(
         tokenId,
@@ -582,6 +586,7 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
         tokenHash,
         permOverride,
         scopeOverride,
+        cleanTokenWorkspace,
         finalExpiresAt,
         ts
       );
@@ -696,6 +701,8 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
       token: formatTokenRow({ ...tokenRow, last_used_at: touchLastUsed ? currentMs : tokenRow.last_used_at }),
       effectivePermissionMode,
       effectiveAccessScope,
+      tokenWorkspaceDir: tokenRow.workspace_dir || "",
+      effectiveWorkspaceDir: tokenRow.workspace_dir || host.workspaceDir || "",
     };
   }
 
@@ -715,6 +722,8 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
       host: formatHostRow(hostRow),
       effectivePermissionMode: row.permission_mode_override || hostRow.permission_mode,
       effectiveAccessScope: row.access_scope_override || hostRow.access_scope,
+      tokenWorkspaceDir: row.workspace_dir || "",
+      effectiveWorkspaceDir: row.workspace_dir || hostRow.workspace_dir || "",
     };
   }
 

@@ -417,6 +417,32 @@ test("hardening: Windows path silent control-char repair (\\t/\\n), concurrent s
     const doomedRes = await doomedP;
     assert.equal(doomedRes.status, "denied");
     assert.equal(doomedRes.reason, "token_revoked");
+
+    // 4. HTML-entity escaped & Angular-stripped fenced JSON live-token extraction + set_workspace session persistence
+    const tok2 = store.createAccessToken({
+      hostId: bound.host.hostId,
+      ownerUserId: "u1",
+      tokenType: "tmp",
+      workspaceDir: "D:\\project\\gemini\\workspace",
+    });
+    const entityReply = `好的，我来连接：\n&lt;local_bridge_call&gt;\n{"call_id":"ent_1","session":"s2","token":"${tok2.plaintextToken}","action":"ping","args":{}}\n&lt;/local_bridge_call&gt;`;
+    const entParsed = extractLocalBridgeCallFromAssistantText(entityReply, {
+      role: "assistant",
+      verifyTokenFn: (t) => store.verifyAccessToken(t, { callerUserId: "u1" }),
+    });
+    assert.equal(entParsed.matched, true);
+    assert.equal(entParsed.valid, true);
+    assert.equal(entParsed.call.callId, "ent_1");
+
+    const strippedFenceReply = `\`\`\`json\n{"call_id":"strip_1","session":"s2","token":"${tok2.plaintextToken}","action":"fs_list","args":{"path":"."}}\n\`\`\``;
+    const stripParsed = extractLocalBridgeCallFromAssistantText(strippedFenceReply, {
+      role: "assistant",
+      verifyTokenFn: (t) => store.verifyAccessToken(t, { callerUserId: "u1" }),
+    });
+    assert.equal(stripParsed.matched, true);
+    assert.equal(stripParsed.valid, true);
+    assert.equal(stripParsed.call.action, "fs_list");
+    assert.equal(stripParsed.auth.effectiveWorkspaceDir, "D:\\project\\gemini\\workspace");
   } finally {
     gateway.dispose();
   }

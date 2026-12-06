@@ -169,9 +169,18 @@ fn path_starts_with_ci(child: &Path, base: &Path) -> bool {
     !b_comps.is_empty() && c_comps.len() >= b_comps.len() && c_comps[..b_comps.len()] == b_comps[..]
 }
 
-fn resolve_target_path(raw_path: &str, workspace_dir: &str, perm: &PermissionMode) -> Result<PathBuf, String> {
+fn resolve_target_path(
+    raw_path: &str,
+    workspace_dir: &str,
+    sandbox_root: &str,
+    perm: &PermissionMode,
+) -> Result<PathBuf, String> {
     let trimmed = sanitize_workspace_dir(raw_path);
     let clean_ws = sanitize_workspace_dir(workspace_dir);
+    let clean_root = {
+        let r = sanitize_workspace_dir(sandbox_root);
+        if r.is_empty() { clean_ws.clone() } else { r }
+    };
     let ws = PathBuf::from(&clean_ws);
     let candidate = if trimmed.is_empty() || trimmed == "." {
         ws.clone()
@@ -184,19 +193,19 @@ fn resolve_target_path(raw_path: &str, workspace_dir: &str, perm: &PermissionMod
         }
     };
 
-    if matches!(perm, PermissionMode::FullUnrestricted) || clean_ws.is_empty() {
-        return Ok(candidate);
+    if matches!(perm, PermissionMode::FullUnrestricted) || clean_root.is_empty() {
+        return Ok(canonicalize_lexically(&candidate));
     }
 
-    // In workspace_standard or read_only with a workspace_dir, strictly enforce sandbox
-    // even for nested non-existent fs_write paths AND even when workspace_dir does not yet exist!
-    let ws_canon = canonicalize_lexically(&ws);
+    // In workspace_standard or read_only with a sandbox_root, strictly enforce Codex-style containment
+    // even for nested non-existent fs_write paths AND even when sandbox_root does not yet exist!
+    let root_canon = canonicalize_lexically(Path::new(&clean_root));
     let target_canon = canonicalize_lexically(&candidate);
 
-    if !path_starts_with_ci(&target_canon, &ws_canon) {
+    if !path_starts_with_ci(&target_canon, &root_canon) {
         return Err(format!(
             "路径超出授权工作目录（{}）；如需访问任意路径请切换为全权限免审批模式",
-            ws_canon.display()
+            root_canon.display()
         ));
     }
     Ok(target_canon)
@@ -505,12 +514,34 @@ pub async fn execute_bridge_action(
     workspace_dir: &str,
     device_name: &str,
 ) -> BridgeExecutionResult {
+    execute_bridge_action_scoped(
+        call_id,
+        action,
+        args,
+        permission_mode,
+        workspace_dir,
+        workspace_dir,
+        device_name,
+    )
+    .await
+}
+
+/// Executes a single structured local bridge action with separate active `workspace_dir` and hard `sandbox_root`.
+pub async fn execute_bridge_action_scoped(
+    call_id: &str,
+    action: &str,
+    args: &Value,
+    permission_mode: &PermissionMode,
+    workspace_dir: &str,
+    sandbox_root: &str,
+    device_name: &str,
+) -> BridgeExecutionResult {
     let start = Instant::now();
     let act = action.trim().to_ascii_lowercase();
 
-    // Enforce read_only restriction
+    // Enforce read_only restriction (set_workspace allowed on existing directories inside sandbox_root)
     if matches!(permission_mode, PermissionMode::ReadOnly)
-        && !matches!(act.as_str(), "ping" | "fs_list" | "fs_read")
+        && !matches!(act.as_str(), "ping" | "fs_list" | "fs_read" | "set_workspace")
     {
         return BridgeExecutionResult {
             call_id: call_id.to_string(),
@@ -531,7 +562,8 @@ pub async fn execute_bridge_action(
                 "device": device_name,
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
-                "workspace_dir": workspace_dir,
+                "workspace_dir": sanitize_workspace_dir(workspace_dir),
+                "sandbox_root": sanitize_workspace_dir(sandbox_root),
                 "permission_mode": permission_mode.as_str(),
             });
             BridgeExecutionResult {
@@ -545,10 +577,101 @@ pub async fn execute_bridge_action(
                 reason: String::new(),
             }
         }
+        "set_workspace" => {
+            let raw_path = args
+                .get("path")
+                .or_else(|| args.get("workspace_dir"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let want_create = args.get("create").and_then(|v| v.as_bool()).unwrap_or(true);
+            match resolve_target_path(raw_path, workspace_dir, sandbox_root, permission_mode) {
+                Ok(target) => {
+                    let mut created = false;
+                    if !target.exists() {
+                        if matches!(permission_mode, PermissionMode::ReadOnly) {
+                            return BridgeExecutionResult {
+                                call_id: call_id.to_string(),
+                                status: "denied".to_string(),
+                                exit_code: None,
+                                duration_ms: start.elapsed().as_millis() as u64,
+                                truncated: false,
+                                output: String::new(),
+                                stderr: format!("只读模式禁止新建目录: {}", target.display()),
+                                reason: "read_only_mode_denied".to_string(),
+                            };
+                        }
+                        if want_create {
+                            if let Err(e) = fs::create_dir_all(&target) {
+                                return BridgeExecutionResult {
+                                    call_id: call_id.to_string(),
+                                    status: "error".to_string(),
+                                    exit_code: Some(1),
+                                    duration_ms: start.elapsed().as_millis() as u64,
+                                    truncated: false,
+                                    output: String::new(),
+                                    stderr: format!("创建工作目录失败: {e}"),
+                                    reason: "mkdir_failed".to_string(),
+                                };
+                            }
+                            created = true;
+                        } else {
+                            return BridgeExecutionResult {
+                                call_id: call_id.to_string(),
+                                status: "error".to_string(),
+                                exit_code: Some(1),
+                                duration_ms: start.elapsed().as_millis() as u64,
+                                truncated: false,
+                                output: String::new(),
+                                stderr: format!("目标工作目录不存在: {}", target.display()),
+                                reason: "path_not_found".to_string(),
+                            };
+                        }
+                    } else if !target.is_dir() {
+                        return BridgeExecutionResult {
+                            call_id: call_id.to_string(),
+                            status: "error".to_string(),
+                            exit_code: Some(1),
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            truncated: false,
+                            output: String::new(),
+                            stderr: format!("目标路径不是目录: {}", target.display()),
+                            reason: "not_a_directory".to_string(),
+                        };
+                    }
+                    let final_dir = canonicalize_lexically(&target);
+                    let info = json!({
+                        "workspace_dir": final_dir.to_string_lossy().to_string(),
+                        "sandbox_root": sanitize_workspace_dir(sandbox_root),
+                        "created": created,
+                        "permission_mode": permission_mode.as_str(),
+                    });
+                    BridgeExecutionResult {
+                        call_id: call_id.to_string(),
+                        status: "ok".to_string(),
+                        exit_code: Some(0),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        truncated: false,
+                        output: serde_json::to_string_pretty(&info).unwrap_or_default(),
+                        stderr: String::new(),
+                        reason: String::new(),
+                    }
+                }
+                Err(msg) => BridgeExecutionResult {
+                    call_id: call_id.to_string(),
+                    status: "denied".to_string(),
+                    exit_code: None,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    truncated: false,
+                    output: String::new(),
+                    stderr: msg.clone(),
+                    reason: msg,
+                },
+            }
+        }
         "fs_list" => {
             let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(2).clamp(1, 5) as usize;
-            match resolve_target_path(raw_path, workspace_dir, permission_mode) {
+            match resolve_target_path(raw_path, workspace_dir, sandbox_root, permission_mode) {
                 Ok(target) => {
                     if !target.exists() {
                         return BridgeExecutionResult {
@@ -593,7 +716,7 @@ pub async fn execute_bridge_action(
             let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
             let max_lines = args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(200).clamp(1, 1000) as usize;
-            match resolve_target_path(raw_path, workspace_dir, permission_mode) {
+            match resolve_target_path(raw_path, workspace_dir, sandbox_root, permission_mode) {
                 Ok(target) => match read_text_file_bounded(&target, start_line, max_lines) {
                     Ok((out_t, truncated)) => BridgeExecutionResult {
                         call_id: call_id.to_string(),
@@ -632,7 +755,7 @@ pub async fn execute_bridge_action(
             let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("overwrite");
-            match resolve_target_path(raw_path, workspace_dir, permission_mode) {
+            match resolve_target_path(raw_path, workspace_dir, sandbox_root, permission_mode) {
                 Ok(target) => {
                     if let Some(parent) = target.parent() {
                         let _ = fs::create_dir_all(parent);
@@ -705,14 +828,15 @@ pub async fn execute_bridge_action(
                 .get("cwd")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
-                .map(|s| resolve_target_path(s, workspace_dir, permission_mode))
+                .map(|s| resolve_target_path(s, workspace_dir, sandbox_root, permission_mode))
                 .transpose();
 
             let cwd_buf = match cwd_opt {
                 Ok(Some(p)) => Some(p),
                 Ok(None) => {
-                    if !workspace_dir.trim().is_empty() {
-                        Some(PathBuf::from(workspace_dir.trim()))
+                    let clean_ws = sanitize_workspace_dir(workspace_dir);
+                    if !clean_ws.is_empty() {
+                        Some(PathBuf::from(clean_ws))
                     } else {
                         None
                     }
@@ -765,7 +889,7 @@ pub async fn execute_bridge_action(
             let effective_target = if is_web_uri {
                 target.clone()
             } else {
-                match resolve_target_path(&target, workspace_dir, permission_mode) {
+                match resolve_target_path(&target, workspace_dir, sandbox_root, permission_mode) {
                     Ok(p) => p.to_string_lossy().to_string(),
                     Err(msg) => {
                         return BridgeExecutionResult {
@@ -991,5 +1115,31 @@ mod tests {
         .await;
         assert_eq!(quoted.status, "ok");
         assert!(quoted.output.contains("quote='双引号UTF8'"));
+
+        // set_workspace creates & enters subdirectory inside sandbox_root, blocks escape above sandbox_root!
+        let set_sub = execute_bridge_action_scoped(
+            "sw1",
+            "set_workspace",
+            &json!({ "path": "sub_project", "create": true }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_raw,
+            &ws_raw,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(set_sub.status, "ok", "set_workspace sub failed: {:?}", set_sub);
+        assert!(set_sub.output.contains("sub_project"));
+
+        let set_escape = execute_bridge_action_scoped(
+            "sw2",
+            "set_workspace",
+            &json!({ "path": "../../outside", "create": true }),
+            &PermissionMode::WorkspaceStandard,
+            &ws_raw,
+            &ws_raw,
+            "WIN-TEST",
+        )
+        .await;
+        assert_eq!(set_escape.status, "denied");
     }
 }

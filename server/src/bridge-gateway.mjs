@@ -6,7 +6,7 @@ import {
   computeBridgeHmacSignature,
 } from "./bridge-store.mjs";
 
-export const DEFAULT_POLL_HOLD_MS = 25_000;
+export const DEFAULT_POLL_HOLD_MS = 10_000;
 export const DEFAULT_QUEUE_TIMEOUT_MS = 30_000;
 export const DEFAULT_EXEC_TIMEOUT_MS = 45_000;
 export const MAX_OUTPUT_BYTES = 16 * 1024; // 16KB output truncation rule
@@ -190,7 +190,10 @@ export function createBridgeGateway({
     });
   }
 
-  function signOutgoingCommand(hostId, { dispatchId, callId, tokenId = "", action, args, permissionMode, workspaceDir }) {
+  function signOutgoingCommand(
+    hostId,
+    { dispatchId, callId, tokenId = "", action, args, permissionMode, workspaceDir, workspaceRoot = "" }
+  ) {
     const macKey = bridgeStore.getHostMacKey(hostId);
     const timestamp = now();
     const nonce = crypto.randomBytes(12).toString("hex");
@@ -213,8 +216,37 @@ export function createBridgeGateway({
       args: args && typeof args === "object" ? args : {},
       permission_mode: permissionMode,
       workspace_dir: workspaceDir || "",
+      workspace_root: workspaceRoot || workspaceDir || "",
       signature,
     };
+  }
+
+  // Per-conversation / per-token active working directory updated when Gemini calls `set_workspace`
+  const sessionWorkspaces = new Map(); // `${hostId}:${convOrTok}` -> string
+
+  function buildSessionWsKey(hostId, localConvId = "", tokenId = "") {
+    const scope = String(localConvId || "").trim() || String(tokenId || "").trim();
+    return scope ? `${String(hostId || "").trim()}:${scope}` : "";
+  }
+
+  function getSessionWorkspace(hostId, localConvId = "", tokenId = "") {
+    const k = buildSessionWsKey(hostId, localConvId, tokenId);
+    return k ? sessionWorkspaces.get(k) || "" : "";
+  }
+
+  function setSessionWorkspace(hostId, workspaceDir, localConvId = "", tokenId = "") {
+    const k = buildSessionWsKey(hostId, localConvId, tokenId);
+    const clean = String(workspaceDir || "").trim();
+    if (!k) return;
+    if (clean) {
+      sessionWorkspaces.set(k, clean);
+      if (sessionWorkspaces.size > 512) {
+        const oldest = sessionWorkspaces.keys().next().value;
+        if (oldest !== undefined) sessionWorkspaces.delete(oldest);
+      }
+    } else {
+      sessionWorkspaces.delete(k);
+    }
   }
 
   function isQueuedCommandStillValid(hostId, command) {
@@ -370,6 +402,8 @@ export function createBridgeGateway({
     action = "",
     args = {},
     permissionMode = "",
+    workspaceDir = "",
+    workspaceRoot = "",
     timeoutMs = execTimeoutMs,
     maxQueueWaitMs = queueTimeoutMs,
     signal = null,
@@ -451,6 +485,9 @@ export function createBridgeGateway({
     const resolvedCallId = String(callId || "").trim() || `call_${crypto.randomBytes(6).toString("hex")}`;
     const dispatchId = `dsp_${crypto.randomBytes(8).toString("hex")}`;
     const trackingKey = `${cleanHostId}:${dispatchId}`;
+    const sessionWs = getSessionWorkspace(cleanHostId, localConvId, tokenId);
+    const effectiveWorkspaceRoot = String(workspaceRoot || "").trim() || String(workspaceDir || "").trim() || host.workspaceDir || "";
+    const effectiveWorkspaceDir = sessionWs || String(workspaceDir || "").trim() || host.workspaceDir || "";
     const command = signOutgoingCommand(cleanHostId, {
       dispatchId,
       callId: resolvedCallId,
@@ -458,7 +495,8 @@ export function createBridgeGateway({
       action: cleanAction,
       args,
       permissionMode: effectivePerm,
-      workspaceDir: host.workspaceDir,
+      workspaceDir: effectiveWorkspaceDir,
+      workspaceRoot: effectiveWorkspaceRoot,
     });
 
     const startedAt = now();
@@ -586,7 +624,16 @@ export function createBridgeGateway({
       }
     }
 
-    return await resultPromise;
+    const finalResult = await resultPromise;
+    if (cleanAction === "set_workspace" && finalResult?.status === "ok" && finalResult?.output) {
+      try {
+        const parsed = JSON.parse(finalResult.output);
+        if (parsed && typeof parsed.workspace_dir === "string" && parsed.workspace_dir.trim()) {
+          setSessionWorkspace(cleanHostId, parsed.workspace_dir.trim(), localConvId, tokenId);
+        }
+      } catch {}
+    }
+    return finalResult;
   }
 
   /**
@@ -942,6 +989,8 @@ export function createBridgeGateway({
     cancelPendingForHost,
     disconnectHost,
     cancelCallsForToken,
+    getSessionWorkspace,
+    setSessionWorkspace,
     getStats,
     dispose,
   };

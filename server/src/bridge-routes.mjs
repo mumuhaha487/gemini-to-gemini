@@ -65,24 +65,31 @@ export function createBridgeRouter({
 
   // ==================== WINDOWS EXE HOST CHANNEL ENDPOINTS ====================
 
-  // 1. Primary Transport: HTTP Long-Polling (25s hold, 100% pure HTTPS through any CDN/Nginx/Proxy)
-  sub.get("/poll", requireHostSecret, async (req, res) => {
+  // 1. Primary Transport: HTTP Long-Polling (10s CDN-safe hold; POST primary so CDNs like EdgeOne/CF NEVER retry/prefetch/cache!)
+  const handleHostPoll = async (req, res) => {
+    res.setHeader("X-Accel-Buffering", "no");
     const controller = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) controller.abort();
     };
     res.once("close", onClose);
     try {
-      const holdMs = req.query?.hold_ms !== undefined ? Number(req.query.hold_ms) : undefined;
-      const maxItems = req.query?.max !== undefined ? Number(req.query.max) : 4;
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const rawHold = body.hold_ms ?? body.holdMs ?? req.query?.hold_ms;
+      const rawMax = body.max ?? body.maxItems ?? req.query?.max;
+      const holdMs = rawHold !== undefined && rawHold !== "" ? Number(rawHold) : undefined;
+      const maxItems = rawMax !== undefined && rawMax !== "" ? Number(rawMax) : 4;
+      const deviceName = body.device_name ?? body.deviceName ?? req.query?.device_name;
+      const osVersion = body.os_version ?? body.osVersion ?? req.query?.os_version;
+      const workspaceDir = body.workspace_dir ?? body.workspaceDir ?? req.query?.workspace_dir;
       const { calls, host } = await bridgeGateway.pollCommandsForHost(req.bridgeHostId, {
         holdMs,
         maxItems,
         signal: controller.signal,
         meta: {
-          deviceName: req.query?.device_name ? String(req.query.device_name) : undefined,
-          osVersion: req.query?.os_version ? String(req.query.os_version) : undefined,
-          workspaceDir: req.query?.workspace_dir ? String(req.query.workspace_dir) : undefined,
+          deviceName: deviceName ? String(deviceName) : undefined,
+          osVersion: osVersion ? String(osVersion) : undefined,
+          workspaceDir: workspaceDir ? String(workspaceDir) : undefined,
           transportMode: "http_poll",
         },
       });
@@ -101,7 +108,9 @@ export function createBridgeRouter({
     } finally {
       res.off("close", onClose);
     }
-  });
+  };
+  sub.post("/poll", requireHostSecret, handleHostPoll);
+  sub.get("/poll", requireHostSecret, handleHostPoll);
 
   // 2. Host Execution Result Submission (HMAC-SHA256 + ±30s timestamp + anti-replay nonce)
   sub.post("/result", requireHostSecret, (req, res) => {
@@ -319,10 +328,12 @@ export function createBridgeRouter({
         expiresAt: body.expiresAt ?? body.expires_at ?? null,
         permissionModeOverride: body.permissionModeOverride ?? body.permission_mode_override ?? null,
         accessScopeOverride: body.accessScopeOverride ?? body.access_scope_override ?? null,
+        workspaceDir: body.workspaceDir ?? body.workspace_dir ?? "",
         isAdmin: req.user.role === "admin",
       });
       const sessionId = String(body.bridgeSessionId ?? body.sessionId ?? "").trim() || `br_${crypto.randomBytes(6).toString("hex")}`;
       const effectivePerm = created.token.permissionModeOverride || created.host.permissionMode;
+      const effectiveWorkspace = created.token.workspaceDir || created.host.workspaceDir || "";
       const initPrompt = renderLocalBridgeInitPrompt({
         deviceName: created.host.deviceName,
         hostId: created.host.hostId,
@@ -333,12 +344,13 @@ export function createBridgeRouter({
         transportMode: created.host.transportMode,
         osVersion: created.host.osVersion || "Windows 11",
         permissionMode: effectivePerm,
-        workspaceDir: created.host.workspaceDir,
+        workspaceDir: effectiveWorkspace,
       });
 
       res.status(201).json({
         ok: true,
         token: created.token,
+        effectiveWorkspaceDir: effectiveWorkspace,
         plaintextToken: created.plaintextToken, // ONE-TIME display only!
         bridgeSessionId: sessionId,
         initPrompt,
@@ -362,9 +374,11 @@ export function createBridgeRouter({
         tokenType: "tmp",
         label: String(body.label || "一键连接临时令牌").slice(0, 80),
         ttlMs,
+        workspaceDir: body.workspaceDir ?? body.workspace_dir ?? "",
         isAdmin: req.user.role === "admin",
       });
       const sessionId = String(body.bridgeSessionId ?? body.sessionId ?? "").trim() || `br_${crypto.randomBytes(6).toString("hex")}`;
+      const effectiveWorkspace = created.token.workspaceDir || created.host.workspaceDir || "";
       const initPrompt = renderLocalBridgeInitPrompt({
         deviceName: created.host.deviceName,
         hostId: created.host.hostId,
@@ -375,11 +389,12 @@ export function createBridgeRouter({
         transportMode: created.host.transportMode,
         osVersion: created.host.osVersion || "Windows 11",
         permissionMode: created.host.permissionMode,
-        workspaceDir: created.host.workspaceDir,
+        workspaceDir: effectiveWorkspace,
       });
       res.status(201).json({
         ok: true,
         token: created.token,
+        effectiveWorkspaceDir: effectiveWorkspace,
         plaintextToken: created.plaintextToken,
         bridgeSessionId: sessionId,
         initPrompt,
@@ -425,6 +440,7 @@ export function createBridgeRouter({
       const isOwnerOrAdmin = req.user.role === "admin" || host.ownerUserId === req.user.id;
       let tokenId = "";
       let effectivePermissionMode = host.permissionMode;
+      let effectiveWorkspaceDir = host.workspaceDir || "";
 
       if (!isOwnerOrAdmin) {
         // Cross-account callers MUST present a verified active g2g_tmp_ / g2g_perm_ token!
@@ -446,6 +462,15 @@ export function createBridgeRouter({
         }
         tokenId = auth.token.tokenId;
         effectivePermissionMode = auth.effectivePermissionMode;
+        effectiveWorkspaceDir = auth.effectiveWorkspaceDir || host.workspaceDir || "";
+      } else if (body.token || req.headers["x-bridge-token"]) {
+        const presentedToken = String(body.token || req.headers["x-bridge-token"] || "").trim();
+        const auth = bridgeStore.verifyAccessToken(presentedToken, { callerUserId: req.user.id });
+        if (auth.ok && auth.host?.hostId === host.hostId) {
+          tokenId = auth.token.tokenId;
+          effectivePermissionMode = auth.effectivePermissionMode;
+          effectiveWorkspaceDir = auth.effectiveWorkspaceDir || host.workspaceDir || "";
+        }
       }
 
       const result = await bridgeGateway.dispatchCall({
@@ -457,6 +482,8 @@ export function createBridgeRouter({
         action: String(body.action || "ping"),
         args: body.args && typeof body.args === "object" ? body.args : {},
         permissionMode: effectivePermissionMode,
+        workspaceDir: effectiveWorkspaceDir,
+        workspaceRoot: effectiveWorkspaceDir,
         timeoutMs: body.timeoutMs ? Number(body.timeoutMs) : undefined,
       });
       res.json({ ok: true, result });

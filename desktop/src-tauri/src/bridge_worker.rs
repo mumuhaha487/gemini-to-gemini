@@ -1,7 +1,8 @@
 use crate::config::{detect_os_version, DesktopConfig, PermissionMode};
 use crate::crypto::{canonicalize_json, compute_bridge_hmac, constant_time_eq, derive_mac_key};
 use crate::executor::{
-    execute_bridge_action, BridgeExecutionResult, CallIdempotencyCache, IDEMPOTENCY_CACHE_CAPACITY,
+    execute_bridge_action_scoped, BridgeExecutionResult, CallIdempotencyCache,
+    IDEMPOTENCY_CACHE_CAPACITY,
 };
 use chrono::Utc;
 use reqwest::Client;
@@ -13,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
-const POLL_HOLD_MS: u64 = 25_000;
+const POLL_HOLD_MS: u64 = 10_000;
 const HEARTBEAT_INTERVAL_SEC: u64 = 15;
 const HMAC_WINDOW_MS: i64 = 30_000;
 const MAX_LOGS: usize = 120;
@@ -74,6 +75,8 @@ struct IncomingBridgeCall {
     permission_mode: String,
     #[serde(default)]
     workspace_dir: String,
+    #[serde(default)]
+    workspace_root: String,
     #[serde(default, deserialize_with = "deserialize_flexible_i64")]
     timestamp: i64,
     #[serde(default)]
@@ -307,7 +310,7 @@ pub fn spawn_bridge_worker(
     let wk_hb = Arc::clone(&worker_arc);
     let reload_hb = Arc::clone(&reload_notify);
     let notify_hb = Arc::clone(&on_status_change);
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SEC));
         loop {
             tokio::select! {
@@ -340,7 +343,7 @@ pub fn spawn_bridge_worker(
     });
 
     // 2. Primary 25s HTTP Long-Polling command loop (auto-fallback from WSS, pure HTTPS proxy-friendly)
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let client = build_http_client();
         let mut backoff_ms: u64 = 1000;
 
@@ -388,14 +391,23 @@ pub fn spawn_bridge_worker(
             };
 
             let poll_url = format!(
-                "{}/api/bridge/poll?hold_ms={POLL_HOLD_MS}&max=4",
+                "{}/api/bridge/poll",
                 cfg.server_url.trim_end_matches('/')
             );
 
+            // Use POST /api/bridge/poll (non-idempotent HTTP method) so CDNs (e.g., Tencent EdgeOne, Cloudflare)
+            // NEVER cache, prefetch, or duplicate-retry the long-poll request and drop queued commands!
             let poll_fut = client
-                .get(&poll_url)
+                .post(&poll_url)
                 .header("X-Bridge-Host-Id", cfg.host_id.trim())
                 .header("X-Bridge-Host-Secret", host_secret.trim())
+                .json(&json!({
+                    "hold_ms": POLL_HOLD_MS,
+                    "max": 4,
+                    "device_name": cfg.device_name,
+                    "os_version": detect_os_version(),
+                    "workspace_dir": cfg.workspace_dir,
+                }))
                 .send();
 
             let resp_res = tokio::select! {
@@ -540,18 +552,26 @@ pub fn spawn_bridge_worker(
                                     } else {
                                         live_cfg.permission_mode.clone()
                                     };
-                                    let eff_ws = if !live_cfg.workspace_dir.trim().is_empty() {
+                                    let eff_ws = if !call.workspace_dir.trim().is_empty() {
+                                        call.workspace_dir.clone()
+                                    } else {
+                                        live_cfg.workspace_dir.clone()
+                                    };
+                                    let sandbox_root = if !call.workspace_root.trim().is_empty() {
+                                        call.workspace_root.clone()
+                                    } else if !live_cfg.workspace_dir.trim().is_empty() {
                                         live_cfg.workspace_dir.clone()
                                     } else {
-                                        call.workspace_dir.clone()
+                                        eff_ws.clone()
                                     };
                                     (
-                                        execute_bridge_action(
+                                        execute_bridge_action_scoped(
                                             &call.call_id,
                                             &call.action,
                                             &call.args,
                                             &eff_perm,
                                             &eff_ws,
+                                            &sandbox_root,
                                             &live_cfg.device_name,
                                         )
                                         .await,
