@@ -4034,6 +4034,18 @@ html.dark .gem-sched-go-chat-btn {
   gap: 10px;
 }
 
+.gem-bridge-creator-box--unified .gem-bridge-preset-row {
+  align-items: center;
+}
+
+.gem-bridge-creator-inputs {
+  flex-wrap: wrap;
+}
+
+.gem-bridge-creator-inputs > .gem-bridge-input {
+  flex: 1 1 200px;
+}
+
 .gem-bridge-creator-title {
   font-size: 13px;
   font-weight: 500;

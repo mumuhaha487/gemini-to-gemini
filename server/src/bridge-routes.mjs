@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import dns from "node:dns";
+import net from "node:net";
 import express from "express";
 import {
   DEFAULT_TMP_TOKEN_TTL_MS,
@@ -314,7 +316,61 @@ export function createBridgeRouter({
     return DEFAULT_TMP_TOKEN_TTL_MS;
   }
 
-  sub.post("/hosts/:hostId/tokens", requireAuth, (req, res) => {
+  const dnsIpCache = new Map(); // hostname -> { ip, ts }
+
+  async function resolvePublicEndpointInfo(req, body = {}) {
+    const normalizeOrigin = (raw) => {
+      const s = String(raw ?? "").trim();
+      if (!s) return "";
+      try {
+        const u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+        return u.origin.replace(/\/+$/, "");
+      } catch {
+        return "";
+      }
+    };
+
+    const fwdProto = String(req.headers?.["x-forwarded-proto"] || "").split(",")[0].trim();
+    const fwdHost = String(req.headers?.["x-forwarded-host"] || "").split(",")[0].trim();
+    const reqHost = String(req.headers?.host || "").trim();
+    const reqProto = fwdProto || req.protocol || "http";
+
+    const serverUrl =
+      normalizeOrigin(body.serverUrl ?? body.server_url) ||
+      normalizeOrigin(req.headers?.origin) ||
+      (fwdHost ? normalizeOrigin(`${reqProto}://${fwdHost}`) : "") ||
+      (reqHost ? normalizeOrigin(`${reqProto}://${reqHost}`) : "") ||
+      normalizeOrigin(process.env.PUBLIC_BASE_URL || "");
+
+    let publicIp = String(process.env.PUBLIC_IP || "").trim();
+    if (!publicIp && serverUrl) {
+      try {
+        const hostname = new URL(serverUrl).hostname.replace(/^\[|\]$/g, "");
+        if (net.isIP(hostname)) {
+          publicIp = hostname;
+        } else if (hostname && hostname !== "localhost") {
+          const cached = dnsIpCache.get(hostname);
+          if (cached && Date.now() - cached.ts < 5 * 60_000) {
+            publicIp = cached.ip;
+          } else {
+            const looked = await Promise.race([
+              dns.promises.lookup(hostname, { family: 4 }).catch(() => dns.promises.lookup(hostname)),
+              new Promise((r) => setTimeout(() => r(null), 1200)),
+            ]);
+            if (looked?.address) {
+              publicIp = looked.address;
+              dnsIpCache.set(hostname, { ip: publicIp, ts: Date.now() });
+            }
+          }
+        }
+      } catch {}
+    }
+
+    return { serverUrl, publicIp };
+  }
+
+  sub.post("/hosts/:hostId/tokens", requireAuth, async (req, res) => {
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const tokenType = String(body.tokenType ?? body.token_type ?? "tmp").trim().toLowerCase();
@@ -334,7 +390,10 @@ export function createBridgeRouter({
       const sessionId = String(body.bridgeSessionId ?? body.sessionId ?? "").trim() || `br_${crypto.randomBytes(6).toString("hex")}`;
       const effectivePerm = created.token.permissionModeOverride || created.host.permissionMode;
       const effectiveWorkspace = created.token.workspaceDir || created.host.workspaceDir || "";
+      const { serverUrl, publicIp } = await resolvePublicEndpointInfo(req, body);
       const initPrompt = renderLocalBridgeInitPrompt({
+        serverUrl,
+        publicIp,
         deviceName: created.host.deviceName,
         hostId: created.host.hostId,
         bridgeSessionId: sessionId,
@@ -350,6 +409,8 @@ export function createBridgeRouter({
       res.status(201).json({
         ok: true,
         token: created.token,
+        serverUrl,
+        publicIp,
         effectiveWorkspaceDir: effectiveWorkspace,
         plaintextToken: created.plaintextToken, // ONE-TIME display only!
         bridgeSessionId: sessionId,
@@ -364,7 +425,7 @@ export function createBridgeRouter({
     }
   });
 
-  sub.post("/hosts/:hostId/quick-prompt", requireAuth, (req, res) => {
+  sub.post("/hosts/:hostId/quick-prompt", requireAuth, async (req, res) => {
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const ttlMs = resolveRequestedTtlMs(body);
@@ -379,7 +440,10 @@ export function createBridgeRouter({
       });
       const sessionId = String(body.bridgeSessionId ?? body.sessionId ?? "").trim() || `br_${crypto.randomBytes(6).toString("hex")}`;
       const effectiveWorkspace = created.token.workspaceDir || created.host.workspaceDir || "";
+      const { serverUrl, publicIp } = await resolvePublicEndpointInfo(req, body);
       const initPrompt = renderLocalBridgeInitPrompt({
+        serverUrl,
+        publicIp,
         deviceName: created.host.deviceName,
         hostId: created.host.hostId,
         bridgeSessionId: sessionId,
@@ -394,6 +458,8 @@ export function createBridgeRouter({
       res.status(201).json({
         ok: true,
         token: created.token,
+        serverUrl,
+        publicIp,
         effectiveWorkspaceDir: effectiveWorkspace,
         plaintextToken: created.plaintextToken,
         bridgeSessionId: sessionId,
@@ -406,7 +472,8 @@ export function createBridgeRouter({
 
   sub.delete("/tokens/:tokenId", requireAuth, (req, res) => {
     try {
-      const hardDelete = req.query?.hard === "1" || req.query?.hard === "true";
+      // Hard-delete by default so deleted keys are purged cleanly from SQLite & list (pass ?hard=0 only if soft-revoke explicitly needed)
+      const hardDelete = req.query?.hard !== "0" && req.query?.hard !== "false";
       const out = bridgeStore.revokeToken(req.params.tokenId, req.user.id, {
         isAdmin: req.user.role === "admin",
         hardDelete,

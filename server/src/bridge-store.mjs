@@ -599,16 +599,17 @@ export function createBridgeStore(dbHandle, { nowFn = () => Date.now() } = {}) {
     };
   }
 
-  function listTokensForHost(hostId, ownerUserId, { isAdmin = false } = {}) {
+  function listTokensForHost(hostId, ownerUserId, { isAdmin = false, includeRevoked = false } = {}) {
     const cleanHostId = String(hostId ?? "").trim();
     const hostRow = dbHandle.prepare("SELECT * FROM bridge_hosts WHERE host_id = ?").get(cleanHostId);
     if (!hostRow) throw createBridgeError(404, "NOT_FOUND", "桥接主机不存在");
     if (!isAdmin && hostRow.owner_user_id !== String(ownerUserId || "")) {
       throw createBridgeError(403, "FORBIDDEN", "无权查看该主机的令牌列表");
     }
-    const rows = dbHandle
-      .prepare("SELECT * FROM bridge_tokens WHERE host_id = ? ORDER BY created_at DESC")
-      .all(cleanHostId);
+    const sql = includeRevoked
+      ? "SELECT * FROM bridge_tokens WHERE host_id = ? ORDER BY created_at DESC"
+      : "SELECT * FROM bridge_tokens WHERE host_id = ? AND revoked_at IS NULL ORDER BY created_at DESC";
+    const rows = dbHandle.prepare(sql).all(cleanHostId);
     return rows.map(formatTokenRow);
   }
 

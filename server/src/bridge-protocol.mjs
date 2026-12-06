@@ -440,6 +440,8 @@ export class BridgeCircuitBreaker {
 // ============================================================================
 
 export function renderLocalBridgeInitPrompt({
+  serverUrl = "",
+  publicIp = "",
   deviceName = "Windows-PC",
   hostId = "",
   bridgeSessionId = "",
@@ -454,7 +456,7 @@ export function renderLocalBridgeInitPrompt({
   const tokenTypeLabel = tokenType === "perm" ? "permanent (g2g_perm_)" : "temporary (g2g_tmp_)";
   const expiresLabel =
     tokenType === "perm"
-      ? "永不过期（支持随时吊销）"
+      ? "永不过期（支持随时删除）"
       : tokenExpiresAt
         ? new Date(Number(tokenExpiresAt) || tokenExpiresAt).toISOString()
         : "24 小时内有效";
@@ -465,13 +467,21 @@ export function renderLocalBridgeInitPrompt({
         ? "read_only（只读模式：仅放行 ping / fs_list / fs_read）"
         : "workspace_standard（标准工作区模式：默认限定在授权目录内，高危操作需确认）";
 
+  const cleanServerUrl = String(serverUrl || "").trim().replace(/\/+$/, "");
+  const cleanPublicIp = String(publicIp || "").trim();
+  const endpointLines = [
+    ...(cleanServerUrl ? [`- Public Server (公网地址): ${cleanServerUrl}`] : []),
+    ...(cleanPublicIp ? [`- Public IP (公网 IP): ${cleanPublicIp}`] : []),
+    ...(cleanServerUrl ? [`- Bridge Gateway: ${cleanServerUrl}/api/bridge`] : []),
+  ].join("\n");
+
   return `[LOCAL_BRIDGE_INIT]
 你现在已通过本地桥接通道连接到用户的 Windows 电脑，可以直接协助读写授权工作目录内的文件、运行 PowerShell/CMD 命令、切换工作目录或打开本机程序。
 
 > **说明（兼容 Chat 与 Task 模式）**：用户的本地 Windows 文件位于本机，不在云端浏览器中。请直接按下方格式输出 \`<local_bridge_call>\` 文本调用块，网关会自动执行并回传 \`[LOCAL_BRIDGE_RESULT]\`。
 
 ### 一、当前环境与连接上下文
-- Device: ${deviceName}
+${endpointLines ? `${endpointLines}\n` : ""}- Device: ${deviceName}
 - Host ID: ${hostId}
 - Bridge Session: ${bridgeSessionId}
 - Bridge Token: ${bridgeToken}

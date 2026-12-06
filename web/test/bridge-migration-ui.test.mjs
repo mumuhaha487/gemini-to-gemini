@@ -190,12 +190,9 @@ test("Bridge Settings UI toggles full_unrestricted/any_caller, shows One-Time Pe
       };
     },
     revokeBridgeToken: async (tid) => {
-      const t = tokens.find((x) => x.tokenId === tid);
-      if (t) {
-        t.revoked = true;
-        t.active = false;
-      }
-      return { ok: true };
+      const idx = tokens.findIndex((x) => x.tokenId === tid);
+      if (idx >= 0) tokens.splice(idx, 1);
+      return { ok: true, tokenId: tid, deleted: true };
     },
   };
 
@@ -220,7 +217,10 @@ test("Bridge Settings UI toggles full_unrestricted/any_caller, shows One-Time Pe
   assert.equal(hostState.accessScope, "any_caller");
   assert.ok(container.textContent.includes("当前已放开跨账号凭令牌访问"));
 
-  // 3. Create Permanent Token -> opens One-Time Plaintext Modal with BOTH copy buttons!
+  // 3. Select Permanent preset & create Permanent Token -> opens One-Time Plaintext Modal with BOTH copy buttons!
+  const permPresetBtn = container.findAll((el) => el.getAttribute("data-token-preset") === "perm")[0];
+  assert.ok(permPresetBtn);
+  permPresetBtn.click();
   const createPermBtn = container.findAll((el) => el.getAttribute("data-action") === "create-perm-token")[0];
   assert.ok(createPermBtn);
   createPermBtn.click();
@@ -260,15 +260,25 @@ test("Bridge Settings UI toggles full_unrestricted/any_caller, shows One-Time Pe
   assert.equal(listRow.textContent.includes("secretplaintext9999"), false);
 
   // 5. Preset click preserves typed draft text instead of wiping it!
-  const permInput = container.findAll((el) => el.getAttribute("data-perm-label-input") === "true")[0];
-  assert.ok(permInput);
-  permInput.value = "我的工作台长期令牌";
-  for (const fn of permInput.listeners.get("input") || []) fn({ target: permInput });
+  const labelInput = container.findAll((el) => el.getAttribute("data-token-label-input") === "true")[0];
+  assert.ok(labelInput);
+  labelInput.value = "我的工作台长期令牌";
+  for (const fn of labelInput.listeners.get("input") || []) fn({ target: labelInput });
   const preset7d = container.findAll((el) => el.getAttribute("data-tmp-hours") === "168")[0];
   assert.ok(preset7d);
   preset7d.click();
-  const permInputAfter = container.findAll((el) => el.getAttribute("data-perm-label-input") === "true")[0];
-  assert.equal(permInputAfter.value, "我的工作台长期令牌");
+  const labelInputAfter = container.findAll((el) => el.getAttribute("data-token-label-input") === "true")[0];
+  assert.equal(labelInputAfter.value, "我的工作台长期令牌");
+
+  // 6. Deleting a token hard-removes it from the list (zero gray "已删除/已吊销" clutter!)
+  const delBtn = container.findAll((el) => el.getAttribute("data-revoke-token") === "tok_a1b2c3d4")[0];
+  assert.ok(delBtn);
+  delBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  const confirmDel = doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("确认删除"))[0];
+  if (confirmDel) confirmDel.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(container.findAll((el) => el.getAttribute("data-token-row") === "tok_a1b2c3d4").length, 0);
 
   view.destroy();
 });

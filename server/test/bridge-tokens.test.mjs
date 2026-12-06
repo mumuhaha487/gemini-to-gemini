@@ -143,13 +143,19 @@ test("permanent token returned ONCE in plaintext via API & store, DB stores salt
     // Valid before revocation
     assert.equal(store.verifyAccessToken(created.plaintextToken, { callerUserId: "u_alice" }).ok, true);
 
-    // Revoke via DELETE -> immediate invalidation
+    // Delete via DELETE -> immediate hard deletion & invalidation (zero gray rows left in list!)
     const delResp = await fetch(`${srv.baseUrl}/api/bridge/tokens/${created.token.tokenId}`, { method: "DELETE" });
     assert.equal(delResp.status, 200);
+    const delJson = await delResp.json();
+    assert.equal(delJson.deleted, true);
 
     const afterRevoke = store.verifyAccessToken(created.plaintextToken, { callerUserId: "u_alice" });
     assert.equal(afterRevoke.ok, false);
-    assert.equal(afterRevoke.reason, "token_revoked");
+    assert.equal(afterRevoke.reason, "token_not_found");
+
+    const listAfterResp = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/tokens`);
+    const listedAfter = await listAfterResp.json();
+    assert.equal(listedAfter.tokens.length, 0);
   } finally {
     await srv.close();
     gateway.dispose();
@@ -566,6 +572,32 @@ test("hardening: canonicalizeArgs Rust parity, tokenless any_caller dispatch blo
     const dispatched = await dispatchP;
     assert.equal(dispatched.status, "ok");
     assert.equal(dispatched.output, "post-poll-ok");
+
+    // Public Server URL & Public IP appear in [LOCAL_BRIDGE_INIT], and DELETE /tokens/:tokenId hard-deletes from list!
+    const pubTokRes = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/tokens`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tokenType: "tmp",
+        label: "public-endpoint-check",
+        ttlHours: 24,
+        serverUrl: "http://203.0.113.42:18848",
+      }),
+    });
+    assert.equal(pubTokRes.status, 201);
+    const pubTokData = await pubTokRes.json();
+    assert.ok(pubTokData.initPrompt.includes("Public Server (公网地址): http://203.0.113.42:18848"));
+    assert.ok(pubTokData.initPrompt.includes("Public IP (公网 IP): 203.0.113.42"));
+    assert.ok(pubTokData.initPrompt.includes("Bridge Gateway: http://203.0.113.42:18848/api/bridge"));
+
+    const delRes = await fetch(`${srv.baseUrl}/api/bridge/tokens/${pubTokData.token.tokenId}`, { method: "DELETE" });
+    assert.equal(delRes.status, 200);
+    const delBody = await delRes.json();
+    assert.equal(delBody.deleted, true);
+    const listAfterDelRes = await fetch(`${srv.baseUrl}/api/bridge/hosts/${bound.host.hostId}/tokens`);
+    const listAfterDel = await listAfterDelRes.json();
+    assert.equal(listAfterDel.tokens.some((t) => t.tokenId === pubTokData.token.tokenId), false);
+    assert.equal(listAfterDel.tokens.some((t) => t.revoked), false);
   } finally {
     await srv.close();
     gateway.dispose();

@@ -322,15 +322,18 @@ export function createBridgeSettingsView({
   let auditsByHost = new Map();
   let detailErrorByHost = new Map();
   let draftWorkspaceByHost = new Map();
-  let draftTmpLabel = "";
-  let draftTmpWorkspace = "";
-  let draftPermLabel = "";
-  let draftPermWorkspace = "";
-  let selectedTempHours = 2;
+  let draftTokenLabel = "";
+  let draftTokenWorkspace = "";
+  let selectedTokenValidity = "24h"; // "2h" | "24h" | "7d" | "30d" | "perm" | "custom"
+  let selectedTempHours = 24;
   let activeSubTab = "tokens"; // tokens | audit
   let pingResultText = "";
   let activeModalRefs = null;
   const busyActions = new Set();
+
+  function getCurrentOrigin() {
+    return win?.location?.origin && win.location.origin !== "null" ? String(win.location.origin) : "";
+  }
 
   function closeModal(overlayId = "") {
     if (activeModalRefs) {
@@ -727,16 +730,18 @@ export function createBridgeSettingsView({
     busyActions.add("quickPrompt");
     render();
     try {
-      const safeHours = Math.max(0.5, Math.min(720, Number(selectedTempHours) || 2));
+      const safeHours = Math.max(0.5, Math.min(720, Number(selectedTempHours) || 24));
+      const curOrigin = getCurrentOrigin();
       const res = await api.generateBridgeQuickPrompt(host.hostId, {
         ttlHours: safeHours,
         ttlMs: Math.round(safeHours * 3600 * 1000),
-        ...(draftTmpWorkspace.trim() ? { workspaceDir: draftTmpWorkspace.trim() } : {}),
+        ...(draftTokenWorkspace.trim() ? { workspaceDir: draftTokenWorkspace.trim() } : {}),
+        ...(curOrigin ? { serverUrl: curOrigin } : {}),
       });
       const ok = await copyTextSafe(res?.initPrompt || "", win, doc);
       await loadHostDetails(host.hostId);
       overlays?.toast?.(
-        ok ? `已生成 ${safeHours} 小时临时令牌并复制连接提示词` : "提示词已生成，请手动复制",
+        ok ? `已生成 ${safeHours} 小时临时密钥并复制连接提示词` : "提示词已生成，请手动复制",
         { type: ok ? "success" : "info" }
       );
       if (!ok && res?.plaintextToken) {
@@ -763,28 +768,32 @@ export function createBridgeSettingsView({
     render();
     try {
       const cleanWs = String(workspaceDir || "").trim();
+      const curOrigin = getCurrentOrigin();
       const body =
         tokenType === "perm"
           ? {
               tokenType: "perm",
-              label: label || "永久访问令牌",
+              label: label || "永久访问密钥",
               ...(cleanWs ? { workspaceDir: cleanWs } : {}),
+              ...(curOrigin ? { serverUrl: curOrigin } : {}),
             }
           : {
               tokenType: "tmp",
-              label: label || `${ttlHours}小时临时令牌`,
-              ttlMs: Math.round(Number(ttlHours || 2) * 3600 * 1000),
+              label: label || `${ttlHours}小时临时密钥`,
+              ttlMs: Math.round(Number(ttlHours || 24) * 3600 * 1000),
               ...(cleanWs ? { workspaceDir: cleanWs } : {}),
+              ...(curOrigin ? { serverUrl: curOrigin } : {}),
             };
       const res = await api.createBridgeToken(host.hostId, body);
-      if (tokenType === "perm") {
-        draftPermLabel = "";
-        draftPermWorkspace = "";
-      } else {
-        draftTmpLabel = "";
-        draftTmpWorkspace = "";
-      }
+      draftTokenLabel = "";
+      draftTokenWorkspace = "";
       await loadHostDetails(host.hostId);
+      if (tokenType !== "perm" && res?.initPrompt) {
+        const copiedOk = await copyTextSafe(res.initPrompt, win, doc);
+        if (copiedOk) {
+          overlays?.toast?.("临时密钥已生成，并已自动复制完整连接提示词到剪贴板", { type: "success" });
+        }
+      }
       showOneTimeTokenModal({
         plaintextToken: res?.plaintextToken || "",
         initPrompt: res?.initPrompt || "",
@@ -793,7 +802,7 @@ export function createBridgeSettingsView({
       });
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
-      overlays?.toast?.(t.message || "创建令牌失败", { type: "error" });
+      overlays?.toast?.(t.message || "创建密钥失败", { type: "error" });
     } finally {
       busyActions.delete(busyKey);
       render();
@@ -806,9 +815,9 @@ export function createBridgeSettingsView({
     const confirmed =
       typeof overlays?.confirm === "function"
         ? await overlays.confirm({
-            title: "吊销访问令牌",
-            message: `确定立即吊销令牌「${tok.label || tok.tokenMask}」吗？吊销后所有使用该令牌的会话将即刻失去本机访问权限。`,
-            confirmText: "立即吊销",
+            title: "删除访问密钥",
+            message: `确定删除密钥「${tok.label || tok.tokenMask}」吗？删除后该密钥会立即失效，并从列表中彻底移除。`,
+            confirmText: "确认删除",
             cancelText: "取消",
             danger: true,
           })
@@ -819,10 +828,10 @@ export function createBridgeSettingsView({
     try {
       await api.revokeBridgeToken(tok.tokenId);
       await loadHostDetails(host.hostId);
-      overlays?.toast?.("令牌已吊销并即时失效", { type: "success" });
+      overlays?.toast?.("密钥已删除", { type: "success" });
     } catch (err) {
       const t = translateError(err, { role: store.getState().role });
-      overlays?.toast?.(t.message || "吊销失败", { type: "error" });
+      overlays?.toast?.(t.message || "删除失败", { type: "error" });
     } finally {
       busyActions.delete(busyKey);
       render();
@@ -1283,156 +1292,137 @@ export function createBridgeSettingsView({
       }
 
       if (activeSubTab === "tokens") {
-        // Dual-mode token creator strip
-        const createGrid = doc.createElement("div");
-        createGrid.className = "gem-bridge-token-creators";
+        // Unified, minimal Token Creator (1 compact box: validity pills -> optional workspace & label -> 1 primary CTA)
+        const creatorBox = doc.createElement("div");
+        creatorBox.className = "gem-bridge-creator-box gem-bridge-creator-box--unified";
 
-        // Creator A: Temporary Token (<= 30 days)
-        const tmpBox = doc.createElement("div");
-        tmpBox.className = "gem-bridge-creator-box";
-        const tmpHdr = doc.createElement("div");
-        tmpHdr.className = "gem-bridge-creator-title";
-        tmpHdr.textContent = "创建临时令牌（g2g_tmp_ · 最长 30 天）";
-        tmpBox.appendChild(tmpHdr);
+        const isPermSelected = selectedTokenValidity === "perm";
+        const isCustomSelected = selectedTokenValidity === "custom";
 
-        const presetRow = doc.createElement("div");
-        presetRow.className = "gem-bridge-preset-row";
-        for (const p of TEMP_TOKEN_PRESETS) {
+        const validityRow = doc.createElement("div");
+        validityRow.className = "gem-bridge-preset-row";
+        const validityLbl = doc.createElement("span");
+        validityLbl.className = "gem-bridge-creator-title";
+        validityLbl.textContent = "新建密钥有效期：";
+        validityRow.appendChild(validityLbl);
+
+        const validityChoices = [
+          { id: "2h", label: "2 小时", hours: 2 },
+          { id: "24h", label: "24 小时", hours: 24 },
+          { id: "7d", label: "7 天", hours: 24 * 7 },
+          { id: "30d", label: "30 天", hours: 24 * 30 },
+          { id: "perm", label: "永久有效", hours: null },
+          { id: "custom", label: "自定义", hours: null },
+        ];
+        for (const vc of validityChoices) {
           const pb = doc.createElement("button");
           pb.type = "button";
-          pb.className = selectedTempHours === p.hours ? "gem-bridge-pill is-active" : "gem-bridge-pill";
-          pb.setAttribute("data-tmp-hours", String(p.hours));
-          pb.textContent = p.label;
+          pb.className = selectedTokenValidity === vc.id ? "gem-bridge-pill is-active" : "gem-bridge-pill";
+          pb.setAttribute("data-token-preset", vc.id);
+          if (vc.hours) pb.setAttribute("data-tmp-hours", String(vc.hours));
+          pb.textContent = vc.label;
           pb.addEventListener("click", () => {
-            selectedTempHours = p.hours;
+            selectedTokenValidity = vc.id;
+            if (vc.hours) selectedTempHours = vc.hours;
             render();
           });
-          presetRow.appendChild(pb);
+          validityRow.appendChild(pb);
         }
-        tmpBox.appendChild(presetRow);
 
-        const tmpControls = doc.createElement("div");
-        tmpControls.className = "gem-bridge-inline-row";
-        const tmpLabelInput = doc.createElement("input");
-        tmpLabelInput.type = "text";
-        tmpLabelInput.className = "gem-bridge-input";
-        tmpLabelInput.placeholder = "备注名（可选，如：临时排查任务）";
-        tmpLabelInput.value = draftTmpLabel;
-        tmpLabelInput.addEventListener("input", () => {
-          draftTmpLabel = tmpLabelInput.value;
+        let customHoursInput = null;
+        if (isCustomSelected) {
+          customHoursInput = doc.createElement("input");
+          customHoursInput.type = "number";
+          customHoursInput.min = "1";
+          customHoursInput.max = "720";
+          customHoursInput.step = "1";
+          customHoursInput.className = "gem-bridge-input gem-bridge-input--sm";
+          customHoursInput.value = String(selectedTempHours);
+          customHoursInput.placeholder = "小时";
+          customHoursInput.title = "自定义小时数（1 ~ 720 小时 / 30 天）";
+          customHoursInput.addEventListener("input", () => {
+            const parsed = Number(customHoursInput.value);
+            if (Number.isFinite(parsed) && parsed > 0 && parsed <= 720) {
+              selectedTempHours = parsed;
+            }
+          });
+          validityRow.appendChild(customHoursInput);
+        }
+        creatorBox.appendChild(validityRow);
+
+        const inputRow = doc.createElement("div");
+        inputRow.className = "gem-bridge-inline-row gem-bridge-creator-inputs";
+
+        const wsInput = doc.createElement("input");
+        wsInput.type = "text";
+        wsInput.className = "gem-bridge-input";
+        wsInput.setAttribute("data-token-workspace-input", "true");
+        wsInput.placeholder = activeHost.workspaceDir
+          ? `限定工作目录（可选，留空沿用：${activeHost.workspaceDir}）`
+          : "限定工作目录（可选，如：D:\\project\\workspace）";
+        wsInput.value = draftTokenWorkspace;
+        wsInput.addEventListener("input", () => {
+          draftTokenWorkspace = wsInput.value;
         });
-        const customHoursInput = doc.createElement("input");
-        customHoursInput.type = "number";
-        customHoursInput.min = "1";
-        customHoursInput.max = "720";
-        customHoursInput.step = "1";
-        customHoursInput.className = "gem-bridge-input gem-bridge-input--sm";
-        customHoursInput.value = String(selectedTempHours);
-        customHoursInput.title = "自定义小时数（1 ~ 720 小时 / 30 天）";
-        customHoursInput.addEventListener("input", () => {
-          const parsed = Number(customHoursInput.value);
-          if (Number.isFinite(parsed) && parsed > 0 && parsed <= 720) {
-            selectedTempHours = parsed;
+
+        const labelInput = doc.createElement("input");
+        labelInput.type = "text";
+        labelInput.className = "gem-bridge-input";
+        labelInput.setAttribute("data-token-label-input", "true");
+        labelInput.placeholder = isPermSelected ? "备注名（可选，如：主力台式机）" : "备注名（可选）";
+        labelInput.value = draftTokenLabel;
+        labelInput.addEventListener("input", () => {
+          draftTokenLabel = labelInput.value;
+        });
+
+        const submitBtn = doc.createElement("button");
+        submitBtn.type = "button";
+        submitBtn.className = "gem-bridge-btn gem-bridge-btn--primary";
+        const busyCreate = busyActions.has("createPerm") || busyActions.has("createTmp");
+        submitBtn.setAttribute("data-action", isPermSelected ? "create-perm-token" : "create-tmp-token");
+        submitBtn.textContent = busyCreate
+          ? "创建中…"
+          : isPermSelected
+            ? "生成永久密钥"
+            : "生成密钥并复制提示词";
+        submitBtn.disabled = busyCreate;
+        submitBtn.addEventListener("click", () => {
+          if (isPermSelected) {
+            void handleCreateToken(activeHost, {
+              tokenType: "perm",
+              label: labelInput.value.trim(),
+              workspaceDir: wsInput.value.trim(),
+            });
+            return;
           }
-        });
-        const tmpWsInput = doc.createElement("input");
-        tmpWsInput.type = "text";
-        tmpWsInput.className = "gem-bridge-input";
-        tmpWsInput.setAttribute("data-tmp-workspace-input", "true");
-        tmpWsInput.placeholder = activeHost.workspaceDir
-          ? `限定工作目录（可选，留空继承：${activeHost.workspaceDir}）`
-          : "限定工作目录（可选，如：D:\\project\\gemini\\workspace）";
-        tmpWsInput.value = draftTmpWorkspace;
-        tmpWsInput.addEventListener("input", () => {
-          draftTmpWorkspace = tmpWsInput.value;
-        });
-
-        const createTmpBtn = doc.createElement("button");
-        createTmpBtn.type = "button";
-        createTmpBtn.className = "gem-bridge-btn gem-bridge-btn--outline";
-        createTmpBtn.setAttribute("data-action", "create-tmp-token");
-        createTmpBtn.textContent = busyActions.has("createTmp") ? "创建中…" : "创建临时令牌";
-        createTmpBtn.disabled = busyActions.has("createTmp");
-        createTmpBtn.addEventListener("click", () => {
-          const hrs = Number(customHoursInput.value || selectedTempHours);
+          const hrs = Number((customHoursInput && customHoursInput.value) || selectedTempHours);
           if (!Number.isFinite(hrs) || hrs < 0.5 || hrs > 720) {
-            overlays?.toast?.("临时令牌有效期需在 0.5 ~ 720 小时（30 天）内", { type: "error" });
+            overlays?.toast?.("临时密钥有效期需在 0.5 ~ 720 小时（30 天）内", { type: "error" });
             return;
           }
           selectedTempHours = hrs;
           void handleCreateToken(activeHost, {
             tokenType: "tmp",
-            label: tmpLabelInput.value.trim(),
+            label: labelInput.value.trim(),
             ttlHours: hrs,
-            workspaceDir: tmpWsInput.value.trim(),
+            workspaceDir: wsInput.value.trim(),
           });
         });
-        tmpControls.appendChild(tmpLabelInput);
-        tmpControls.appendChild(customHoursInput);
-        tmpControls.appendChild(createTmpBtn);
-        tmpBox.appendChild(tmpControls);
-        tmpBox.appendChild(tmpWsInput);
 
-        // Creator B: Permanent Token (one-time plaintext modal)
-        const permBox = doc.createElement("div");
-        permBox.className = "gem-bridge-creator-box";
-        const permHdr = doc.createElement("div");
-        permHdr.className = "gem-bridge-creator-title";
-        permHdr.textContent = "创建永久令牌（g2g_perm_ · 仅哈希落盘 · 一次性展示）";
-        permBox.appendChild(permHdr);
+        inputRow.appendChild(wsInput);
+        inputRow.appendChild(labelInput);
+        inputRow.appendChild(submitBtn);
+        creatorBox.appendChild(inputRow);
+        tokCard.appendChild(creatorBox);
 
-        const permControls = doc.createElement("div");
-        permControls.className = "gem-bridge-inline-row";
-        const permLabelInput = doc.createElement("input");
-        permLabelInput.type = "text";
-        permLabelInput.className = "gem-bridge-input";
-        permLabelInput.setAttribute("data-perm-label-input", "true");
-        permLabelInput.placeholder = "备注名（如：我的台式机长期令牌）";
-        permLabelInput.value = draftPermLabel;
-        permLabelInput.addEventListener("input", () => {
-          draftPermLabel = permLabelInput.value;
-        });
-        const permWsInput = doc.createElement("input");
-        permWsInput.type = "text";
-        permWsInput.className = "gem-bridge-input";
-        permWsInput.setAttribute("data-perm-workspace-input", "true");
-        permWsInput.placeholder = activeHost.workspaceDir
-          ? `限定工作目录（可选，留空继承：${activeHost.workspaceDir}）`
-          : "限定工作目录（可选，如：D:\\project\\gemini\\workspace）";
-        permWsInput.value = draftPermWorkspace;
-        permWsInput.addEventListener("input", () => {
-          draftPermWorkspace = permWsInput.value;
-        });
-        const createPermBtn = doc.createElement("button");
-        createPermBtn.type = "button";
-        createPermBtn.className = "gem-bridge-btn gem-bridge-btn--primary";
-        createPermBtn.setAttribute("data-action", "create-perm-token");
-        createPermBtn.textContent = busyActions.has("createPerm") ? "创建中…" : "创建永久令牌";
-        createPermBtn.disabled = busyActions.has("createPerm");
-        createPermBtn.addEventListener("click", () => {
-          void handleCreateToken(activeHost, {
-            tokenType: "perm",
-            label: permLabelInput.value.trim(),
-            workspaceDir: permWsInput.value.trim(),
-          });
-        });
-        permControls.appendChild(permLabelInput);
-        permControls.appendChild(createPermBtn);
-        permBox.appendChild(permControls);
-        permBox.appendChild(permWsInput);
-
-        createGrid.appendChild(tmpBox);
-        createGrid.appendChild(permBox);
-        tokCard.appendChild(createGrid);
-
-        // Token List (MASKED ONLY — NEVER plaintext!)
-        const tokList = tokensByHost.get(activeHost.hostId) || [];
+        // Token List (Active & non-deleted only, MASKED ONLY — NEVER plaintext!)
+        const tokList = (tokensByHost.get(activeHost.hostId) || []).filter((t) => !t.revoked);
         const listWrap = doc.createElement("div");
         listWrap.className = "gem-bridge-token-list";
         if (tokList.length === 0) {
           const noTok = doc.createElement("div");
           noTok.className = "gem-bridge-list-empty";
-          noTok.textContent = "暂无访问令牌，点击上方按钮或「一键复制连接提示词」即可创建。";
+          noTok.textContent = "暂无访问密钥，选择上方有效期后点击按钮即可生成。";
           listWrap.appendChild(noTok);
         } else {
           for (const tok of tokList) {
@@ -1449,7 +1439,7 @@ export function createBridgeSettingsView({
             typeTag.textContent = tok.tokenType === "perm" ? "永久" : "临时";
             const lbl = doc.createElement("span");
             lbl.className = "gem-bridge-token-label";
-            lbl.textContent = tok.label || (tok.tokenType === "perm" ? "永久访问令牌" : "临时访问令牌");
+            lbl.textContent = tok.label || (tok.tokenType === "perm" ? "永久访问密钥" : "临时访问密钥");
             const maskCode = doc.createElement("code");
             maskCode.className = "gem-bridge-token-mask";
             maskCode.textContent = tok.tokenMask;
@@ -1459,8 +1449,8 @@ export function createBridgeSettingsView({
 
             const line2 = doc.createElement("div");
             line2.className = "gem-bridge-token-line2";
-            const statusTxt = tok.revoked ? "已吊销" : tok.expired ? "已过期" : "有效";
-            const expTxt = tok.tokenType === "perm" ? "永不过期（可随时吊销）" : `过期：${formatTs(tok.expiresAt)}`;
+            const statusTxt = tok.expired ? "已过期" : "有效";
+            const expTxt = tok.tokenType === "perm" ? "永不过期" : `过期：${formatTs(tok.expiresAt)}`;
             const wsTxt = tok.workspaceDir ? ` · 限定目录：${tok.workspaceDir}` : "";
             line2.textContent = `状态：${statusTxt} · ${expTxt}${wsTxt} · 最近使用：${formatTs(tok.lastUsedAt)}`;
 
@@ -1470,15 +1460,13 @@ export function createBridgeSettingsView({
 
             const act = doc.createElement("div");
             act.className = "gem-bridge-token-act";
-            if (!tok.revoked) {
-              const revBtn = doc.createElement("button");
-              revBtn.type = "button";
-              revBtn.className = "gem-bridge-btn gem-bridge-btn--danger-subtle";
-              revBtn.setAttribute("data-revoke-token", tok.tokenId);
-              revBtn.textContent = "吊销";
-              revBtn.addEventListener("click", () => void handleRevokeToken(activeHost, tok));
-              act.appendChild(revBtn);
-            }
+            const revBtn = doc.createElement("button");
+            revBtn.type = "button";
+            revBtn.className = "gem-bridge-btn gem-bridge-btn--danger-subtle";
+            revBtn.setAttribute("data-revoke-token", tok.tokenId);
+            revBtn.textContent = "删除";
+            revBtn.addEventListener("click", () => void handleRevokeToken(activeHost, tok));
+            act.appendChild(revBtn);
             row.appendChild(act);
             listWrap.appendChild(row);
           }
