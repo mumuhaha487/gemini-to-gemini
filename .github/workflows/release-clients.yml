@@ -296,9 +296,15 @@ jobs:
               echo "Removing legacy asset: $old"
               gh release delete-asset "$TAG" "$old" -R "$REPO" --yes || true
             done
-            gh release edit "$TAG" -R "$REPO" --title "GTG Clients $TAG" --notes-file release-notes.md
+            gh release edit "$TAG" -R "$REPO" --draft=false --latest --title "GTG Clients $TAG" --notes-file release-notes.md
             gh release upload "$TAG" "${ASSETS[@]}" -R "$REPO" --clobber
           else
             echo "Creating new release $TAG..."
-            gh release create "$TAG" "${ASSETS[@]}" -R "$REPO" --title "GTG Clients $TAG" --notes-file release-notes.md --target "${{ github.sha }}"
+            gh release create "$TAG" "${ASSETS[@]}" -R "$REPO" --latest --title "GTG Clients $TAG" --notes-file release-notes.md --target "${{ github.sha }}"
+          fi
+          IS_DRAFT=$(gh release view "$TAG" -R "$REPO" --json isDraft --jq '.isDraft')
+          echo "Verified published release $TAG isDraft=$IS_DRAFT"
+          if [ "$IS_DRAFT" != "false" ]; then
+            echo "ERROR: Release $TAG is still a draft!" >&2
+            exit 1
           fi
