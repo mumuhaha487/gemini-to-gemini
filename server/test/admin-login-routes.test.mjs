@@ -423,6 +423,7 @@ async function startTestServer({
   harnessOpts = {},
   activeUploadsCount = 2,
   heartbeatIntervalMs = 5000,
+  removeDirFn = null,
 } = {}) {
   const ctx = createIsolatedDb("srv");
   const events = [];
@@ -480,6 +481,7 @@ async function startTestServer({
     reclaimProfileLockFn: harness.reclaimFn,
     slotsDir: ctx.slotsDir,
     cacheBaseDir: ctx.cacheDir,
+    ...(removeDirFn ? { removeDirFn } : {}),
   });
 
   const app = express();
@@ -1355,7 +1357,20 @@ test("Pre-JSON mount order (matching server.mjs): sendBeacon stop variants retur
 });
 
 test("Group3-#13: DELETE /api/admin/slots/:id surfaces disk cleanup failure, tracks retryable task inside slotsRoot, and succeeds once unlocked", async () => {
-  const srv = await startTestServer();
+  let simulateLockedOnPosix = process.platform !== "win32";
+  const srv = await startTestServer({
+    removeDirFn:
+      process.platform === "win32"
+        ? null
+        : (targetDir) => {
+            if (simulateLockedOnPosix) {
+              const err = new Error("EBUSY: resource busy or locked");
+              err.code = "EBUSY";
+              throw err;
+            }
+            fs.rmSync(targetDir, { recursive: true, force: true });
+          },
+  });
   let holderProc = null;
   try {
     const sCreate = await rawHttpRequest(srv.baseUrl, "POST", "/api/admin/slots", {
@@ -1369,17 +1384,19 @@ test("Group3-#13: DELETE /api/admin/slots/:id surfaces disk cleanup failure, tra
     const lockFile = path.join(profileDir, "SingletonLock.dat");
     fs.writeFileSync(lockFile, "locked-by-test");
 
-    // Spawn an isolated child process with cwd=profileDir (OS-level directory lock on Windows -> real EBUSY on fs.rmSync!)
-    const { spawn } = await import("node:child_process");
-    holderProc = spawn(process.execPath, ["-e", "process.stdout.write('READY'); setInterval(() => {}, 60000);"], {
-      cwd: profileDir,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    await new Promise((resolve, reject) => {
-      holderProc.stdout.once("data", () => resolve());
-      holderProc.once("error", reject);
-      setTimeout(resolve, 1500);
-    });
+    if (process.platform === "win32") {
+      // Spawn an isolated child process with cwd=profileDir (OS-level directory lock on Windows -> real EBUSY on fs.rmSync!)
+      const { spawn } = await import("node:child_process");
+      holderProc = spawn(process.execPath, ["-e", "process.stdout.write('READY'); setInterval(() => {}, 60000);"], {
+        cwd: profileDir,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      await new Promise((resolve, reject) => {
+        holderProc.stdout.once("data", () => resolve());
+        holderProc.once("error", reject);
+        setTimeout(resolve, 1500);
+      });
+    }
 
     const delRes = await rawHttpRequest(srv.baseUrl, "DELETE", `/api/admin/slots/${slotId}`, {
       token: srv.ctx.adminToken,
@@ -1411,11 +1428,14 @@ test("Group3-#13: DELETE /api/admin/slots/:id surfaces disk cleanup failure, tra
     assert.equal(retryLocked.status, 200);
     assert.equal(retryLocked.json.diskCleaned, false);
 
-    // Release lock -> terminate holder child and wait for exit -> retry now removes residual directory cleanly!
-    const exitWait = new Promise((resolve) => holderProc.once("exit", resolve));
-    holderProc.kill("SIGKILL");
-    await exitWait;
-    holderProc = null;
+    // Release lock -> terminate holder child (Windows) or unlock mock (POSIX) -> retry now removes residual directory cleanly!
+    if (holderProc) {
+      const exitWait = new Promise((resolve) => holderProc.once("exit", resolve));
+      holderProc.kill("SIGKILL");
+      await exitWait;
+      holderProc = null;
+    }
+    simulateLockedOnPosix = false;
 
     const retryUnlocked = await rawHttpRequest(
       srv.baseUrl,

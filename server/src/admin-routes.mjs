@@ -321,6 +321,7 @@ export function createAdminRouter({
   versionChecker = null,
   slotsDir = null,
   cacheBaseDir = "/dev/shm",
+  removeDirFn = null,
 } = {}) {
   const dbHandle = resolveDbHandle(db);
   if (!dbHandle) {
@@ -418,7 +419,11 @@ export function createAdminRouter({
     }
     try {
       if (fs.existsSync(validated.targetDir)) {
-        fs.rmSync(validated.targetDir, { recursive: true, force: true });
+        if (typeof removeDirFn === "function") {
+          removeDirFn(validated.targetDir);
+        } else {
+          fs.rmSync(validated.targetDir, { recursive: true, force: true });
+        }
       }
       if (fs.existsSync(validated.targetDir)) {
         return {
