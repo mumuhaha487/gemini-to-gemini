@@ -22,7 +22,7 @@
 
 1. [Key Features](#1-key-features)
 2. [Quick Start (Docker — Recommended)](#2-quick-start-docker--recommended)
-3. [GTG Windows Desktop Client & Quick Tutorial](#3-gtg-windows-desktop-client--quick-tutorial)
+3. [GTG Windows Desktop Client & Quick Tutorial (⚠️ Remote/Local Bridge currently has many bugs — under repair, may be trimmed or removed)](#3-gtg-windows-desktop-client--quick-tutorial)
 4. [GTG Android Mobile Client](#4-gtg-android-mobile-client)
 5. [Source Deployment (Windows / Linux)](#5-source-deployment-windows--linux)
 6. [Configuration & Reverse Proxy](#6-configuration--reverse-proxy)
@@ -97,6 +97,9 @@ Or with Docker Compose (`git clone https://github.com/mumuhaha487/gemini-to-gemi
 ---
 
 ## 3. GTG Windows Desktop Client & Quick Tutorial
+
+> [!WARNING]
+> **Experimental Feature Notice**: The Windows client's **Remote Connection / Local Bridge** feature currently has numerous known bugs and is still under active repair (**it may be heavily trimmed or removed in future releases**). Regular web-wrapper usage is unaffected.
 
 Download the **GTG** Windows x64 client from [**GitHub Releases**](https://github.com/mumuhaha487/gemini-to-gemini/releases) (automatically built & tested on GitHub Actions `windows-latest`; server is **not** packaged separately—use Docker or source):
 

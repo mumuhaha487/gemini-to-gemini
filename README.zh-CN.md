@@ -22,7 +22,7 @@
 
 1. [核心特性](#1-核心特性)
 2. [Docker 快速部署（推荐）](#2-docker-快速部署推荐)
-3. [GTG Windows 电脑端下载与快速连接教程](#3-gtg-windows-电脑端下载与快速连接教程)
+3. [GTG Windows 电脑端下载与快速连接教程（⚠️ 远程连接/本机桥接功能目前 Bug 较多，修复中且后续可能阉割）](#3-gtg-windows-电脑端下载与快速连接教程)
 4. [GTG Android 手机客户端](#4-gtg-android-手机客户端)
 5. [源码部署（Windows / Linux）](#5-源码部署windows--linux)
 6. [常用环境变量与反向代理](#6-常用环境变量与反向代理)
@@ -97,6 +97,9 @@ docker run -d \
 ---
 
 ## 3. GTG Windows 电脑端下载与快速连接教程
+
+> [!WARNING]
+> **实验功能警告**：Windows 电脑端的 **远程连接 / 本机桥接（Local Bridge）** 功能目前仍存在较多 Bug，正在排查修复中，**后续不排除精简甚至移除（阉割）该功能**。如仅需日常使用，建议直接使用 Web 端或仅将桌面端作为普通网页套壳客户端使用。
 
 前往 [**GitHub Releases 页面**](https://github.com/mumuhaha487/gemini-to-gemini/releases)（或点击网页端右上角 **「获取客户端」**）下载 **GTG** Windows x64 客户端（由 GitHub Actions 自动测试并构建，所有客户端产物均带 `client` 后缀；服务端因依赖较多不单独打包，请使用 Docker 或源码部署）：
 
