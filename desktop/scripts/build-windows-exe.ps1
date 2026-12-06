@@ -1,10 +1,11 @@
 ﻿# Build & Release Packaging Script for Gemini Desktop (Windows x64)
-# Produces BOTH:
-#   1. Windows NSIS Installer: Gemini-Desktop-<ver>-x64-setup.exe
-#   2. Portable Archive:       Gemini-Desktop-<ver>-x64-portable.zip
+# Produces ALL THREE Windows distribution formats + SHA256SUMS.txt:
+#   1. Standalone Executable:  Gemini-Desktop-<ver>-x64.exe (self-contained on MSVC builds)
+#   2. Windows NSIS Installer: Gemini-Desktop-<ver>-x64-setup.exe
+#   3. Portable Archive:       Gemini-Desktop-<ver>-x64-portable.zip
 param(
   [string]$OutDir = "",
-  [string]$Version = "1.5.2",
+  [string]$Version = "",
   [switch]$SkipTests
 )
 
@@ -14,6 +15,15 @@ $CargoToml = Join-Path $DesktopDir "src-tauri\Cargo.toml"
 $IconPath = Join-Path $DesktopDir "src-tauri\icons\icon.ico"
 $NsiScript = Join-Path $PSScriptRoot "installer.nsi"
 $StopScriptPath = Join-Path $PSScriptRoot "stop-target-instance.ps1"
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  $CargoContent = Get-Content $CargoToml -Raw
+  if ($CargoContent -match '(?m)^version\s*=\s*"([^"]+)"') {
+    $Version = $Matches[1]
+  } else {
+    throw "Could not determine version from $CargoToml; pass -Version explicitly."
+  }
+}
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
   $OutDir = Join-Path $DesktopDir "release"
@@ -56,6 +66,8 @@ Gemini Desktop v$Version (Windows x64) — 使用说明
    - 双击即可向导式安装至 %LOCALAPPDATA%\GeminiDesktop（无需管理员 UAC 权限），自动创建桌面与开始菜单快捷方式及 Windows 卸载入口。
 2. 免安装压缩包版本（Gemini-Desktop-$Version-x64-portable.zip）
    - 解压到任意英文或中文目录后，直接双击 gemini-desktop.exe 即可运行。
+3. 单文件可执行程序（Gemini-Desktop-$Version-x64.exe）
+   - GitHub Actions MSVC 正式构建版本已静态链接 WebView2 Loader，下载后直接双击即可运行，无需安装或额外 DLL。
 
 二、首次使用配置
 1. 首次启动后，在「1. 公网服务器地址」输入您部署的 Gemini Web 地址（例如 https://gemini.example.com 或 http://192.168.x.x:18848），点击「保存并加密应用」并进入工作台。
@@ -70,6 +82,12 @@ Gemini Desktop v$Version (Windows x64) — 使用说明
 - 系统要求：Windows 10 / 11 (x64)，内置或已安装 Microsoft Edge WebView2 Runtime。
 "@
 [System.IO.File]::WriteAllText($UsageGuidePath, $UsageText, [System.Text.UTF8Encoding]::new($true))
+
+# 0. Copy Standalone Executable (.exe)
+$StandaloneExe = Join-Path $OutDir "Gemini-Desktop-$Version-x64.exe"
+Copy-Item $ExePath $StandaloneExe -Force
+$StandaloneMb = [Math]::Round((Get-Item $StandaloneExe).Length / 1MB, 2)
+Write-Host "[Gemini Desktop] Standalone EXE ready: $StandaloneExe ($StandaloneMb MB)"
 
 # 1. Build Portable ZIP package
 $PortableStage = Join-Path $env:TEMP ("gemini-desktop-portable-" + [Guid]::NewGuid().ToString("N"))
@@ -97,6 +115,8 @@ $MakensisPath = if ($MakensisCmd) {
   "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe"
 } elseif (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
   "C:\Program Files (x86)\NSIS\makensis.exe"
+} elseif (Test-Path "C:\Program Files\NSIS\makensis.exe") {
+  "C:\Program Files\NSIS\makensis.exe"
 } else {
   ""
 }
@@ -130,4 +150,19 @@ Remove-Item $UsageGuidePath -Force -ErrorAction SilentlyContinue
 
 $SetupMb = [Math]::Round((Get-Item $InstallerExe).Length / 1MB, 2)
 Write-Host "[Gemini Desktop] Windows NSIS Installer ready: $InstallerExe ($SetupMb MB)"
+
+# 3. Generate SHA256SUMS.txt for all produced artifacts
+$ArtifactFiles = @(
+  $StandaloneExe,
+  $InstallerExe,
+  $PortableZip
+)
+$ChecksumLines = foreach ($f in $ArtifactFiles) {
+  $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+  "$hash  $(Split-Path -Leaf $f)"
+}
+$ChecksumPath = Join-Path $OutDir "SHA256SUMS.txt"
+[System.IO.File]::WriteAllText($ChecksumPath, ($ChecksumLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+Write-Host "[Gemini Desktop] Checksums ready: $ChecksumPath"
+
 Get-ChildItem $OutDir | Select-Object Name, Length, LastWriteTime

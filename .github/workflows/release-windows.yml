@@ -1,0 +1,207 @@
+name: Release Windows Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.5.2; defaults to v<desktop version>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release-windows:
+    name: Build & Publish Windows x64 Desktop
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          $pkg = Get-Content "desktop/package.json" -Raw | ConvertFrom-Json
+          $pkgVer = [string]$pkg.version
+          $inputTag = "${{ inputs.tag }}".Trim()
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ($inputTag) {
+            $tag = $inputTag
+          } else {
+            $tag = "v$pkgVer"
+          }
+          $ver = $tag -replace '^v', ''
+          Write-Host "Resolved release tag: $tag (version: $ver, desktop/package.json: $pkgVer)"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Rust (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Ensure NSIS (makensis) is installed
+        run: |
+          $candidates = @(
+            (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\NSIS\makensis.exe",
+            "C:\Program Files\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          if (-not $candidates) {
+            Write-Host "NSIS not found; installing via Chocolatey..."
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $candidates = @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe"
+            ) | Where-Object { Test-Path $_ }
+          }
+
+          if (-not $candidates) {
+            throw "makensis.exe still not found after installation."
+          }
+
+          $nsisDir = Split-Path -Parent $candidates[0]
+          Write-Host "Using NSIS from: $($candidates[0])"
+          $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & $candidates[0] /VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run desktop JS and NSIS process-guard tests
+        run: |
+          node --test desktop/test/form-logic.test.mjs desktop/test/installer-process-guard.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows EXE, NSIS Installer, and Portable ZIP
+        run: |
+          $outDir = Join-Path "${{ github.workspace }}" "dist-release"
+          powershell -NoProfile -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -Version "${{ steps.meta.outputs.version }}" -OutDir $outDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify artifacts and standalone MSVC static linkage
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = Join-Path "${{ github.workspace }}" "dist-release"
+          $standaloneExe = Join-Path $outDir "Gemini-Desktop-$ver-x64.exe"
+          $setupExe = Join-Path $outDir "Gemini-Desktop-$ver-x64-setup.exe"
+          $portableZip = Join-Path $outDir "Gemini-Desktop-$ver-x64-portable.zip"
+          $checksumFile = Join-Path $outDir "SHA256SUMS.txt"
+
+          foreach ($f in @($standaloneExe, $setupExe, $portableZip)) {
+            if (-not (Test-Path $f)) { throw "Missing expected artifact: $f" }
+            $len = (Get-Item $f).Length
+            if ($len -lt 500000) { throw "Artifact unexpectedly small ($len bytes): $f" }
+            Write-Host "OK: $(Split-Path -Leaf $f) ($len bytes)"
+          }
+          if (-not (Test-Path $checksumFile)) { throw "Missing SHA256SUMS.txt" }
+          Write-Host "`n--- SHA256SUMS.txt ---"
+          Get-Content $checksumFile
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*Hostx64\x64\dumpbin.exe" } | Select-Object -First 1
+              if ($dumpbin) {
+                $deps = & $dumpbin.FullName /dependents $standaloneExe | Out-String
+                Write-Host "`n--- PE DLL Dependents ---`n$deps"
+                if ($deps -match 'WebView2Loader\.dll') {
+                  throw "Standalone EXE dynamically depends on WebView2Loader.dll; expected static MSVC WebView2LoaderStatic.lib linkage!"
+                }
+              }
+            }
+          }
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-desktop-${{ steps.meta.outputs.version }}-windows-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with Windows artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = Join-Path "${{ github.workspace }}" "dist-release"
+          $checksums = (Get-Content (Join-Path $outDir "SHA256SUMS.txt") -Raw).Trim()
+
+          $notesTemplate = @'
+          ## Gemini Desktop __TAG__ (Windows x64)
+
+          由 GitHub Actions (`windows-latest` MSVC x64) 自动测试并构建发布。
+
+          ### 下载说明
+          | 发行文件 | 说明 |
+          | :--- | :--- |
+          | `Gemini-Desktop-__VER__-x64.exe` | **单文件可执行程序**：静态链接 WebView2 Loader，下载后直接双击即可运行，无需安装或额外 DLL。 |
+          | `Gemini-Desktop-__VER__-x64-setup.exe` | **Windows 安装包（NSIS）**：中英文向导式安装至 `%LOCALAPPDATA%\GeminiDesktop`（无需管理员 UAC 权限），自动创建快捷方式与卸载入口，覆盖升级/卸载仅按目标安装路径退出对应实例。 |
+          | `Gemini-Desktop-__VER__-x64-portable.zip` | **免安装压缩包**：绿色便携版，解压后双击 `gemini-desktop.exe` 即可运行（附 `README.txt` 使用说明）。 |
+          | `SHA256SUMS.txt` | 所有 Windows 发行文件的 SHA-256 校验值。 |
+
+          ### SHA-256 Checksums
+          ```text
+          __CHECKSUMS__
+          ```
+
+          ### Docker 多架构镜像
+          - AMD64 (`linux/amd64`): `mumuemhaha/gemini-to-gemini:__VER__` / `mumuemhaha/gemini-to-gemini:latest`
+          - ARM64 (`linux/arm64`): `mumuemhaha/gemini-to-gemini:__VER__-arm64` / `mumuemhaha/gemini-to-gemini:latest-arm64`
+          '@
+          $notes = $notesTemplate.Replace('__TAG__', $tag).Replace('__VER__', $ver).Replace('__CHECKSUMS__', $checksums)
+
+          $notesFile = Join-Path $outDir "release-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $assets = @(
+            (Join-Path $outDir "Gemini-Desktop-$ver-x64.exe"),
+            (Join-Path $outDir "Gemini-Desktop-$ver-x64-setup.exe"),
+            (Join-Path $outDir "Gemini-Desktop-$ver-x64-portable.zip"),
+            (Join-Path $outDir "SHA256SUMS.txt")
+          )
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag 2>&1 | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            Write-Host "Updating existing release $tag..."
+            gh release edit $tag --title "Gemini-to-Gemini $tag" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Creating new release $tag..."
+            gh release create $tag @assets --title "Gemini-to-Gemini $tag" --notes-file $notesFile --target "${{ github.sha }}"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
