@@ -305,13 +305,47 @@ async fn post_result_to_master(
     Ok(())
 }
 
+/// Reconciles server poll `host` metadata with local `DesktopConfig`.
+/// Returns `true` when local explicit pause/resume state is STILL pending sync and disagrees with the server's stale `paused` value,
+/// signaling the worker to retry `sync_pause_to_server` while strictly preserving local `cfg.paused`!
+pub fn apply_server_poll_host_state(cfg: &mut DesktopConfig, host_val: &Value) -> bool {
+    let mut needs_pause_resync = false;
+    if let Some(p) = host_val.get("paused").and_then(|v| v.as_bool()) {
+        if cfg.pause_sync_pending {
+            if p == cfg.paused {
+                // Server already reflects our local state -> reconciled!
+                cfg.pause_sync_pending = false;
+            } else {
+                // CRITICAL (Group2-#8): NEVER let a stale server poll response undo an unsynced local pause/resume!
+                needs_pause_resync = true;
+            }
+        } else if p != cfg.paused {
+            cfg.paused = p;
+            cfg.pause_source = if p {
+                "remote".to_string()
+            } else {
+                String::new()
+            };
+        }
+    }
+    if let Some(pm) = host_val.get("permissionMode").and_then(|v| v.as_str()) {
+        cfg.permission_mode = PermissionMode::from_wire(pm);
+    }
+    if let Some(sc) = host_val.get("accessScope").and_then(|v| v.as_str()) {
+        cfg.access_scope = sc.to_string();
+    }
+    needs_pause_resync
+}
+
 /// Spawns the resilient background HTTP Long-Polling & Heartbeat daemon.
 /// Runs continuously even when the desktop window is closed/minimized to the system tray!
 pub fn spawn_bridge_worker(
     config_arc: Arc<Mutex<DesktopConfig>>,
     worker_arc: Arc<Mutex<BridgeWorkerState>>,
+    pause_sync_error_arc: Arc<Mutex<String>>,
     reload_notify: Arc<Notify>,
     on_status_change: Arc<dyn Fn() + Send + Sync>,
+    persist_if_healthy: Arc<dyn Fn(&DesktopConfig) -> Result<(), String> + Send + Sync>,
 ) {
     // 1. Background 15s heartbeat loop (guarantees online status within 35s threshold even during long execs)
     let cfg_hb = Arc::clone(&config_arc);
@@ -398,6 +432,45 @@ pub fn spawn_bridge_worker(
                 String::new()
             };
 
+            // If a local pause/resume change is pending server acknowledgement, retry syncing BEFORE polling!
+            if cfg.pause_sync_pending {
+                match sync_pause_to_server(&cfg, cfg.paused).await {
+                    Ok(_) => {
+                        let updated_cfg = {
+                            let mut cg = config_arc.lock().await;
+                            if cg.host_id == cfg.host_id
+                                && cg.server_url == cfg.server_url
+                                && cg.paused == cfg.paused
+                            {
+                                cg.pause_sync_pending = false;
+                                Some(cg.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(c_save) = updated_cfg {
+                            let _ = persist_if_healthy(&c_save);
+                        }
+                        pause_sync_error_arc.lock().await.clear();
+                        {
+                            let mut w = worker_arc.lock().await;
+                            w.push_log(
+                                "pause_sync",
+                                if cfg.paused { "pause" } else { "resume" },
+                                "ok",
+                                "已成功将本地暂停/恢复状态补同步至服务器",
+                                0,
+                            );
+                        }
+                        on_status_change();
+                    }
+                    Err(err) => {
+                        *pause_sync_error_arc.lock().await = err;
+                        on_status_change();
+                    }
+                }
+            }
+
             let poll_url = format!(
                 "{}/api/bridge/poll",
                 cfg.server_url.trim_end_matches('/')
@@ -432,17 +505,46 @@ pub fn spawn_bridge_worker(
                     match resp.json::<PollResponse>().await {
                         Ok(parsed) if parsed.ok => {
                             // Only sync server-side fields if the user hasn't switched host/server while poll was parked!
+                            let mut retry_pause_target: Option<DesktopConfig> = None;
+                            let mut persist_reconciled: Option<DesktopConfig> = None;
                             if let Some(host_val) = parsed.host {
                                 let mut cg = config_arc.lock().await;
                                 if cg.host_id == cfg.host_id && cg.server_url == cfg.server_url {
-                                    if let Some(p) = host_val.get("paused").and_then(|v| v.as_bool()) {
-                                        cg.paused = p;
+                                    let was_pending = cg.pause_sync_pending;
+                                    let needs_resync = apply_server_poll_host_state(&mut cg, &host_val);
+                                    if needs_resync {
+                                        retry_pause_target = Some(cg.clone());
+                                    } else if was_pending && !cg.pause_sync_pending {
+                                        persist_reconciled = Some(cg.clone());
                                     }
-                                    if let Some(pm) = host_val.get("permissionMode").and_then(|v| v.as_str()) {
-                                        cg.permission_mode = PermissionMode::from_wire(pm);
+                                }
+                            }
+                            if let Some(c_rec) = persist_reconciled {
+                                let _ = persist_if_healthy(&c_rec);
+                                pause_sync_error_arc.lock().await.clear();
+                            }
+                            if let Some(c_retry) = retry_pause_target {
+                                match sync_pause_to_server(&c_retry, c_retry.paused).await {
+                                    Ok(_) => {
+                                        let to_save = {
+                                            let mut cg = config_arc.lock().await;
+                                            if cg.host_id == c_retry.host_id
+                                                && cg.server_url == c_retry.server_url
+                                                && cg.paused == c_retry.paused
+                                            {
+                                                cg.pause_sync_pending = false;
+                                                Some(cg.clone())
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(cs) = to_save {
+                                            let _ = persist_if_healthy(&cs);
+                                        }
+                                        pause_sync_error_arc.lock().await.clear();
                                     }
-                                    if let Some(sc) = host_val.get("accessScope").and_then(|v| v.as_str()) {
-                                        cg.access_scope = sc.to_string();
+                                    Err(err) => {
+                                        *pause_sync_error_arc.lock().await = err;
                                     }
                                 }
                             }
@@ -459,6 +561,35 @@ pub fn spawn_bridge_worker(
                                 let live_cfg = config_arc.lock().await.clone();
                                 if live_cfg.host_id != cfg.host_id || live_cfg.server_url != cfg.server_url {
                                     break;
+                                }
+                                // Hard local pause guard: NEVER execute commands while locally paused (even if pause sync failed!)
+                                if live_cfg.paused {
+                                    let denied = BridgeExecutionResult {
+                                        call_id: call.call_id.clone(),
+                                        status: "denied".to_string(),
+                                        exit_code: None,
+                                        duration_ms: 0,
+                                        truncated: false,
+                                        output: String::new(),
+                                        stderr: "本机桥接当前处于暂停状态，已拒绝执行远端指令".to_string(),
+                                        reason: "host_paused_locally".to_string(),
+                                    };
+                                    {
+                                        let mut w = worker_arc.lock().await;
+                                        w.push_log(&call.call_id, &call.action, "denied", "本机已暂停接入，拒绝执行", 0);
+                                    }
+                                    let _ = post_result_to_master(
+                                        &client,
+                                        &live_cfg.server_url,
+                                        live_cfg.host_id.trim(),
+                                        host_secret.trim(),
+                                        &mac_key,
+                                        &call.dispatch_id,
+                                        &denied,
+                                    )
+                                    .await;
+                                    on_status_change();
+                                    continue;
                                 }
 
                                 // Idempotency key prefers unique server dispatch_id so sequential chats reusing "step_001" NEVER collide!

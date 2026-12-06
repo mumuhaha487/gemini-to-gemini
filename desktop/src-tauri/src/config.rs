@@ -94,6 +94,13 @@ pub struct DesktopConfig {
     pub transport_mode: String,
     #[serde(default)]
     pub paused: bool,
+    /// Origin of the current pause state: "" (none), "local" (explicit user action on desktop), or "remote" (server-initiated).
+    #[serde(default)]
+    pub pause_source: String,
+    /// True while an explicit local pause/resume change has NOT yet been acknowledged by the remote server.
+    /// While true, stale `host.paused` values from `/api/bridge/poll` MUST NEVER overwrite local `paused`!
+    #[serde(default)]
+    pub pause_sync_pending: bool,
     #[serde(default = "default_panel_width")]
     pub panel_width: u32,
 }
@@ -132,6 +139,8 @@ impl Default for DesktopConfig {
             access_scope: default_access_scope(),
             transport_mode: default_transport_mode(),
             paused: false,
+            pause_source: String::new(),
+            pause_sync_pending: false,
             panel_width: default_panel_width(),
         }
     }
@@ -177,6 +186,11 @@ impl DesktopConfig {
         self.host_secret_dpapi.clear();
         self.host_secret_salt.clear();
         self.bound_server_origin.clear();
+        self.pause_sync_pending = false;
+        if self.pause_source == "remote" {
+            self.paused = false;
+            self.pause_source.clear();
+        }
     }
 
     pub fn set_host_secret_plaintext(&mut self, plaintext: &str) -> Result<(), String> {
@@ -213,6 +227,8 @@ pub struct PublicConfigDto {
     pub transport_mode: String,
     pub supported_transports: Vec<String>,
     pub paused: bool,
+    pub pause_source: String,
+    pub pause_sync_pending: bool,
 }
 
 impl From<&DesktopConfig> for PublicConfigDto {
@@ -231,6 +247,8 @@ impl From<&DesktopConfig> for PublicConfigDto {
             transport_mode: normalize_transport_mode(&c.transport_mode).0,
             supported_transports: vec![SUPPORTED_TRANSPORT_HTTP_POLL.to_string()],
             paused: c.paused,
+            pause_source: c.pause_source.clone(),
+            pause_sync_pending: c.pause_sync_pending,
         }
     }
 }

@@ -1697,3 +1697,141 @@ test("9. 回归验证：上传进度保活输入框、Task 高频帧原地刷新
     store.destroy();
   }
 });
+
+test("Group2-#9: cancelQueue sends strictly 1 stop request, never claims cancelled on failure, preserves requestId for retry, and taskPanel pause distinguishes local vs server stop", async () => {
+  const { doc, win } = createFakeDom();
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: { user: { id: "u9b", role: "user" }, cid: "conv-q9" },
+  });
+  const drafts = createDraftStore({ storage: createMemoryStorage() });
+  const overlays = createOverlayManager({ doc, win, autoAttach: true });
+
+  const container = doc.createElement("div");
+  const taskHost = doc.createElement("div");
+  doc.body.appendChild(container);
+  doc.body.appendChild(taskHost);
+
+  const stopRequests = [];
+  let failStopWith = null;
+  const mockApi = {
+    uploadFileStream: () => ({ uploadId: "u", promise: Promise.resolve({}), cancel: async () => {} }),
+    cancelFileUpload: async () => ({ ok: true }),
+    async stopGeneration(payload) {
+      stopRequests.push(payload);
+      if (failStopWith) {
+        throw failStopWith;
+      }
+      return { ok: true, stopped: true };
+    },
+    openTaskStream: () => ({ abort() {}, done: Promise.resolve() }),
+    takeoverTask: async () => ({ ok: true }),
+    releaseTask: async () => ({ ok: true }),
+    forwardTaskInput: async () => ({ ok: true }),
+  };
+
+  // Case A: When parent provides onCancelQueue (exact pattern of main.js:3668), 1 click MUST send strictly 1 stopGeneration request!
+  const composer = createComposer({
+    container,
+    store,
+    drafts,
+    overlays,
+    api: mockApi,
+    doc,
+    win,
+    onCancelQueue: async ({ requestId, cid }) => {
+      await mockApi.stopGeneration({ requestId, cid });
+      return { ok: true, cancelled: true, localStopped: true, serverStopped: true, requestId, cid };
+    },
+    onStop: async ({ requestId, cid }) => {
+      try {
+        await mockApi.stopGeneration({ requestId, cid });
+        return { ok: true, localStopped: true, serverStopped: true, requestId, cid };
+      } catch (err) {
+        return { ok: false, localStopped: true, serverStopped: false, requestId, cid, error: err };
+      }
+    },
+  });
+
+  store.beginStream({ userId: "u9b", cid: "conv-q9", requestId: "req-q-001" });
+  store.setQueueState({ userId: "u9b", cid: "conv-q9", requestId: "req-q-001", position: 2, aheadCount: 2 });
+
+  const resOk = await composer.cancelQueue();
+  assert.equal(stopRequests.length, 1, "one cancel click MUST send strictly 1 stopGeneration request (no duplicate call!)");
+  assert.equal(resOk.cancelled, true);
+  assert.equal(resOk.serverStopped, true);
+  assert.equal(store.getState().queueState, null);
+
+  // Case B: Server rejects/times out cancelQueue -> MUST NOT claim cancelled=true, MUST preserve original requestId for retry!
+  stopRequests.length = 0;
+  failStopWith = new Error("504 Gateway Timeout");
+  store.beginStream({ userId: "u9b", cid: "conv-q9", requestId: "req-q-002" });
+  store.setQueueState({ userId: "u9b", cid: "conv-q9", requestId: "req-q-002", position: 4, aheadCount: 4 });
+
+  const resFail = await composer.cancelQueue();
+  assert.equal(stopRequests.length, 1, "failed cancel MUST still send strictly 1 request (no fallback duplicate!)");
+  assert.equal(resFail.cancelled, false, "MUST NOT claim cancelled=true when server rejected/timed out");
+  assert.equal(resFail.serverStopped, false);
+  assert.equal(store.getState().queueState?.requestId, "req-q-002", "MUST preserve original requestId so user can retry & reconcile");
+
+  // Retry after network recovers -> reuses EXACT same req-q-002 and succeeds!
+  failStopWith = null;
+  const resRetry = await composer.cancelQueue();
+  assert.equal(stopRequests.length, 2);
+  assert.equal(stopRequests[1].requestId, "req-q-002", "retry MUST reconcile with original requestId");
+  assert.equal(resRetry.cancelled, true);
+  assert.equal(resRetry.serverStopped, true);
+  assert.equal(store.getState().queueState, null);
+
+  // Case C: Normal stopGeneration when server rejects -> distinguishes localStopped=true vs serverStopped=false, no duplicate request!
+  stopRequests.length = 0;
+  failStopWith = new Error("Offline");
+  store.beginStream({ userId: "u9b", cid: "conv-q9", requestId: "req-s-003" });
+  const stopFailRes = await composer.stopGeneration();
+  assert.equal(stopRequests.length, 1, "failed stopGeneration must NOT issue duplicate fallback call");
+  assert.equal(stopFailRes.localStopped, true);
+  assert.equal(stopFailRes.serverStopped, false);
+
+  // Case D: Task panel pauseTask when server stop fails -> MUST NOT mark paused=true or toast fake '任务已暂停'!
+  const taskPanel = createTaskPanel({
+    container: taskHost,
+    store,
+    overlays,
+    api: mockApi,
+    doc,
+    win,
+    onPauseTask: async ({ requestId, cid }) => {
+      try {
+        await mockApi.stopGeneration({ requestId, cid });
+        return { ok: true, localStopped: true, serverStopped: true, requestId, cid };
+      } catch (err) {
+        return { ok: false, localStopped: true, serverStopped: false, requestId, cid, error: err };
+      }
+    },
+  });
+  taskPanel.open({ cid: "conv-q9" });
+  store.beginStream({ userId: "u9b", cid: "conv-q9", requestId: "req-t-004" });
+  const pauseFail = await taskPanel.pauseTask();
+  assert.equal(pauseFail.ok, false);
+  assert.equal(pauseFail.serverStopped, false);
+  assert.equal(taskPanel.getState().paused, false, "taskPanel must NOT claim paused when server stop failed");
+  assert.equal(
+    overlays.getActiveToasts().some((t) => t.message === "任务已暂停"),
+    false,
+    "must NOT toast fake success on failed pause"
+  );
+
+  // When server succeeds -> pauseTask succeeds cleanly with single toast
+  failStopWith = null;
+  const pauseOk = await taskPanel.pauseTask();
+  assert.equal(pauseOk.ok, true);
+  assert.equal(pauseOk.serverStopped, true);
+  assert.equal(taskPanel.getState().paused, true);
+
+  taskPanel.destroy();
+  composer.destroy();
+  overlays.destroy();
+  store.destroy();
+});

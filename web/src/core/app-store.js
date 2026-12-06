@@ -924,7 +924,7 @@ export function createAppStore(options = {}) {
     });
   }
 
-  function setQueueState({ userId, cid, requestId, position = 0, aheadCount = 0 } = {}) {
+  function setQueueState({ userId, cid, requestId, position = 0, aheadCount = 0, cancelError = "" } = {}) {
     if (!isActiveStreamValid(userId, cid, requestId)) return false;
     const safePos = Number.isFinite(Number(position)) ? Math.max(0, Math.floor(Number(position))) : 0;
     const safeAhead = Number.isFinite(Number(aheadCount)) ? Math.max(0, Math.floor(Number(aheadCount))) : safePos;
@@ -935,10 +935,26 @@ export function createAppStore(options = {}) {
         requestId: normalizeId(requestId),
         position: safePos,
         aheadCount: safeAhead,
+        cancelError: String(cancelError || "").trim(),
       },
       activeStream: {
         ...state.activeStream,
         phase: "queued",
+      },
+    });
+    return true;
+  }
+
+  function markQueueCancelError(requestId, cancelError = "") {
+    if (!state.queueState) return false;
+    const targetReqId = normalizeId(requestId);
+    if (targetReqId && state.queueState.requestId && targetReqId !== state.queueState.requestId) {
+      return false;
+    }
+    commit({
+      queueState: {
+        ...state.queueState,
+        cancelError: String(cancelError || "").trim(),
       },
     });
     return true;
@@ -1182,6 +1198,7 @@ export function createAppStore(options = {}) {
     updateStreamPhase,
     endStream,
     setQueueState,
+    markQueueCancelError,
     clearQueueState,
     setMode,
     setModel,

@@ -995,29 +995,66 @@ export function createTaskPanel(options = {}) {
   }
 
   async function pauseTask() {
-    if (destroyed || !isOpen) return { ok: false, paused: false };
+    if (destroyed || !isOpen) return { ok: false, paused: false, localStopped: false, serverStopped: false };
     const st = store.getState();
     const requestId = String(st.activeStream?.requestId || "").trim();
     const targetCid = activeCid || st.cid;
     try {
+      let localStopped = true;
+      let serverStopped = true;
+      let rawErr = null;
       if (onPauseTask) {
-        await onPauseTask({ cid: targetCid, requestId });
+        const res = await onPauseTask({ cid: targetCid, requestId, fromTaskPanel: true });
+        if (res && typeof res === "object") {
+          localStopped = res.localStopped !== false;
+          serverStopped = res.serverStopped !== undefined ? Boolean(res.serverStopped) : res.ok !== false;
+          rawErr = res.error || null;
+        } else if (res === false) {
+          serverStopped = false;
+        }
       } else {
         await api.stopGeneration({ cid: targetCid, requestId });
+      }
+      if (!serverStopped) {
+        const translated = translateError(rawErr || new Error("服务端停止失败"), {
+          role: getCurrentRole(),
+          context: "mutation",
+        });
+        overlays.toast("本地已停止画面显示，但服务端停止任务失败，请重试", {
+          type: "error",
+          durationMs: 3600,
+        });
+        render();
+        notifyStateChange();
+        return {
+          ok: false,
+          paused: localPaused,
+          localStopped,
+          serverStopped: false,
+          requestId,
+          error: translated,
+        };
       }
       localPaused = true;
       store.setTaskPaused(true);
       overlays.toast(TASK_EXTENDED_COPY.taskPaused, { type: "info", durationMs: 2400 });
       render();
       notifyStateChange();
-      return { ok: true, paused: true };
+      return { ok: true, paused: true, localStopped, serverStopped: true, requestId };
     } catch (err) {
       const translated = translateError(err, { role: getCurrentRole(), context: "mutation" });
       overlays.toast(translated.message || UI_COPY.feedback.actionRollback, {
         type: "error",
         durationMs: 3200,
       });
-      return { ok: false, paused: localPaused, error: translated };
+      return {
+        ok: false,
+        paused: localPaused,
+        localStopped: false,
+        serverStopped: false,
+        requestId,
+        error: translated,
+      };
     }
   }
 

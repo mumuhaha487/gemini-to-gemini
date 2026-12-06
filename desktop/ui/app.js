@@ -21,6 +21,7 @@
     configStatusTitle: document.getElementById("config-status-title"),
     configStatusDesc: document.getElementById("config-status-desc"),
     configStatusActions: document.getElementById("config-status-actions"),
+    btnRetryWorkspace: document.getElementById("btn-retry-workspace"),
     btnReloadConfig: document.getElementById("btn-reload-config"),
     btnBackupReset: document.getElementById("btn-backup-reset"),
     btnOpenConfigDir: document.getElementById("btn-open-config-dir"),
@@ -261,6 +262,7 @@
     card.className = "card config-status-card";
     els.btnBackupReset.classList.add("is-hidden");
     els.configStatusActions.classList.add("is-hidden");
+    if (els.btnRetryWorkspace) els.btnRetryWorkspace.classList.add("is-hidden");
 
     if (st === "corrupt") {
       card.classList.add("is-corrupt");
@@ -301,6 +303,32 @@
       els.configStatusDesc.textContent =
         "配置文件结构正常，但加密根密钥可能来自其他 Windows 账户或已被破坏。请在下方重新粘贴 Host Secret 或进入工作台重新绑定本机。";
       els.configStatusActions.classList.remove("is-hidden");
+      return;
+    }
+
+    if (snap.remote_workspace_status === "load_failed" || (snap.configured && snap.remote_error)) {
+      card.classList.add("is-corrupt");
+      els.configStatusBadge.textContent = "工作台离线";
+      els.configStatusTitle.textContent = "远程工作台暂不可达，已保留本地配置页面";
+      els.configStatusDesc.textContent =
+        snap.remote_error ||
+        "无法连接到已配置的服务器地址；请检查网络或启动服务后点击「重试连接工作台」。";
+      els.configStatusActions.classList.remove("is-hidden");
+      if (els.btnRetryWorkspace) els.btnRetryWorkspace.classList.remove("is-hidden");
+      return;
+    }
+
+    if (
+      snap.configured &&
+      !snap.has_usable_workspace &&
+      (snap.remote_workspace_status === "loading" ||
+        snap.remote_workspace_status === "window_created")
+    ) {
+      card.classList.add("is-first-run");
+      els.configStatusBadge.textContent = "连接中";
+      els.configStatusTitle.textContent = "正在连接并加载远程工作台…";
+      els.configStatusDesc.textContent =
+        "待页面确认加载完成后「进入工作台」将自动可用；您现在也可以随时修改配置。";
       return;
     }
 
@@ -345,10 +373,23 @@
       els.statusPill.textContent = "配置不可读 · 点此查看";
       els.statusPill.className = "status-pill is-error";
       els.btnPause.textContent = "暂停接入";
+    } else if (cfg.paused && cfg.pause_sync_pending) {
+      els.statusPill.textContent = "已本地暂停 · 待远端同步";
+      els.statusPill.className = "status-pill is-error";
+      els.btnPause.textContent = "恢复接入";
+    } else if (!cfg.paused && cfg.pause_sync_pending) {
+      els.statusPill.textContent = "已本地恢复 · 待远端同步";
+      els.statusPill.className = "status-pill is-error";
+      els.btnPause.textContent = "暂停接入";
     } else if (cfg.paused) {
-      els.statusPill.textContent = "已暂停接入";
+      els.statusPill.textContent =
+        cfg.pause_source === "remote" ? "已由远端暂停" : "已暂停接入";
       els.statusPill.className = "status-pill is-paused";
       els.btnPause.textContent = "恢复接入";
+    } else if (snap.remote_workspace_status === "load_failed") {
+      els.statusPill.textContent = "工作台离线 · 点此重试";
+      els.statusPill.className = "status-pill is-error";
+      els.btnPause.textContent = "暂停接入";
     } else if (wk.connected) {
       els.statusPill.textContent = "桥接在线 · HTTP长轮询";
       els.statusPill.className = "status-pill is-online";
@@ -367,8 +408,15 @@
 
     if (snap.native_error) {
       showGlobalError(`原生窗口/WebView 操作失败：${snap.native_error}`, () => openSettingsDrawer("retry_native"));
+    } else if (snap.pause_sync_error) {
+      showGlobalError(
+        `本地暂停/恢复状态已保存，但远端同步失败（不会被旧轮询撤销）：${snap.pause_sync_error}`,
+        () => retryPauseSync()
+      );
     } else if (snap.remote_error) {
-      showGlobalError(`远程工作台异常：${snap.remote_error}`, () => boot());
+      showGlobalError(`远程工作台连接失败：${snap.remote_error}`, () => retryRemoteWorkspace());
+    } else if (lastGlobalError && retryAction) {
+      clearGlobalError();
     }
 
     if (!formHydrated || !formDirty) {
@@ -693,6 +741,40 @@
       els.btnTestHb.disabled = false;
     }
   });
+
+  async function retryRemoteWorkspace() {
+    uiClickCount += 1;
+    if (!invoke) return;
+    if (els.btnRetryWorkspace) els.btnRetryWorkspace.disabled = true;
+    try {
+      const snap = await invoke("retry_remote_workspace");
+      applyState(snap);
+      if (snap && snap.configured && !snap.has_usable_workspace && !snap.remote_error) {
+        scheduleBootWorkspaceResync(snap);
+      }
+    } catch (e) {
+      showGlobalError(`重试连接工作台失败：${String(e)}`, () => retryRemoteWorkspace());
+    } finally {
+      if (els.btnRetryWorkspace) els.btnRetryWorkspace.disabled = false;
+    }
+  }
+
+  async function retryPauseSync() {
+    uiClickCount += 1;
+    if (!invoke) return;
+    try {
+      const snap = await invoke("retry_pause_sync");
+      applyState(snap);
+    } catch (e) {
+      showGlobalError(`重试同步暂停状态失败：${String(e)}`, () => retryPauseSync());
+    }
+  }
+
+  if (els.btnRetryWorkspace) {
+    els.btnRetryWorkspace.addEventListener("click", () => {
+      void retryRemoteWorkspace();
+    });
+  }
 
   els.btnReloadConfig.addEventListener("click", async () => {
     uiClickCount += 1;

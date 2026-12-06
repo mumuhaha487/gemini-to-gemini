@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::webview::WebviewBuilder;
+use tauri::webview::{PageLoadEvent, WebviewBuilder};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WindowEvent,
 };
@@ -130,6 +130,59 @@ pub fn compute_layout_rects(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteWorkspaceStatus {
+    Unconfigured,
+    WindowCreated,
+    Loading,
+    Ready,
+    LoadFailed,
+}
+
+pub fn is_valid_loaded_workspace_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+/// Probes whether the configured remote workspace web server is actually accepting HTTP connections
+/// BEFORE marking the workspace usable. Does NOT require host bridge credentials or user login!
+pub async fn probe_remote_workspace_reachable(server_url: &str) -> Result<u16, String> {
+    let base = normalize_server_url(server_url)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(2500))
+        .timeout(std::time::Duration::from_millis(4500))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| format!("创建连通性探测客户端失败: {e}"))?;
+
+    let health_url = format!("{}/api/health", base.trim_end_matches('/'));
+    match client.get(&health_url).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            if status < 500 && status != 404 {
+                return Ok(status);
+            }
+            if status >= 500 {
+                return Err(format!("服务器返回 HTTP {status}"));
+            }
+            // Fallback to root path when server has no /api/health endpoint
+            let root_url = format!("{}/", base.trim_end_matches('/'));
+            let root_resp = client
+                .get(&root_url)
+                .send()
+                .await
+                .map_err(|e| format!("无法连接服务器主页: {e}"))?;
+            let root_st = root_resp.status().as_u16();
+            if root_st < 500 {
+                Ok(root_st)
+            } else {
+                Err(format!("服务器主页返回 HTTP {root_st}"))
+            }
+        }
+        Err(err) => Err(format!("连接服务器失败: {err}")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopAppSnapshot {
     pub version: String,
@@ -137,9 +190,11 @@ pub struct DesktopAppSnapshot {
     pub config_report: ConfigLoadReport,
     pub configured: bool,
     pub has_usable_workspace: bool,
+    pub remote_workspace_status: RemoteWorkspaceStatus,
     pub drawer_open: bool,
     pub native_error: String,
     pub remote_error: String,
+    pub pause_sync_error: String,
     pub scale_factor: f64,
     pub worker: WorkerStatusSnapshot,
 }
@@ -399,10 +454,12 @@ pub struct AppState {
     pub configured_flag: Arc<AtomicBool>,
     pub remote_ready_flag: Arc<AtomicBool>,
     pub drawer_open_flag: Arc<AtomicBool>,
+    pub remote_workspace_status: Arc<Mutex<RemoteWorkspaceStatus>>,
     pub mounted_origin: Arc<Mutex<String>>,
     pub remote_mount_lock: Arc<Mutex<()>>,
     pub remote_error: Arc<Mutex<String>>,
     pub native_error: Arc<Mutex<String>>,
+    pub pause_sync_error: Arc<Mutex<String>>,
     pub error_banner_height: Arc<Mutex<f64>>,
     pub last_layout: Arc<Mutex<Option<DualWebviewLayout>>>,
     pub ui_diagnostics: Arc<Mutex<Value>>,
@@ -421,13 +478,14 @@ impl AppState {
         let cfg = self.config.lock().await;
         let rep = self.config_report.lock().await;
         let rem_err = self.remote_error.lock().await;
+        let rem_status = *self.remote_workspace_status.lock().await;
         let has_wv = app.get_webview("gemini").is_some();
-        let usable = rep.status == ConfigStatus::Ready
+        rep.status == ConfigStatus::Ready
             && cfg.has_server_url()
             && has_wv
+            && rem_status == RemoteWorkspaceStatus::Ready
             && self.remote_ready_flag.load(Ordering::SeqCst)
-            && rem_err.is_empty();
-        usable
+            && rem_err.is_empty()
     }
 
     pub async fn snapshot(&self, app: &AppHandle) -> DesktopAppSnapshot {
@@ -437,9 +495,12 @@ impl AppState {
         let drawer = *self.drawer_open.lock().await;
         let native_error = self.native_error.lock().await.clone();
         let remote_error = self.remote_error.lock().await.clone();
+        let pause_sync_error = self.pause_sync_error.lock().await.clone();
+        let rem_status = *self.remote_workspace_status.lock().await;
         let usable = rep.status == ConfigStatus::Ready
             && cfg.has_server_url()
             && app.get_webview("gemini").is_some()
+            && rem_status == RemoteWorkspaceStatus::Ready
             && self.remote_ready_flag.load(Ordering::SeqCst)
             && remote_error.is_empty();
         let scale_factor = current_effective_scale(app, self);
@@ -447,11 +508,13 @@ impl AppState {
             version: APP_VERSION.to_string(),
             configured: rep.status == ConfigStatus::Ready && cfg.has_server_url(),
             has_usable_workspace: usable,
+            remote_workspace_status: rem_status,
             config: PublicConfigDto::from(&cfg),
             config_report: rep,
             drawer_open: if usable { drawer } else { true },
             native_error,
             remote_error,
+            pause_sync_error,
             scale_factor,
             worker: wk,
         }
@@ -487,8 +550,20 @@ async fn emit_snapshot(app: &AppHandle, state: &AppState) {
             "Gemini Desktop · 配置文件已损坏（原文件已保留，点击恢复）"
         } else if snap.config_report.status == ConfigStatus::Unreadable {
             "Gemini Desktop · 配置文件不可读（点击查看）"
+        } else if !snap.pause_sync_error.is_empty() || snap.config.pause_sync_pending {
+            if snap.config.paused {
+                "Gemini Desktop · 本地已暂停（远端同步失败，待重试）"
+            } else {
+                "Gemini Desktop · 本地已恢复（远端同步失败，待重试）"
+            }
         } else if snap.config.paused {
-            "Gemini Desktop · 本机桥接已暂停"
+            if snap.config.pause_source == "remote" {
+                "Gemini Desktop · 本机桥接已由远端暂停"
+            } else {
+                "Gemini Desktop · 本机桥接已暂停"
+            }
+        } else if snap.remote_workspace_status == RemoteWorkspaceStatus::LoadFailed {
+            "Gemini Desktop · 远程工作台离线（点击重试）"
         } else if snap.worker.connected {
             "Gemini Desktop · 本机桥接在线运行中"
         } else if snap.config.credentials_bound_to_current_server {
@@ -519,6 +594,23 @@ fn layout_webviews_checked(
         .map_err(|e| format!("读取主窗口物理尺寸失败: {e}"))?;
 
     let st = app.state::<AppState>();
+    // Group2-#6: Windows reports 0x0 inner_size while minimized; NEVER shrink child WebViews to 360x260 while minimized!
+    if phys.width == 0 || phys.height == 0 {
+        if let Ok(guard) = st.last_layout.try_lock() {
+            if let Some(prev) = *guard {
+                return Ok(prev);
+            }
+        }
+        return Ok(compute_layout_rects(
+            1280,
+            840,
+            1.0,
+            TOPBAR_HEIGHT_PX,
+            0.0,
+            has_usable_workspace,
+            if has_usable_workspace { drawer_open } else { true },
+        ));
+    }
     let banner_h = st.error_banner_height.try_lock().map(|v| *v).unwrap_or(0.0);
     let test_scale_override = if is_test_mode() {
         st.test_faults.try_lock().ok().and_then(|f| f.scale_override)
@@ -1206,6 +1298,8 @@ async fn ensure_remote_webview(app: &AppHandle, state: &AppState, force_nav: boo
         if let Some(existing) = app.get_webview("gemini") {
             let _ = existing.hide();
         }
+        *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::Unconfigured;
+        *state.remote_error.lock().await = String::new();
         state.remote_ready_flag.store(false, Ordering::SeqCst);
         {
             let mut d = state.drawer_open.lock().await;
@@ -1220,6 +1314,7 @@ async fn ensure_remote_webview(app: &AppHandle, state: &AppState, force_nav: boo
         Ok(u) => u,
         Err(e) => {
             let msg = format!("服务器地址无效: {e}");
+            *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::LoadFailed;
             *state.remote_error.lock().await = msg.clone();
             state.remote_ready_flag.store(false, Ordering::SeqCst);
             *state.drawer_open.lock().await = true;
@@ -1229,6 +1324,30 @@ async fn ensure_remote_webview(app: &AppHandle, state: &AppState, force_nav: boo
         }
     };
 
+    // Group2-#7: Probe server reachability BEFORE declaring workspace usable! Does NOT require host_secret.
+    let prev_status = *state.remote_workspace_status.lock().await;
+    if prev_status != RemoteWorkspaceStatus::Ready || force_nav {
+        *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::Loading;
+        *state.remote_error.lock().await = String::new();
+        state.remote_ready_flag.store(false, Ordering::SeqCst);
+        emit_snapshot(app, state).await;
+    }
+
+    if let Err(probe_err) = probe_remote_workspace_reachable(&cfg.server_url).await {
+        let msg = format!("远程工作台不可达（{}）：{}", cfg.server_url, probe_err);
+        if let Some(existing) = app.get_webview("gemini") {
+            let _ = existing.hide();
+        }
+        *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::LoadFailed;
+        *state.remote_error.lock().await = msg.clone();
+        state.remote_ready_flag.store(false, Ordering::SeqCst);
+        *state.drawer_open.lock().await = true;
+        state.drawer_open_flag.store(true, Ordering::SeqCst);
+        let _ = layout_webviews_checked(app, false, true, None);
+        emit_snapshot(app, state).await;
+        return Err(msg);
+    }
+
     let mut prev_origin = state.mounted_origin.lock().await;
     let origin_changed = *prev_origin != cfg.server_url;
 
@@ -1236,18 +1355,30 @@ async fn ensure_remote_webview(app: &AppHandle, state: &AppState, force_nav: boo
         if origin_changed {
             let _ = existing.close();
             state.remote_ready_flag.store(false, Ordering::SeqCst);
+            *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::Loading;
         } else {
-            if force_nav {
+            let already_ready = prev_status == RemoteWorkspaceStatus::Ready && !force_nav;
+            if !already_ready {
+                *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::Loading;
+                state.remote_ready_flag.store(false, Ordering::SeqCst);
                 if let Err(e) = existing.navigate(url) {
                     let msg = format!("跳转服务器失败: {e}");
+                    *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::LoadFailed;
                     *state.remote_error.lock().await = msg.clone();
+                    *state.drawer_open.lock().await = true;
+                    state.drawer_open_flag.store(true, Ordering::SeqCst);
+                    drop(prev_origin);
+                    let _ = layout_webviews_checked(app, false, true, None);
+                    emit_snapshot(app, state).await;
                     return Err(msg);
                 }
+                drop(prev_origin);
+                return Ok(());
             }
             *state.remote_error.lock().await = String::new();
+            *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::Ready;
             state.remote_ready_flag.store(true, Ordering::SeqCst);
             drop(prev_origin);
-            // ALWAYS re-read live drawer_open AFTER any async/WebView work!
             let live_drawer = *state.drawer_open.lock().await;
             let _ = layout_webviews_checked(app, true, live_drawer, None);
             return Ok(());
@@ -1260,22 +1391,62 @@ async fn ensure_remote_webview(app: &AppHandle, state: &AppState, force_nav: boo
     let phys = main_win.inner_size().map_err(|e| e.to_string())?;
     let scale = current_effective_scale(app, state);
     let banner_h = *state.error_banner_height.lock().await;
-    let init_drawer = *state.drawer_open.lock().await;
+    // Keep remote hidden until on_page_load(Finished) confirms an actual HTTP/HTTPS document loaded!
     let pre_layout = compute_layout_rects(
         phys.width,
         phys.height,
         scale,
         TOPBAR_HEIGHT_PX,
         banner_h,
+        false,
         true,
-        init_drawer,
     );
 
     let bind_port = *state.auto_bind_port.lock().await;
     let init_js = build_auto_bind_init_script(&cfg.server_url, bind_port, &state.auto_bind_nonce);
 
+    let app_for_load = app.clone();
+    let expected_url = cfg.server_url.clone();
     let mut builder = WebviewBuilder::new("gemini", WebviewUrl::External(url))
-        .initialization_script(&init_js);
+        .initialization_script(&init_js)
+        .on_page_load(move |_wv, payload| {
+            let loaded_url = payload.url().clone();
+            let ev = payload.event();
+            let ah = app_for_load.clone();
+            let expected = expected_url.clone();
+            tauri::async_runtime::spawn(async move {
+                let st = ah.state::<AppState>();
+                match ev {
+                    PageLoadEvent::Started => {
+                        let cur = *st.remote_workspace_status.lock().await;
+                        if cur != RemoteWorkspaceStatus::Ready {
+                            *st.remote_workspace_status.lock().await = RemoteWorkspaceStatus::Loading;
+                        }
+                    }
+                    PageLoadEvent::Finished => {
+                        if is_valid_loaded_workspace_url(&loaded_url) {
+                            *st.remote_workspace_status.lock().await = RemoteWorkspaceStatus::Ready;
+                            *st.remote_error.lock().await = String::new();
+                            st.remote_ready_flag.store(true, Ordering::SeqCst);
+                            let live_drawer = *st.drawer_open.lock().await;
+                            let _ = layout_webviews_checked(&ah, true, live_drawer, None);
+                        } else {
+                            let msg = format!(
+                                "远程工作台页面加载失败（{}，当前加载地址：{}）",
+                                expected, loaded_url
+                            );
+                            *st.remote_workspace_status.lock().await = RemoteWorkspaceStatus::LoadFailed;
+                            *st.remote_error.lock().await = msg;
+                            st.remote_ready_flag.store(false, Ordering::SeqCst);
+                            *st.drawer_open.lock().await = true;
+                            st.drawer_open_flag.store(true, Ordering::SeqCst);
+                            let _ = layout_webviews_checked(&ah, false, true, None);
+                        }
+                        emit_snapshot(&ah, &st).await;
+                    }
+                }
+            });
+        });
     if let Ok(data_dir) = std::env::var(WEBVIEW_DATA_DIR_ENV_VAR) {
         let trimmed = data_dir.trim();
         if !trimmed.is_empty() {
@@ -1288,26 +1459,28 @@ async fn ensure_remote_webview(app: &AppHandle, state: &AppState, force_nav: boo
         PhysicalPosition::new(pre_layout.remote.x, pre_layout.remote.y),
         PhysicalSize::new(pre_layout.remote.w, pre_layout.remote.h),
     ) {
-        Ok(_child) => {
+        Ok(child) => {
+            // Group2-#7: Distinguish WindowCreated from Ready! Keep hidden until PageLoadEvent::Finished proves HTTP load!
+            let _ = child.hide();
             *prev_origin = cfg.server_url.clone();
+            *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::WindowCreated;
             *state.remote_error.lock().await = String::new();
-            state.remote_ready_flag.store(true, Ordering::SeqCst);
+            state.remote_ready_flag.store(false, Ordering::SeqCst);
             drop(prev_origin);
-
-            // CRITICAL FIX: Re-read LIVE drawer_open AFTER add_child completes!
-            // Prevents boot-time WebView creation race from covering an already-opened settings drawer!
-            let live_drawer = *state.drawer_open.lock().await;
-            let _ = layout_webviews_checked(app, true, live_drawer, None);
+            let _ = layout_webviews_checked(app, false, true, None);
+            emit_snapshot(app, state).await;
             Ok(())
         }
         Err(e) => {
             let msg = format!("创建远程工作台 WebView 失败: {e}");
+            *state.remote_workspace_status.lock().await = RemoteWorkspaceStatus::LoadFailed;
             *state.remote_error.lock().await = msg.clone();
             state.remote_ready_flag.store(false, Ordering::SeqCst);
             *state.drawer_open.lock().await = true;
             state.drawer_open_flag.store(true, Ordering::SeqCst);
             drop(prev_origin);
             let _ = layout_webviews_checked(app, false, true, None);
+            emit_snapshot(app, state).await;
             Err(msg)
         }
     }
@@ -1739,7 +1912,15 @@ async fn execute_pause_toggle_guarded(
         let s = state.config_report.lock().await.status.clone();
         (c, s)
     };
+    let should_sync_remote = candidate.credentials_match_server();
     candidate.paused = paused;
+    candidate.pause_source = if paused {
+        "local".to_string()
+    } else {
+        String::new()
+    };
+    candidate.pause_sync_pending = should_sync_remote;
+
     persist_config_guarded(
         &state.config_path,
         &current_status,
@@ -1748,14 +1929,81 @@ async fn execute_pause_toggle_guarded(
     )?;
     {
         let mut cfg = state.config.lock().await;
-        cfg.paused = paused;
+        cfg.paused = candidate.paused;
+        cfg.pause_source = candidate.pause_source.clone();
+        cfg.pause_sync_pending = candidate.pause_sync_pending;
     }
-    if candidate.credentials_match_server() {
-        let _ = sync_pause_to_server(&candidate, paused).await;
+
+    if should_sync_remote {
+        match sync_pause_to_server(&candidate, paused).await {
+            Ok(()) => {
+                let mut synced = candidate.clone();
+                synced.pause_sync_pending = false;
+                let _ = persist_config_guarded(
+                    &state.config_path,
+                    &current_status,
+                    &synced,
+                    ConfigWritePolicy::RequireHealthyConfig,
+                );
+                {
+                    let mut cfg = state.config.lock().await;
+                    if cfg.paused == paused {
+                        cfg.pause_sync_pending = false;
+                    }
+                }
+                state.pause_sync_error.lock().await.clear();
+                state.worker.lock().await.push_log(
+                    "pause_toggle",
+                    if paused { "pause" } else { "resume" },
+                    "ok",
+                    if paused {
+                        "已本地暂停并同步至服务器"
+                    } else {
+                        "已恢复接入并同步至服务器"
+                    },
+                    0,
+                );
+            }
+            Err(sync_err) => {
+                // Group2-#8: NEVER swallow pause sync error! Keep pause_sync_pending=true and surface visibly!
+                *state.pause_sync_error.lock().await = sync_err.clone();
+                state.worker.lock().await.push_log(
+                    "pause_toggle",
+                    if paused { "pause" } else { "resume" },
+                    "error",
+                    &format!("本地状态已保存，但远端同步失败（将阻止旧轮询覆盖）：{sync_err}"),
+                    0,
+                );
+            }
+        }
+    } else {
+        state.pause_sync_error.lock().await.clear();
     }
+
     state.reload_notify.notify_waiters();
     emit_snapshot(app, state).await;
     Ok(state.snapshot(app).await)
+}
+
+#[tauri::command]
+async fn retry_pause_sync(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DesktopAppSnapshot, String> {
+    consume_ipc_fault(&state).await?;
+    let paused = state.config.lock().await.paused;
+    execute_pause_toggle_guarded(&app, &state, paused).await
+}
+
+#[tauri::command]
+async fn retry_remote_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DesktopAppSnapshot, String> {
+    consume_ipc_fault(&state).await?;
+    let _ = ensure_remote_webview(&app, &state, true).await;
+    emit_snapshot(&app, &state).await;
+    Ok(state.snapshot(&app).await)
 }
 
 #[tauri::command]
@@ -2039,10 +2287,16 @@ pub fn run() {
         configured_flag: Arc::clone(&configured_flag),
         remote_ready_flag: Arc::clone(&remote_ready_flag),
         drawer_open_flag: Arc::clone(&drawer_open_flag),
+        remote_workspace_status: Arc::new(Mutex::new(if initially_configured {
+            RemoteWorkspaceStatus::Loading
+        } else {
+            RemoteWorkspaceStatus::Unconfigured
+        })),
         mounted_origin: Arc::new(Mutex::new(String::new())),
         remote_mount_lock: Arc::new(Mutex::new(())),
         remote_error: Arc::new(Mutex::new(String::new())),
         native_error: Arc::new(Mutex::new(String::new())),
+        pause_sync_error: Arc::new(Mutex::new(String::new())),
         error_banner_height: Arc::new(Mutex::new(0.0)),
         last_layout: Arc::new(Mutex::new(None)),
         ui_diagnostics: Arc::new(Mutex::new(json!({}))),
@@ -2064,6 +2318,8 @@ pub fn run() {
             backup_and_reset_config,
             open_config_dir,
             toggle_bridge_pause,
+            retry_pause_sync,
+            retry_remote_workspace,
             test_bridge_heartbeat,
             navigate_remote_path,
             pick_workspace_dir,
@@ -2238,11 +2494,29 @@ pub fn run() {
                     emit_snapshot(&ah, &st).await;
                 });
             });
+            let cfg_path_worker = st_ref.config_path.clone();
+            let rep_arc_worker = Arc::clone(&st_ref.config_report);
+            let persist_cb: Arc<dyn Fn(&DesktopConfig) -> Result<(), String> + Send + Sync> =
+                Arc::new(move |cfg_to_save: &DesktopConfig| {
+                    let st_status = rep_arc_worker
+                        .try_lock()
+                        .map(|r| r.status.clone())
+                        .unwrap_or(ConfigStatus::Ready);
+                    persist_config_guarded(
+                        &cfg_path_worker,
+                        &st_status,
+                        cfg_to_save,
+                        ConfigWritePolicy::RequireHealthyConfig,
+                    )
+                    .map(|_| ())
+                });
             spawn_bridge_worker(
                 Arc::clone(&st_ref.config),
                 Arc::clone(&st_ref.worker),
+                Arc::clone(&st_ref.pause_sync_error),
                 Arc::clone(&st_ref.reload_notify),
                 notify_cb,
+                persist_cb,
             );
 
             Ok(())
@@ -2420,5 +2694,145 @@ mod tests {
         .unwrap();
         let (reloaded_paused, _) = load_config_detailed(&corrupt_path);
         assert!(reloaded_paused.paused);
+    }
+
+    #[test]
+    fn group2_remote_workspace_probe_distinguishes_offline_online_and_recovery_without_host_secret() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. Reserve an ephemeral loopback port, then close it -> guaranteed local connection refused!
+            let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = std_l.local_addr().unwrap().port();
+            drop(std_l);
+            let url = format!("http://127.0.0.1:{port}");
+
+            // Offline state: probe MUST fail (must NEVER report workspace usable!)
+            let offline_res = probe_remote_workspace_reachable(&url).await;
+            assert!(offline_res.is_err(), "offline port MUST fail workspace reachability probe");
+
+            // Valid vs invalid loaded URL classification (e.g. chrome-error:// vs http://)
+            assert!(!is_valid_loaded_workspace_url(&Url::parse("chrome-error://chromewebdata/").unwrap()));
+            assert!(!is_valid_loaded_workspace_url(&Url::parse("about:blank").unwrap()));
+            assert!(is_valid_loaded_workspace_url(&Url::parse(&url).unwrap()));
+
+            // 2. Online state: spin up lightweight HTTP server requiring ZERO host secret
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let server_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+
+            let online_res = probe_remote_workspace_reachable(&url).await;
+            assert_eq!(online_res.unwrap(), 200, "online server without host secret MUST succeed reachability probe");
+            server_task.abort();
+            let _ = server_task.await;
+
+            // 3. After server shuts down again -> probe fails; after restarting -> recovers cleanly!
+            let after_stop = probe_remote_workspace_reachable(&url).await;
+            assert!(after_stop.is_err(), "stopped server MUST fail probe");
+
+            let listener2 = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let server_task2 = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener2.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            let recovered_res = probe_remote_workspace_reachable(&url).await;
+            assert_eq!(recovered_res.unwrap(), 200, "restarted server MUST recover cleanly");
+            server_task2.abort();
+        });
+    }
+
+    #[test]
+    fn group2_local_pause_not_undone_by_stale_poll_response_when_sync_fails() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Fake Master server: /api/bridge/host/pause fails with 503 first, /api/bridge/poll returns stale paused:false (0 calls)
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let fail_pause = Arc::new(AtomicBool::new(true));
+            let fail_pause_srv = Arc::clone(&fail_pause);
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let fail_flag = Arc::clone(&fail_pause_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req_txt = String::from_utf8_lossy(&buf[..n]);
+                        if req_txt.starts_with("POST /api/bridge/host/pause") {
+                            if fail_flag.load(Ordering::SeqCst) {
+                                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\npause_sync_rejected";
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else {
+                                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            }
+                        } else {
+                            let body = r#"{"ok":true,"calls":[],"host":{"paused":false,"permissionMode":"workspace_standard"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let url = format!("http://127.0.0.1:{port}");
+            let mut cfg = DesktopConfig::default();
+            cfg.server_url = url.clone();
+            cfg.bound_server_origin = url.clone();
+            cfg.host_id = "host_pause_test".to_string();
+            cfg.set_host_secret_plaintext("secret_pause_test_123456").unwrap();
+
+            // User explicitly pauses locally -> mark local + pending sync
+            cfg.paused = true;
+            cfg.pause_source = "local".to_string();
+            cfg.pause_sync_pending = true;
+
+            // 1. Pause sync to fake server FAILS with 503 -> MUST return Err (never silently swallowed!)
+            let sync_err = sync_pause_to_server(&cfg, true).await;
+            assert!(sync_err.is_err(), "503 pause sync MUST return visible Err");
+
+            // 2. Next poll returns stale host.paused=false -> MUST NOT undo local pause!
+            let stale_host = json!({ "paused": false, "permissionMode": "workspace_standard" });
+            let needs_resync = bridge_worker::apply_server_poll_host_state(&mut cfg, &stale_host);
+            assert!(needs_resync, "mismatched stale poll while pause_sync_pending MUST request resync");
+            assert!(cfg.paused, "local explicit pause MUST NEVER be silently undone by stale poll!");
+            assert_eq!(cfg.pause_source, "local");
+            assert!(cfg.pause_sync_pending);
+
+            // 3. Server recovers -> retry sync succeeds -> pause_sync_pending clears cleanly
+            fail_pause.store(false, Ordering::SeqCst);
+            sync_pause_to_server(&cfg, true).await.unwrap();
+            cfg.pause_sync_pending = false;
+
+            // 4. After server acknowledges pause, an explicit later remote resume (paused:false) IS respected cleanly
+            let remote_resume_host = json!({ "paused": false });
+            let needs_resync_after = bridge_worker::apply_server_poll_host_state(&mut cfg, &remote_resume_host);
+            assert!(!needs_resync_after);
+            assert!(!cfg.paused, "after sync completed, remote resume should apply cleanly");
+
+            // 5. Remote-initiated pause sets pause_source="remote"
+            let remote_pause_host = json!({ "paused": true });
+            bridge_worker::apply_server_poll_host_state(&mut cfg, &remote_pause_host);
+            assert!(cfg.paused);
+            assert_eq!(cfg.pause_source, "remote");
+
+            srv.abort();
+        });
     }
 }

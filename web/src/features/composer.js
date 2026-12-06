@@ -1895,59 +1895,138 @@ export function createComposer(options = {}) {
     }
   }
 
+  let stoppingInFlight = false;
+  let cancellingQueueInFlight = false;
+
   async function stopGeneration() {
+    if (stoppingInFlight) {
+      const stBusy = store.getState();
+      return {
+        stopped: false,
+        inFlight: true,
+        localStopped: false,
+        serverStopped: false,
+        requestId: String(stBusy.activeStream?.requestId || stBusy.queueState?.requestId || "").trim(),
+        cid: String(stBusy.activeStream?.cid || currentCid || "").trim(),
+      };
+    }
+    stoppingInFlight = true;
     const st = store.getState();
     const requestId = String(st.activeStream?.requestId || st.queueState?.requestId || "").trim();
     const cid = String(st.activeStream?.cid || currentCid || "").trim();
 
-    let handledByCallback = false;
-    if (onStop) {
-      try {
-        await onStop({ requestId, cid });
-        handledByCallback = true;
-      } catch {
-        // 停止回调异常仍继续幂等调用后端停止接口
-      }
-    }
-    if (!handledByCallback) {
-      try {
-        if (typeof api.stopGeneration === "function") {
-          await api.stopGeneration({ requestId, cid });
+    let localStopped = true;
+    let serverStopped = false;
+    let stopError = null;
+
+    try {
+      // Single-owner contract: when parent provides onStop, NEVER issue a second fallback api.stopGeneration!
+      if (onStop) {
+        const res = await onStop({ requestId, cid });
+        if (res && typeof res === "object") {
+          localStopped = res.localStopped !== false;
+          serverStopped = res.serverStopped !== undefined ? Boolean(res.serverStopped) : res.ok !== false;
+          stopError = res.error || null;
+        } else {
+          serverStopped = res !== false;
         }
-      } catch {
-        // 幂等停止接口失败不阻塞 UI 退出流式态
+      } else if (typeof api.stopGeneration === "function") {
+        await api.stopGeneration({ requestId, cid });
+        serverStopped = true;
+      } else {
+        serverStopped = true;
       }
+    } catch (err) {
+      serverStopped = false;
+      stopError = err;
+    } finally {
+      stoppingInFlight = false;
     }
+
     store.endStream(requestId);
     render();
     notifyStateChange();
-    return { stopped: true, requestId, cid };
+    return {
+      stopped: serverStopped,
+      localStopped,
+      serverStopped,
+      requestId,
+      cid,
+      ...(stopError ? { error: stopError } : {}),
+    };
   }
 
   async function cancelQueue() {
+    if (cancellingQueueInFlight) {
+      const stBusy = store.getState();
+      return {
+        cancelled: false,
+        inFlight: true,
+        localStopped: false,
+        serverStopped: false,
+        requestId: String(stBusy.queueState?.requestId || stBusy.activeStream?.requestId || "").trim(),
+        cid: String(stBusy.queueState?.cid || stBusy.activeStream?.cid || currentCid || "").trim(),
+      };
+    }
+    cancellingQueueInFlight = true;
     const st = store.getState();
     const requestId = String(st.queueState?.requestId || st.activeStream?.requestId || "").trim();
     const cid = String(st.queueState?.cid || st.activeStream?.cid || currentCid || "").trim();
 
-    if (onCancelQueue) {
-      try {
-        await onCancelQueue({ requestId, cid });
-      } catch {
-        // 忽略回调异常
-      }
-    }
+    let localStopped = false;
+    let serverStopped = false;
+    let cancelError = null;
+
     try {
-      if (typeof api.stopGeneration === "function") {
+      // Single-owner contract: 1 click sends strictly 1 cancel/stop request — NEVER call api.stopGeneration twice!
+      if (onCancelQueue) {
+        const res = await onCancelQueue({ requestId, cid });
+        if (res && typeof res === "object") {
+          localStopped = Boolean(res.localStopped);
+          serverStopped = res.serverStopped !== undefined ? Boolean(res.serverStopped) : res.cancelled !== false && res.ok !== false;
+          cancelError = res.error || null;
+        } else {
+          localStopped = true;
+          serverStopped = res !== false;
+        }
+      } else if (typeof api.stopGeneration === "function") {
         await api.stopGeneration({ requestId, cid });
+        localStopped = true;
+        serverStopped = true;
+      } else {
+        localStopped = true;
+        serverStopped = true;
       }
-    } catch {
-      // 忽略网络异常，确保立即解除本地排队提示条
+    } catch (err) {
+      serverStopped = false;
+      cancelError = err;
+    } finally {
+      cancellingQueueInFlight = false;
     }
-    store.clearQueueState(requestId);
-    store.endStream(requestId);
+
+    if (serverStopped) {
+      store.clearQueueState(requestId);
+      store.endStream(requestId);
+      render();
+      notifyStateChange();
+      return { cancelled: true, localStopped: true, serverStopped: true, requestId, cid };
+    }
+
+    // Server rejected / timed out / offline: NEVER falsely claim cancelled; preserve original requestId for retry!
+    const errMsg =
+      (cancelError && typeof cancelError === "object" && cancelError.message) ||
+      String(cancelError || "服务端取消失败，请重试");
+    store.markQueueCancelError?.(requestId, errMsg);
     render();
     notifyStateChange();
-    return { cancelled: true, requestId, cid };
+    return {
+      cancelled: false,
+      localStopped,
+      serverStopped: false,
+      requestId,
+      cid,
+      error: cancelError,
+    };
   }
 
   function syncFromConversation({ cid, isTemporary, tempId } = {}) {
@@ -2204,19 +2283,18 @@ export function createComposer(options = {}) {
       queueBanner.setAttribute("role", "status");
       queueBanner.setAttribute("aria-live", "polite");
 
-      queueBanner.appendChild(
-        createTextSpan(
-          doc,
-          "gem-queue-text",
-          formatQueueWaiting(snap.queueState.aheadCount ?? snap.queueState.position ?? 0),
-        ),
-      );
+      const queueText = snap.queueState.cancelError
+        ? `${formatQueueWaiting(snap.queueState.aheadCount ?? snap.queueState.position ?? 0)} · 服务端取消失败，请重试`
+        : formatQueueWaiting(snap.queueState.aheadCount ?? snap.queueState.position ?? 0);
+      queueBanner.appendChild(createTextSpan(doc, "gem-queue-text", queueText));
 
       const cancelQueueBtn = doc.createElement("button");
       cancelQueueBtn.type = "button";
       cancelQueueBtn.className = "gem-queue-cancel-btn";
       cancelQueueBtn.setAttribute("data-composer-action", "cancel-queue");
-      cancelQueueBtn.textContent = UI_COPY.feedback.cancelQueue;
+      cancelQueueBtn.textContent = snap.queueState.cancelError
+        ? "重试取消"
+        : UI_COPY.feedback.cancelQueue;
       cancelQueueBtn.addEventListener("click", () => {
         void cancelQueue();
       });

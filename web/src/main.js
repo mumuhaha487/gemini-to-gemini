@@ -3360,12 +3360,14 @@ function createAppController() {
     void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
   }
 
-  async function stopActiveChatStream() {
+  async function stopActiveChatStream({ fromTaskPanel = false, requestId: overrideReqId = "", cid: overrideCid = "" } = {}) {
     const active = activeChatStream;
     const watch = activeWatchStream;
     const st = appStore.getState();
-    const requestId = active?.requestId || watch?.requestId || st.activeStream?.requestId || "";
-    const cid = st.cid || active?.cid || watch?.cid || "";
+    const requestId = String(
+      overrideReqId || active?.requestId || watch?.requestId || st.activeStream?.requestId || ""
+    ).trim();
+    const cid = String(overrideCid || st.cid || active?.cid || watch?.cid || "").trim();
 
     abortActiveWatchStream();
     if (active?.handle) {
@@ -3404,9 +3406,8 @@ function createAppController() {
 
     appStore.clearQueueState();
     appStore.endStream(requestId || "");
-    appStore.setTaskPaused(true);
 
-    // Immediately clear sidebar spinner & top-right Task status pill (fixes Bug #2: no F5 needed!)
+    // Immediately clear local streaming UI while waiting for server stop confirmation
     clearSidebarGeneratingState({ cid, requestId, removeOrphanPending: !cid });
     if (activeConvTaskMeta) {
       activeConvTaskMeta = {
@@ -3422,23 +3423,66 @@ function createAppController() {
     syncChatEmptyState(updatedTurns);
     syncViewVisibility(appStore.getState());
 
-    overlayManager.toast(UI_COPY.streaming.stoppedRetained, { type: "info" });
-
     try {
       await api.stopGeneration({ requestId, cid });
-    } catch {
-      // 幂等止损接口网络异常不影响本地已保留内容
+    } catch (err) {
+      // Distinguish "local display stopped" vs "server stop failed": allow retrying with EXACT original requestId!
+      const translated = translateError(err, { role: appStore.getState().role, context: "mutation" });
+      const errMsg = `本地已停止显示，但服务端停止请求失败（任务可能仍在后台运行）：${translated.message}`;
+      chatErrorState = {
+        message: errMsg,
+        canRetry: true,
+        retryAction: () => {
+          void stopActiveChatStream({ fromTaskPanel: false, requestId, cid });
+        },
+      };
+      renderChatErrorBar();
+      if (!fromTaskPanel) {
+        overlayManager.toast("本地已停止显示，但服务端停止失败，可点击重试", { type: "error", durationMs: 3600 });
+      }
+      return { ok: false, localStopped: true, serverStopped: false, requestId, cid, error: err };
+    }
+
+    appStore.setTaskPaused(true);
+    chatErrorState = null;
+    renderChatErrorBar();
+    if (!fromTaskPanel) {
+      overlayManager.toast(UI_COPY.streaming.stoppedRetained, { type: "info" });
     }
     // Force-refresh sidebar & task list from server immediately after backend confirms stop
     clearSidebarGeneratingState({ cid, requestId, removeOrphanPending: !cid });
     void sidebarCtrl?.loadConversations?.({ force: true });
+    return { ok: true, localStopped: true, serverStopped: true, requestId, cid };
   }
 
-  async function cancelActiveChatQueue() {
+  async function cancelActiveChatQueue({ requestId: overrideReqId = "", cid: overrideCid = "" } = {}) {
     const active = activeChatStream;
     const st = appStore.getState();
-    const requestId = active?.requestId || st.queueState?.requestId || st.activeStream?.requestId || "";
-    const cid = st.cid || active?.cid || "";
+    const requestId = String(
+      overrideReqId || active?.requestId || st.queueState?.requestId || st.activeStream?.requestId || ""
+    ).trim();
+    const cid = String(overrideCid || st.queueState?.cid || st.cid || active?.cid || "").trim();
+
+    try {
+      await api.stopGeneration({ requestId, cid });
+    } catch (err) {
+      // Server rejected / timed out / offline: NEVER claim cancelled! Preserve original requestId for retry/reconciliation!
+      const translated = translateError(err, { role: appStore.getState().role, context: "mutation" });
+      appStore.markQueueCancelError?.(requestId, translated.message || "服务端取消排队失败");
+      overlayManager.toast(`取消排队失败，服务端未确认取消：${translated.message}`, {
+        type: "error",
+        durationMs: 3600,
+      });
+      return {
+        ok: false,
+        cancelled: false,
+        localStopped: false,
+        serverStopped: false,
+        requestId,
+        cid,
+        error: err,
+      };
+    }
 
     if (active?.handle) {
       try {
@@ -3446,7 +3490,7 @@ function createAppController() {
       } catch {}
     }
     activeChatStream = null;
-    appStore.clearQueueState();
+    appStore.clearQueueState(requestId);
     appStore.endStream(requestId || "");
     clearSidebarGeneratingState({ cid, requestId, removeOrphanPending: !cid });
     if (activeConvTaskMeta) {
@@ -3454,11 +3498,16 @@ function createAppController() {
     }
     syncChatEmptyState();
     syncViewVisibility(appStore.getState());
-    try {
-      await api.stopGeneration({ requestId, cid });
-    } catch {}
     void sidebarCtrl?.loadConversations?.({ force: true });
     overlayManager.toast(UI_COPY.confirmToast.actionCancelled, { type: "info" });
+    return {
+      ok: true,
+      cancelled: true,
+      localStopped: true,
+      serverStopped: true,
+      requestId,
+      cid,
+    };
   }
 
   function handleCanvasSynced(payload = {}) {
@@ -3638,7 +3687,7 @@ function createAppController() {
         store: appStore,
         overlays: overlayManager,
         api,
-        onPauseTask: () => stopActiveChatStream(),
+        onPauseTask: (info) => stopActiveChatStream({ ...info, fromTaskPanel: true }),
         onConversationSync: (syncData) => {
           applyLiveConversationSync(syncData);
         },
@@ -3683,8 +3732,8 @@ function createAppController() {
         overlays: overlayManager,
         api,
         onSubmit: (payload) => handleChatSubmit(payload),
-        onStop: () => stopActiveChatStream(),
-        onCancelQueue: () => cancelActiveChatQueue(),
+        onStop: (info) => stopActiveChatStream(info),
+        onCancelQueue: (info) => cancelActiveChatQueue(info),
         onModeChange: () => {
           syncChatEmptyState();
           syncViewVisibility(appStore.getState());
