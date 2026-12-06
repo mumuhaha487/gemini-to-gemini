@@ -583,14 +583,15 @@ The [`android/`](./android) directory contains a lightweight native Android clie
 
 ## 9. Windows Desktop Client, Local Bridge & Multi-Slot Seamless Migration
 
-### 9.1 Windows Desktop Client (`desktop/`) — Installer & Portable Editions
+### 9.1 Windows Desktop Client (`desktop/`) — Downloads & Distribution Formats
 
-The [`desktop/`](./desktop) directory provides a native **Tauri 2 (Rust + Microsoft Edge WebView2)** Windows x64 desktop application available in **two distribution formats**:
+The [`desktop/`](./desktop) directory provides a native **Tauri 2 (Rust + Microsoft Edge WebView2)** Windows x64 desktop application. Download any of the **three official release formats** directly from [**GitHub Releases**](https://github.com/mumuhaha487/gemini-to-gemini/releases) (automatically tested and built on GitHub Actions `windows-latest` MSVC x64):
 
 | Format | Artifact Name | Highlights |
 | :--- | :--- | :--- |
+| **Standalone EXE** | `Gemini-Desktop-1.5.2-x64.exe` | Statically links `WebView2LoaderStatic.lib` (MSVC build)—double-click to run immediately with zero installation and zero external DLLs. |
 | **Windows Installer** | `Gemini-Desktop-1.5.2-x64-setup.exe` | Bilingual (Simplified Chinese / English) NSIS wizard installing per-user into `%LOCALAPPDATA%\GeminiDesktop` (zero UAC friction), with Start Menu & Desktop shortcuts, clean Windows Uninstaller, and safe path-scoped upgrade termination. |
-| **Portable Archive** | `Gemini-Desktop-1.5.2-x64-portable.zip` | Extract anywhere and double-click `gemini-desktop.exe` directly—no installation required. |
+| **Portable Archive** | `Gemini-Desktop-1.5.2-x64-portable.zip` | Extract anywhere and double-click `gemini-desktop.exe` directly—no installation required (includes `README.txt`). |
 
 **Key Desktop Capabilities**:
 - **Origin-Scoped Server & Credential Isolation**: Enter any self-hosted domain or LAN IP (`https://gemini.example.com`, `192.168.x.x:18848`) on first launch and switch servers anytime. Host credentials (`host_id`, DPAPI-encrypted `HOST_SECRET`, `host_secret_salt`) are bound strictly to `bound_server_origin`—switching servers automatically clears old credentials unless new ones are supplied. Config writes use write-first Win32 `MoveFileExW` atomic replacement (runtime state only updates after disk persistence succeeds), with separate local-save and remote-sync status reporting.
@@ -608,7 +609,82 @@ The [`desktop/`](./desktop) directory provides a native **Tauri 2 (Rust + Micros
 powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -OutDir .\desktop\release
 ```
 
-### 9.2 Local Bridge & Dual-Mode Access Tokens (`#/bridge` — Desktop App Only)
+### 9.2 Step-by-Step Windows Desktop Connection Tutorial (Illustrated)
+
+> **Prerequisites**: Deploy your Gemini-to-Gemini server first (Section 4 Docker or Sections 6–7 Source). All screenshots below use placeholder addresses (`https://gemini.example.com`) and zero real credentials—replace them with your own public domain or LAN IP.
+
+#### Step 1: Download, Launch, and Enter Your Server URL
+
+Download `Gemini-Desktop-1.5.2-x64.exe` (or the NSIS installer / portable ZIP) from [GitHub Releases](https://github.com/mumuhaha487/gemini-to-gemini/releases) and launch it. First run opens the initial configuration page automatically:
+
+1. **① Enter Server URL**: Fill in your self-hosted URL under **1. Public Server URL** (e.g. `https://gemini.example.com` or `http://192.168.1.100:18848`).
+2. **② Save & Enter Workspace**: Leave `Host ID / Host Secret` blank for now—click **Save & Encrypt**, then click **Enter Workspace** at top-right and sign in with your platform account.
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-1-first-launch.png" alt="Step 1: Enter server URL and save on first launch" width="92%" />
+</p>
+
+#### Step 2: Open Local Bridge & Token Manager
+
+Once signed into the workspace, open the Local Bridge manager through **either entry point** (note: this entry is displayed exclusively inside the Windows Desktop App and hidden in regular web browsers):
+
+- **① Recommended**: Click **Token Manager (`令牌管理`)** directly on the desktop top bar.
+- **② Alternative**: Click the bottom-left **Settings (`⚙`) → Local Bridge & Tokens (`本地桥接与令牌`)**.
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-2-open-bridge.png" alt="Step 2: Open Token Manager from top bar or Settings menu" width="92%" />
+</p>
+
+#### Step 3: One-Click Auto-Bind Your Windows PC (Zero Copy-Paste)
+
+On the **Local Bridge & Access Tokens** page, click **+ Bind Local PC (`+ 绑定本机`)**:
+
+1. **① Device Name**: Enter a friendly PC name (e.g. `My-Windows-PC`).
+2. **② Authorized Workspace Directory**: Enter the local folder Gemini is allowed to operate in (e.g. `D:\workspace`; under default `workspace_standard`, all file & shell operations stay strictly confined inside this root).
+3. **③ Create & Auto-Bind**: Click **Create Host & Generate Root Key (`创建主机并生成根密钥`)**—the Desktop EXE receives the credentials automatically via a nonce-authenticated `127.0.0.1` loopback channel, encrypts `HOST_SECRET` via Windows DPAPI, and brings your PC online immediately.
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-3-bind-modal.png" alt="Step 3: Fill device name and workspace directory to auto-bind" width="92%" />
+</p>
+
+#### Step 4: Verify Online Status & Generate an Access Token Prompt
+
+After binding finishes, your PC comes online automatically:
+
+1. **① Green Top-Bar Status**: Confirm the top-bar badge turns green (**Bridge Online · HTTP Long-Poll**).
+2. **② Verify Host & Permissions**: Confirm your PC card shows **Online (`在线`)**; you can switch permission modes (`read_only` / `workspace_standard` / `full_unrestricted`) or access scope (`owner_only` / `any_caller`) anytime.
+3. **③ Generate & Copy Connection Prompt**: Choose a token TTL (`2h` / `24h` / `7d` / `30d` / `Permanent`, with optional per-token workspace directory) and click **Generate Key & Copy Prompt (`生成密钥并复制提示词`)** to copy the ready-to-paste `[LOCAL_BRIDGE_INIT]` block containing your live server address.
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-4-host-online-token.png" alt="Step 4: Confirm green online status and generate connection prompt" width="92%" />
+</p>
+
+#### Step 5: Paste the Prompt in Chat & Start Collaborating
+
+Return to the main chat workspace (**Back to Chat** or **New Chat**):
+
+1. **① Keep Desktop Online**: Keep the green **Bridge Online** status active (closing the window minimizes Gemini Desktop to the Windows system tray so it stays connected in the background).
+2. **② Paste Prompt + Task**: Press `Ctrl+V` to paste the copied `[LOCAL_BRIDGE_INIT]` prompt followed by your task description (e.g., inspect project files, write code, or run tests).
+3. **③ Click Send (`↑`)**: Gemini will execute commands safely inside your authorized workspace. For complex multi-step coding/building workflows, select **Task Mode (`任务模式`)** below the input box.
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-5-send-prompt.png" alt="Step 5: Paste [LOCAL_BRIDGE_INIT] prompt with your task and send" width="92%" />
+</p>
+
+#### Step 6: Pause Anytime, Switch Servers, or Manually Import JSON
+
+Click **Bridge Settings (`本机桥接设置`)** on the top bar (or use the Windows system tray menu) anytime:
+
+1. **① One-Click Pause / Resume**: Click **Pause Bridge (`暂停接入`)** on the top bar (or tray menu) to immediately block remote execution; click again to resume.
+2. **② Switch Servers Safely**: Change **1. Public Server URL** and save—host credentials are strictly isolated per server origin so old secrets are never leaked across deployments.
+3. **③ Manual Cross-Machine Import**: Paste exported binding JSON into **2. Local Bridge Binding** to auto-fill fields (subsequent manual edits are preserved on Save).
+4. **④ Adjust Local Permissions**: Change permission tiers or workspace directories directly from the desktop drawer.
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-6-settings-drawer.png" alt="Step 6: Desktop bridge settings drawer for pause, server switch, JSON import, and permissions" width="92%" />
+</p>
+
+### 9.3 Local Bridge & Dual-Mode Access Tokens Architecture (`#/bridge` — Desktop App Only)
 
 Inside the **Windows Desktop App (`gemini-desktop.exe`)**, open **Settings → Local Bridge & Tokens (`#/bridge`)** or click the top-bar **Token Manager** button (hidden on regular Web / mobile browsers where no local Windows bridge runtime exists; cluster Master handles all `/api/bridge/*` endpoints and Slave nodes reject with `400`):
 
@@ -622,7 +698,7 @@ Inside the **Windows Desktop App (`gemini-desktop.exe`)**, open **Settings → L
 3. **Flexible Permission, Workspace Switching & Scope Controls**: Switch live between `read_only`, `workspace_standard` (files and commands stay confined inside the authorized workspace; Gemini can dynamically create/enter subdirectories via `set_workspace` without escaping the sandbox root), and **`full_unrestricted` (zero-prompt full access)** as well as `owner_only` vs **`any_caller` (cross-account token access)**—paired with clear risk callouts, **One-Click Pause** (web + Windows tray), and instant token revocation that immediately cancels queued/in-flight calls.
 4. **Safe Assistant-Only Protocol Interceptor (Chat & Long-Task Modes)**: Works across both standard Chat and **Gemini Task** mode (recommended for long multi-step coding/compiling workflows); only intercepts closed `<local_bridge_call>...</local_bridge_call>` blocks (including fenced / entity-escaped variants) emitted by the `assistant` carrying a genuine verified token (ignoring user messages, `[LOCAL_BRIDGE_RESULT]` echoes, and tutorial examples); supports zero-escape `<file_content>...</file_content>` payloads for writing large multi-hundred-line source files without JSON-escaping errors; auto-repairs unescaped Windows paths (`D:\temp\new.txt`); executes at most 1 block per turn (up to 30 chained steps per task with 15-minute / 2,400-event SSE resume buffer); and enforces a smart 2-consecutive-failure circuit breaker (strict on denied/timeout/identical-command failures while permitting iterative compile-fix steps).
 
-### 9.3 Multi-Slot Seamless Lazy Migration
+### 9.4 Multi-Slot Seamless Lazy Migration
 
 When an administrator reassigns a user from **Slot A** to **Slot B** (or across multiple hops `Slot A → Slot B → Slot C → Slot A`), existing conversations continue seamlessly without manual re-explanation:
 

@@ -670,14 +670,15 @@ sudo systemctl restart gemini-platform.service
 
 ## 9. Windows 桌面端、本机桥接与多槽位无感迁移指南
 
-### 9.1 Windows 桌面客户端（`desktop/`）— 安装包与免安装版
+### 9.1 Windows 桌面客户端（`desktop/`）— 下载与三种发行形态
 
-[`desktop/`](./desktop) 目录提供了基于 **Tauri 2（Rust + Microsoft Edge WebView2）** 构建的原生 Windows x64 桌面端，同时支持 **安装包版** 与 **免安装压缩包版**：
+[`desktop/`](./desktop) 目录提供了基于 **Tauri 2（Rust + Microsoft Edge WebView2）** 构建的原生 Windows x64 桌面端，可在 [**GitHub Releases 页面**](https://github.com/mumuhaha487/gemini-to-gemini/releases) 直接下载以下三种发行形态（由 GitHub Actions `windows-latest` MSVC x64 自动测试并构建）：
 
 | 发行形态 | 文件名 | 特点说明 |
 | :--- | :--- | :--- |
+| **单文件可执行程序** | `Gemini-Desktop-1.5.2-x64.exe` | MSVC 静态链接 WebView2 Loader，下载后直接双击即可运行，无需安装，无需任何外部 DLL。 |
 | **Windows 安装包版** | `Gemini-Desktop-1.5.2-x64-setup.exe` | 中英文向导式 NSIS 安装器，默认安装到当前用户目录 `%LOCALAPPDATA%\GeminiDesktop`（无需管理员 UAC 弹窗），自动创建桌面与开始菜单快捷方式及系统卸载入口，覆盖升级/卸载仅按目标安装路径安全退出对应实例（绝不误杀其他便携版）。 |
-| **免安装压缩包版** | `Gemini-Desktop-1.5.2-x64-portable.zip` | 解压到任意目录后直接双击 `gemini-desktop.exe` 即可运行，绿色便携。 |
+| **免安装压缩包版** | `Gemini-Desktop-1.5.2-x64-portable.zip` | 解压到任意目录后直接双击 `gemini-desktop.exe` 即可运行，绿色便携（附 `README.txt` 使用说明）。 |
 
 **核心特性**：
 - **按服务器来源隔离凭据与写盘先行事务提交**：支持随时切换自托管公网域名或内网 IP；主机根密钥（`HOST_SECRET`）经 Windows DPAPI 加密并与 `bound_server_origin` 强绑定，切换服务器时自动清空旧服务器凭据（绝不跨源串用）；采用 Win32 `MoveFileExW` 先原子写盘再提交运行态，并在界面中独立展示「本地保存结果」与「远端同步结果」。
@@ -695,7 +696,82 @@ sudo systemctl restart gemini-platform.service
 powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -OutDir .\desktop\release
 ```
 
-### 9.2 本地桥接与双模式访问令牌（`#/bridge` · 仅桌面客户端显示）
+### 9.2 Windows 电脑端图文连接教程（从下载到在线协作）
+
+> **前置条件**：请先按第 4 节（Docker）或第 6/7 节部署好 Gemini-to-Gemini 服务端并完成账号登录；所有截图均采用示例地址 `https://gemini.example.com`，实际使用时请替换为你自己的公网域名或内网 IP 地址。
+
+#### 第 1 步：下载并启动客户端，填写服务器地址
+
+从 [GitHub Releases](https://github.com/mumuhaha487/gemini-to-gemini/releases) 下载 `Gemini-Desktop-1.5.2-x64.exe`（或安装包 / 便携压缩包）并运行。首次启动会自动停留在基础配置页：
+
+1. **① 填写服务器地址**：在「1. 公网服务器地址」中输入你的自托管地址（如 `https://gemini.example.com` 或内网 `http://192.168.1.100:18848`）。
+2. **② 保存并进入工作台**：无需提前手填 `Host ID / Host Secret`，直接点击左下角黑色按钮 **「保存并加密应用」**，随后点击右上角 **「进入工作台」** 并使用你的平台账号密码登录。
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-1-first-launch.png" alt="第 1 步：首次启动填写服务器地址并保存" width="92%" />
+</p>
+
+#### 第 2 步：打开「本地桥接与令牌」管理页
+
+登录工作台后，可通过以下**任意一种入口**进入本机桥接管理页（注：该入口仅在 Windows 桌面客户端内显示，普通网页浏览器会自动隐藏）：
+
+- **① 推荐入口**：直接点击窗口顶部右侧的 **「令牌管理」** 按钮一步直达。
+- **② 备用入口**：点击左侧栏左下角 **「设置（⚙）」→「本地桥接与令牌」**。
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-2-open-bridge.png" alt="第 2 步：在桌面端打开令牌管理或本地桥接与令牌" width="92%" />
+</p>
+
+#### 第 3 步：一键绑定当前 Windows 电脑（免手动复制密钥）
+
+在「本地桥接与访问令牌」页面点击右上角 **「+ 绑定本机」**（或空态卡片中的「立即绑定一台 Windows 主机」），在弹出的绑定窗口中：
+
+1. **① 填写设备名称**：例如 `My-Windows-PC`（便于多台电脑区分）。
+2. **② 填写默认授权工作目录**：例如 `D:\workspace`（在默认「工作区标准」档位下，Gemini 仅能读写和操作该目录及其子目录，严禁越界）。
+3. **③ 点击「创建主机并生成根密钥」**：桌面端会自动通过本地安全回环通道接收根密钥、调用 Windows DPAPI 加密保存并自动发起心跳上线，**全程无需手动复制粘贴密钥**。
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-3-bind-modal.png" alt="第 3 步：填写设备名称与授权工作目录并一键自动绑定" width="92%" />
+</p>
+
+#### 第 4 步：确认绿色在线状态并生成接入提示词
+
+绑定完成后，界面会自动同步上线：
+
+1. **① 确认顶栏状态变绿**：窗口顶部状态徽标变为绿色 **「桥接在线 · HTTP长轮询」**，即表示电脑已与服务端建立稳定连接。
+2. **② 确认主机在线并按需调整权限**：左侧主机卡片显示 **`在线`**；你可随时在右侧切换权限档位（`仅只读` / `工作区标准` / `全权限免审批`）或访问范围。
+3. **③ 生成并复制连接提示词**：在下方「访问令牌管理」单卡中选择有效期（如 `24 小时`、`7 天` 或 `永久有效`，可选限定专属目录），点击黑色按钮 **「生成密钥并复制提示词」**，系统会自动将包含你当前实时服务器地址的 `[LOCAL_BRIDGE_INIT]` 连接提示词复制到剪贴板。
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-4-host-online-token.png" alt="第 4 步：确认主机绿色在线并一键生成复制连接提示词" width="92%" />
+</p>
+
+#### 第 5 步：回到对话页粘贴提示词，开始让 Gemini 操作本机
+
+点击页面右上角 **「返回对话」**（或左侧 **「发起新对话」**）：
+
+1. **① 保持桌面端绿色在线**（关闭窗口时程序会最小化到 Windows 右下角系统托盘继续在后台运行，不会断连）。
+2. **② 粘贴提示词与需求**：在输入框中 `Ctrl+V` 粘贴刚才复制的 `[LOCAL_BRIDGE_INIT]` 提示词，紧接着写下你想让 Gemini 完成的任务（例如检查代码、编写脚本或运行测试）。
+3. **③ 点击发送按钮（↑）**：Gemini 即会在授权目录内自动读写文件并执行命令。涉及多步编码、编译排错等复杂长任务时，强烈建议选中输入框下方的 **「任务模式」**。
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-5-send-prompt.png" alt="第 5 步：粘贴连接提示词与任务需求并发送" width="92%" />
+</p>
+
+#### 第 6 步：日常暂停、切换服务器与跨机手动导入
+
+随时点击顶栏右上角 **「本机桥接设置」**（或系统托盘右键菜单）即可管理本机桥接：
+
+1. **① 一键暂停 / 恢复接入**：点击顶栏 **「暂停接入」**（或托盘右键）可立即暂停所有远端指令执行，再次点击即可恢复。
+2. **② 随时切换服务器**：修改「1. 公网服务器地址」并保存即可切换新部署实例；主机根密钥按服务器来源隔离，切换时自动清空旧源密钥，绝不串用。
+3. **③ 跨机手动导入**：如需在另一台机器上导入已有主机配置，将绑定 JSON 粘贴到「2. 本机桥接绑定」输入框即可自动解析填充，并支持继续手工微调任意字段后再保存。
+4. **④ 随时调整本机权限档位**：在桌面端本地即可直接修改执行权限档位与默认工作目录并保存生效。
+
+<p align="center">
+  <img src="./docs/assets/desktop-tutorial-6-settings-drawer.png" alt="第 6 步：本机桥接设置抽屉（暂停、切服、手动导入与权限管理）" width="92%" />
+</p>
+
+### 9.3 本地桥接与双模式访问令牌架构详情（`#/bridge` · 仅桌面客户端显示）
 
 在 **Windows 桌面客户端（`gemini-desktop.exe`）** 内进入 **「设置 → 本地桥接与令牌（`#/bridge`）」** 或点击顶栏 **「令牌管理」**（普通桌面/手机 Web 浏览器无法连接本机桥接，自动隐藏该入口并拦截 `#/bridge`；集群模式下所有 `/api/bridge/*` 桥接网关统一收口至 **Master 主节点**，Slave 从节点直接拒绝返回 `400`）：
 
@@ -709,7 +785,7 @@ powershell -ExecutionPolicy Bypass -File desktop/scripts/build-windows-exe.ps1 -
 3. **实用优先的权限、动态切换工作目录与范围一键开关**：支持在线即时切换 `read_only`（仅只读）、`workspace_standard`（工作区标准：常规文件仅在授权工作目录内创建与修改，同时允许 Gemini 通过 `set_workspace` 在授权根目录内动态新建并切换子目录，严禁越界逃逸）与 **`full_unrestricted`（全权限免审批）**，以及 `owner_only`（仅限本人）与 **`any_caller`（允许跨账号/任意机器凭令牌访问）**；配合醒目风险提示、网页端与 Windows 托盘 **「一键暂停接入」**，以及吊销令牌/禁用用户即刻取消在途与排队指令。
 4. **严格防误触协议拦截（全面兼容长对话与长任务模式）**：同时支持常规对话与 **Gemini Task 模式**（复杂多步编码/编译打包任务强烈推荐使用 Task 模式，长链路更稳定）；仅拦截 `assistant` 回复中闭合且携带有效已验证令牌的 `<local_bridge_call>...</local_bridge_call>` 块（含代码块包裹与 HTML 实体转义形态，用户输入、`[LOCAL_BRIDGE_RESULT]` 回传内容与教程示例绝不触发）；`fs_write` 支持免 JSON 转义的 `<file_content>...</file_content>` 原始多行源码写入，彻底避免千行代码转义出错；自动修复 Windows 单反斜杠路径（含 `\t`/`\n` 静默转义损坏，如 `D:\temp\new.txt`）；单轮严格限执行 1 块（单任务支持最多 30 步连续自动执行与 15 分钟 / 2400 帧 SSE 断线续传缓冲）；配备智能熔断器（拒绝/超时/重复失败指令严格 2 次熔断，同时允许正常编译排错的差异化命令迭代）。
 
-### 9.3 多槽位对话无感懒迁移
+### 9.4 多槽位对话无感懒迁移
 
 当管理员在后台将用户绑定的 Google 槽位从 **槽位 A** 切换至 **槽位 B**（甚至连续多跳 `槽位 A → 槽位 B → 槽位 C → 槽位 A`）时，已有历史对话无需重开或手工复述：
 
