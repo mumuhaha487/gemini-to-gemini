@@ -645,7 +645,7 @@ function __createBrowserTurnExtractor() {
       ".markdown",
     ];
     const excludedSelector =
-      "model-thoughts, spark-thinking-steps, deep-research-plan, research-plan-card, .research-plan-card, .deep-research-plan, immersive-entry-chip, inline-preview";
+      "model-thoughts, spark-thinking-steps, thinking-overlay, thinking-dots-animation, deep-research-plan, research-plan-card, .research-plan-card, .deep-research-plan, immersive-entry-chip, inline-preview";
     for (const sel of selectors) {
       const candidates = rootEl.querySelectorAll(sel);
       for (const el of candidates) {
@@ -1133,7 +1133,7 @@ function __createBrowserTurnExtractor() {
     if (!node || node.nodeType !== 1 || typeof node.closest !== "function") return false;
     return Boolean(
       node.closest(
-        "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, remy-goal-status-footer, code-block, pre, generated-file, generated-image, single-image, immersive-entry-chip, inline-preview, genui-sandbox, sources-carousel, sources-carousel-inline, source-inline-chip, .source-inline-chip-container, grounding-sources, expansion-link, .ec-anchor, table-block, .table-footer, .table-block-component, .horizontal-scroll-wrapper, table, thead, tbody, tfoot, tr, td, th, deep-research-plan, research-plan-card, agentic-plan-card, base-carousel, base-video, .base-video-card, remy-output-artifact-card, .draft-switcher, draft-switcher, response-container-header, bard-sidenav, input-area-v2"
+        "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, thinking-overlay, thinking-dots-animation, remy-goal-status-footer, code-block, pre, generated-file, generated-image, single-image, immersive-entry-chip, inline-preview, genui-sandbox, sources-carousel, sources-carousel-inline, source-inline-chip, .source-inline-chip-container, grounding-sources, expansion-link, .ec-anchor, table-block, .table-footer, .table-block-component, .horizontal-scroll-wrapper, table, thead, tbody, tfoot, tr, td, th, deep-research-plan, research-plan-card, agentic-plan-card, base-carousel, base-video, .base-video-card, remy-output-artifact-card, .draft-switcher, draft-switcher, response-container-header, bard-sidenav, input-area-v2"
       )
     );
   }
@@ -1491,6 +1491,24 @@ function __createBrowserTurnExtractor() {
       }
     }
 
+    const effectiveSourceTag = (() => {
+      const GENERIC_WRAPPERS = new Set([
+        "action-card",
+        "mat-dialog-container",
+        "div",
+        "section",
+        "article",
+        "dialog",
+        "gem-banner",
+        "dialog-card",
+      ]);
+      if (!GENERIC_WRAPPERS.has(tag)) return tag;
+      const innerSemantic = cardEl.querySelector(
+        "drive-share-confirmation-dialog, bard-mcp-tool-confirm-dialog, custom-mcp-app-consent-dialog, tool-authorization-dialog, remy-mandate-expired-dialog, extension-opt-in, workspace-extension-opt-in, mcp-consent-card, tool-consent-card, inline-consent-card, workspace-inline-consent-card, photos-consent-card, actuation-consent-card, remy-webview-authorization-card, remy-closed-mandate-card, remy-confirmation-card-v2, remy-confirmation-card, automation-plan-card, agentic-confirmation-widget, opt-in-card, consent-card, permission-card"
+      );
+      return innerSemantic ? safeLowerTag(innerSemantic) : tag;
+    })();
+
     // Collect clickable action buttons inside this card (excluding tiny icon-only chrome/close/expand/copy buttons)
     const rawButtons = Array.from(
       cardEl.querySelectorAll('button, [role="button"], a[role="button"]')
@@ -1500,7 +1518,11 @@ function __createBrowserTurnExtractor() {
       if (btn.closest("code-block, pre, message-actions, .response-footer")) return false;
       const label = cleanTextNoIcons(btn);
       if (!label || label.length > 80) return false;
-      if (/^(copy|复制|expand|collapse|展开|收起|show more|show less|see more|see less|更多|close|关闭|thumb|like|dislike|share|listen)$/i.test(label)) {
+      const isDriveShareConfirm = effectiveSourceTag === "drive-share-confirmation-dialog";
+      if (
+        /^(copy|复制|expand|collapse|展开|收起|show more|show less|see more|see less|更多|close|关闭|thumb|like|dislike|listen)$/i.test(label) ||
+        (!isDriveShareConfirm && /^share$/i.test(label))
+      ) {
         return false;
       }
       return true;
@@ -1595,7 +1617,7 @@ function __createBrowserTurnExtractor() {
       const parentCls = safeClassName(btn.parentElement).toLowerCase();
       const aria = String(btn.getAttribute("aria-label") || "").trim();
       const isDismiss =
-        /^(no thanks|not now|cancel|deny|don'?t allow|decline|decline all|skip|dismiss|reject|later|取消|不用了|拒绝|不允许|跳过|暂不)$/i.test(lbl) ||
+        /^(no thanks|not now|cancel|deny|don'?t allow|do not allow|decline|decline all|skip|dismiss|reject|later|取消|不用了|拒绝|不允许|跳过|暂不)$/i.test(lbl) ||
         bCls.includes("secondary") ||
         bCls.includes("deny") ||
         bCls.includes("cancel") ||
@@ -1611,7 +1633,7 @@ function __createBrowserTurnExtractor() {
           bCls.includes("mdc-button--unelevated") ||
           bCls.includes("mat-flat-button") ||
           parentCls.includes("primary-button") ||
-          /^(connect|allow|authorize|confirm|confirm all|approve|continue|let'?s go|turn on|enable|accept|submit|yes|proceed|start|try again|连接|允许|授权|确认|同意|继续|开启|启用|提交|是|重试)$/i.test(lbl) ||
+          /^(connect|allow|allow once|allow this time|allow always|always allow|allow for this (?:chat|conversation|session)|allow all|allow access|authorize|confirm|confirm all|approve|approve all|continue|let'?s go|turn on|enable|accept|grant|grant access|permit|trust|i agree|agree|submit|yes|proceed|start|start research|try again|连接|允许|本次允许|允许一次|始终允许|总是允许|在此对话中允许|全部允许|允许访问|授权|确认|确认全部|同意|继续|开启|启用|接受|提交|是|开始|开始研究|重试)$/i.test(lbl) ||
           (actionButtons.length === 2 && idx === 1));
       return {
         index: idx,
@@ -1628,17 +1650,22 @@ function __createBrowserTurnExtractor() {
       tag === "remy-confirmation-card-v2" ||
       tag === "remy-confirmation-card" ||
       Boolean(cardEl.querySelector("remy-confirmation-card-v2, remy-confirmation-card"));
+    const hasExplicitConsentAction = actions.some(
+      (a) =>
+        a.role === "confirm" &&
+        /allow|authorize|connect|approve|confirm|turn on|enable|accept|grant|permit|允许|授权|连接|同意|确认|开启|启用/i.test(a.label)
+    );
     const kind =
       cardKindHint ||
       (isRemyConfirm
         ? "confirmation"
-        : /permission|connect|turn on|enable|google drive|gmail|workspace|extension|consent|authorize|actuation|mcp|授权|权限|连接|开启/i.test(
+        : /permission|connect|turn on|enable|google drive|gmail|workspace|extension|plugin|consent|authorize|actuation|mcp|授权|权限|连接|开启|插件|扩展/i.test(
               `${tag} ${title} ${bodyText} ${actions.map((a) => a.label).join(" ")}`
             )
           ? "permission"
           : inputs.length > 0
             ? "elicitation"
-            : actions.length >= 3
+            : actions.length >= 3 && !hasExplicitConsentAction
               ? "choice"
               : "confirmation");
 
@@ -1647,7 +1674,7 @@ function __createBrowserTurnExtractor() {
     const iconUrl = iconImg ? String(iconImg.getAttribute("src") || iconImg.src || "").trim() : "";
 
     return {
-      sourceTag: tag,
+      sourceTag: effectiveSourceTag,
       kind,
       status: isPending ? "pending" : "resolved",
       nonBlocking: false,
@@ -2707,6 +2734,8 @@ function __createBrowserTurnExtractor() {
         tag === "gem-icon" ||
         tag === "model-thoughts" ||
         tag === "spark-thinking-steps" ||
+        tag === "thinking-overlay" ||
+        tag === "thinking-dots-animation" ||
         tag === "remy-goal-status-footer" ||
         tag === "message-actions" ||
         tag === "style" ||
@@ -3076,7 +3105,7 @@ function __createBrowserTurnExtractor() {
       }
       const card = extractInteractiveCardFromElement(el, opts);
       if (!card) return;
-      const sig = `${card.title}|${card.actions.map((a) => a.label).join(",")}|${card.body.slice(0, 80)}`;
+      const sig = `${card.status}|${card.title}|${card.actions.map((a) => a.label).join(",")}|${card.codeBlock.slice(0, 80)}|${card.body.slice(0, 80)}`;
       if (seenCardSigs.has(sig)) return;
       seenCardSigs.add(sig);
       capturedInteractiveNodes.add(el);
@@ -3382,7 +3411,20 @@ function __createBrowserTurnExtractor() {
       goalStatus = { status: "waiting", label: waitingForUser.message || "Waiting for your input" };
     }
 
-    const thinkingScope = thoughtsEl || sparkEl;
+    const thinkingOverlayEl = rootEl.querySelector("thinking-overlay");
+    const thinkingOverlayHasBody = Boolean(
+      thinkingOverlayEl &&
+        isVisibleDomElement(thinkingOverlayEl) &&
+        (Boolean(
+          thinkingOverlayEl.querySelector(
+            "thinking-dots-animation, [lottie-animation], mat-spinner, mat-progress-spinner, [role='progressbar']"
+          )
+        ) ||
+          Boolean(cleanTextNoIcons(thinkingOverlayEl)))
+    );
+    const thinkingOverlayText = thinkingOverlayHasBody ? cleanTextNoIcons(thinkingOverlayEl) : "";
+
+    const thinkingScope = thoughtsEl || sparkEl || (thinkingOverlayHasBody ? thinkingOverlayEl : null);
     const thinkingHeaderEl =
       (thinkingScope &&
         thinkingScope.querySelector(
@@ -3390,10 +3432,12 @@ function __createBrowserTurnExtractor() {
         )) ||
       rootEl.querySelector(".thoughts-header, .thinking-header");
     const thinkingHeaderText = thinkingHeaderEl ? cleanTextNoIcons(thinkingHeaderEl) : "";
-    const thinkingTitle =
-      thinkingHeaderText &&
-      !/^(?:Thinking|Thoughts?|Show thinking|正在思考|已思考(?:\s*[\d.]+\s*[秒分s])?)$/i.test(thinkingHeaderText)
-        ? thinkingHeaderText
+    const isGenericThinkingLabel = (txt) =>
+      !txt || /^(?:Thinking|Thoughts?|Show thinking|正在思考|已思考(?:\s*[\d.]+\s*[秒分s])?)$/i.test(txt);
+    const thinkingTitle = !isGenericThinkingLabel(thinkingHeaderText)
+      ? thinkingHeaderText
+      : !isGenericThinkingLabel(thinkingOverlayText)
+        ? thinkingOverlayText
         : "";
     const rawThinkingDuration =
       (thinkingScope &&
@@ -3404,13 +3448,16 @@ function __createBrowserTurnExtractor() {
           thinkingHeaderText)) ||
       "";
     const isThinking = Boolean(
-      thinkingScope &&
-        (thinkingScope.getAttribute("aria-busy") === "true" ||
-          thinkingScope.getAttribute("data-thinking") === "true" ||
-          safeClassName(thinkingScope).toLowerCase().includes("thinking-active") ||
-          safeClassName(thinkingScope).toLowerCase().includes("in-progress") ||
-          thinkingScope.querySelector("mat-spinner, mat-progress-spinner, [role='progressbar'], .shimmer-loading") ||
-          /^(?:Thinking|正在思考)/i.test(thinkingHeaderText))
+      thinkingOverlayHasBody ||
+        (thinkingScope &&
+          (thinkingScope.getAttribute("aria-busy") === "true" ||
+            thinkingScope.getAttribute("data-thinking") === "true" ||
+            safeClassName(thinkingScope).toLowerCase().includes("thinking-active") ||
+            safeClassName(thinkingScope).toLowerCase().includes("in-progress") ||
+            thinkingScope.querySelector(
+              "mat-spinner, mat-progress-spinner, [role='progressbar'], .shimmer-loading, thinking-dots-animation, [lottie-animation]"
+            ) ||
+            /^(?:Thinking|正在思考)/i.test(thinkingHeaderText)))
     );
 
     // 5. Drafts counter
@@ -3526,11 +3573,15 @@ function __createBrowserTurnExtractor() {
     }
 
     // 7b. Remy / Agent Action Confirmation Card (remy-confirmation-card-v2 / Run Command)
+    // Multi-step Task turns often render multiple confirmation cards inside the same <model-response>.
+    // Always scan ALL cards and prefer the latest PENDING card (falling back to the latest card if all resolved).
     let actionConfirmation = null;
-    const confirmEl = rootEl.querySelector(
-      "remy-confirmation-card-v2, remy-confirmation-card, action-card remy-confirmation-card-v2, [data-test-id='action-confirmation-card']"
+    const confirmCandidates = Array.from(
+      rootEl.querySelectorAll(
+        "remy-confirmation-card-v2, remy-confirmation-card, action-card remy-confirmation-card-v2, [data-test-id='action-confirmation-card']"
+      )
     );
-    if (confirmEl) {
+    const parseConfirmCard = (confirmEl) => {
       const headerEl =
         confirmEl.querySelector("[data-test-id='gem-banner-title-slot'] .header-text, .v2-header .header-text, .banner-title h3, h3");
       const warningEl = confirmEl.querySelector(".body-row .body-text, [data-test-id='gem-banner-description-slot'] .body-row p");
@@ -3566,22 +3617,43 @@ function __createBrowserTurnExtractor() {
         disclaimerText = cleanTextNoIcons(discClone);
       }
 
-      const denyBtn =
-        confirmEl.querySelector(".secondary-button button, button[data-action='deny']") ||
-        Array.from(confirmEl.querySelectorAll(".button-group button, .button-row button")).find((b) =>
-          /don't allow|deny|拒绝|不允许/i.test(String(b.textContent || ""))
-        );
-      const allowBtn =
-        confirmEl.querySelector(".primary-button button, button[data-action='allow']") ||
-        Array.from(confirmEl.querySelectorAll(".button-group button, .button-row button")).find((b) =>
-          /^\s*(?:allow|允许)\s*$/i.test(String(b.textContent || ""))
-        );
-
       const isBtnEnabled = (b) =>
         Boolean(b && !b.disabled && b.getAttribute("aria-disabled") !== "true" && !b.hasAttribute("disabled"));
+      const allConfirmBtns = Array.from(confirmEl.querySelectorAll(".button-group button, .button-row button, button"));
+      const NEG_CONFIRM_RE =
+        /^\s*(?:no\s*thanks?|not\s*now|cancel|deny|don'?t\s*allow|do\s*not\s*allow|decline|decline\s*all|skip|dismiss|reject|later|取消|不用了|拒绝|不允许|跳过|暂不)\s*$/i;
+      const HIGH_ALLOW_RE =
+        /^\s*(?:always\s*allow|allow\s*always|allow\s*for\s*this\s*(?:chat|conversation|session)|allow\s*all|confirm\s*all|approve\s*all|始终允许|总是允许|在此对话中允许|全部允许|确认全部)\s*$/i;
+      const STD_ALLOW_RE =
+        /^\s*(?:allow|allow\s*once|allow\s*this\s*time|allow\s*access|confirm|approve|continue|proceed|允许|本次允许|允许一次|允许访问|确认|同意|继续)\s*$/i;
+
+      const denyBtn =
+        confirmEl.querySelector(".secondary-button button, button[data-action='deny']") ||
+        allConfirmBtns.find((b) => NEG_CONFIRM_RE.test(cleanTextNoIcons(b)));
+
+      const pickPreferredAllowBtn = (candidates) => {
+        const usable = candidates.filter((b) => {
+          const txt = cleanTextNoIcons(b);
+          return txt && !NEG_CONFIRM_RE.test(txt);
+        });
+        return (
+          usable.find((b) => isBtnEnabled(b) && HIGH_ALLOW_RE.test(cleanTextNoIcons(b))) ||
+          usable.find((b) => isBtnEnabled(b) && STD_ALLOW_RE.test(cleanTextNoIcons(b))) ||
+          usable.find((b) => HIGH_ALLOW_RE.test(cleanTextNoIcons(b))) ||
+          usable.find((b) => STD_ALLOW_RE.test(cleanTextNoIcons(b))) ||
+          null
+        );
+      };
+      const primaryAllowCandidate = confirmEl.querySelector(".primary-button button, button[data-action='allow']");
+      const allowBtn =
+        pickPreferredAllowBtn(allConfirmBtns) ||
+        (primaryAllowCandidate && !NEG_CONFIRM_RE.test(cleanTextNoIcons(primaryAllowCandidate))
+          ? primaryAllowCandidate
+          : null);
+
       const isPending = isBtnEnabled(allowBtn) || isBtnEnabled(denyBtn);
 
-      actionConfirmation = {
+      return {
         status: isPending ? "pending" : "resolved",
         title: (headerEl ? cleanTextNoIcons(headerEl) : "") || "Run Command",
         warningText: (warningEl ? cleanTextNoIcons(warningEl) : "") || "This action has been flagged as potentially unsafe.",
@@ -3593,6 +3665,15 @@ function __createBrowserTurnExtractor() {
         denyLabel: (denyBtn ? cleanTextNoIcons(denyBtn) : "") || "Don't allow",
         allowLabel: (allowBtn ? cleanTextNoIcons(allowBtn) : "") || "Allow",
       };
+    };
+    if (confirmCandidates.length > 0) {
+      // Deduplicate nested containers (e.g. action-card wrapping remy-confirmation-card-v2)
+      const uniqueConfirmEls = confirmCandidates.filter(
+        (el) => !confirmCandidates.some((other) => other !== el && el.contains(other))
+      );
+      const parsedConfirmations = uniqueConfirmEls.map(parseConfirmCard);
+      const latestPending = [...parsedConfirmations].reverse().find((c) => c.status === "pending");
+      actionConfirmation = latestPending || parsedConfirmations[parsedConfirmations.length - 1] || null;
     }
 
     // 8. Turn actions
@@ -3713,21 +3794,35 @@ function __createBrowserTurnExtractor() {
     }
 
     // 3. Active visible non-system modal dialogs (mandate expired, MCP/tool auth, Drive share confirm, etc.)
-    const dialogs = Array.from(
+    // Deduplicate nested containers (e.g. <mat-dialog-container> wrapping <bard-mcp-tool-confirm-dialog>)
+    // so the innermost semantic dialog component wins with its exact sourceTag!
+    const rawDialogs = Array.from(
       doc.querySelectorAll(
         'mat-dialog-container, [role="dialog"], [role="alertdialog"], remy-mandate-expired-dialog, tool-authorization-dialog, bard-mcp-tool-confirm-dialog, custom-mcp-app-consent-dialog, drive-share-confirmation-dialog'
       )
+    );
+    const dialogs = rawDialogs.filter(
+      (dlg) => !rawDialogs.some((other) => other !== dlg && dlg.contains(other))
     );
     for (const dlg of dialogs) {
       if (!isVisibleDomElement(dlg)) continue;
       if (dlg.closest("model-response")) continue;
       const textSample = String(dlg.textContent || "").trim();
       if (!textSample || textSample.length > 2000) continue;
-      // Ignore Gemini's own settings/help/share/feedback/cookie/account modals
-      if (
-        /keyboard shortcuts|settings|dark theme|help center|public link|share chat|send feedback|sign in to google|delete chat|rename chat|快捷键|深色主题|删除对话|重命名对话|分享链接/i.test(
+      // Ignore Gemini's own settings/help/share/feedback/cookie/account modals,
+      // while NEVER filtering out plugin/MCP/extension consent dialogs that merely mention "in Settings" in their disclaimer!
+      const isExplicitConsentDialog =
+        dlg.matches?.(
+          "remy-mandate-expired-dialog, tool-authorization-dialog, bard-mcp-tool-confirm-dialog, custom-mcp-app-consent-dialog, drive-share-confirmation-dialog"
+        ) ||
+        /\b(?:allow|always allow|allow once|authorize|connect|consent|permission|extension|plugin|mcp|tool|workspace|grant access)\b|允许|授权|连接|插件|扩展|工具权限/i.test(
           textSample
-        )
+        );
+      if (
+        /keyboard shortcuts|dark theme|help center|public link|share chat|send feedback|sign in to google|delete chat|rename chat|快捷键|深色主题|删除对话|重命名对话|分享链接/i.test(
+          textSample
+        ) ||
+        (!isExplicitConsentDialog && /\bsettings\b|通用设置|外观设置/i.test(textSample))
       ) {
         continue;
       }
@@ -4776,6 +4871,26 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     role === "model" ? normalizeWaitingForUser(src.waitingForUser, interactiveCards, actionConfirmation, rawGoalStatus) : null;
   const goalStatus =
     rawGoalStatus || (waitingForUser?.active ? { status: "waiting", label: waitingForUser.message || "Waiting for your input" } : null);
+  const autoApprovals =
+    role === "model" && Array.isArray(src.autoApprovals)
+      ? src.autoApprovals
+          .filter((a) => a && typeof a === "object")
+          .slice(0, 60)
+          .map((a, idx) => ({
+            id: String(a.id || `aa_${idx + 1}`),
+            index: Number.isInteger(a.index) ? a.index : idx + 1,
+            targetType: String(a.targetType || "interactive_card"),
+            category: String(a.category || "browserActuation"),
+            categoryLabel: String(a.categoryLabel || ""),
+            shortLabel: String(a.shortLabel || ""),
+            riskTag: String(a.riskTag || ""),
+            title: String(a.title || "操作确认"),
+            actionLabel: String(a.actionLabel || "Allow"),
+            sourceTag: String(a.sourceTag || ""),
+            commandPreview: String(a.commandPreview || "").slice(0, 140),
+            timestamp: Number(a.timestamp) || 0,
+          }))
+      : [];
 
   // Turn actions
   const rawActions = src.turnActions && typeof src.turnActions === "object" ? src.turnActions : {};
@@ -4824,6 +4939,7 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     interactiveCards,
     waitingForUser,
     goalStatus,
+    ...(autoApprovals.length > 0 ? { autoApprovals } : {}),
     turnActions,
   };
 }

@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { normalizeAutoApprovalConfig } from "./auto-approval.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -141,6 +142,9 @@ db.exec(`
   }
   if (!userCols.has("remote_slot_id")) {
     db.exec("ALTER TABLE users ADD COLUMN remote_slot_id TEXT NOT NULL DEFAULT '';");
+  }
+  if (!userCols.has("preferences_json")) {
+    db.exec("ALTER TABLE users ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}';");
   }
   // On slave nodes, user_conversations stores Master userIds (which don't exist in Slave's local users table).
   // Rebuild user_conversations without FOREIGN KEY(user_id) if an existing Slave DB had the old FK constraint.
@@ -331,6 +335,56 @@ export function ensureBridgeAndMigrationSchema(targetDb) {
       targetDb.exec("ALTER TABLE bridge_tokens ADD COLUMN workspace_dir TEXT NOT NULL DEFAULT '';");
     }
   } catch {}
+
+  try {
+    const uCols = new Set(targetDb.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
+    if (uCols.size > 0 && !uCols.has("preferences_json")) {
+      targetDb.exec("ALTER TABLE users ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}';");
+    }
+  } catch {}
+}
+
+export function getUserPreferences(targetDb = db, userId = "") {
+  const cleanUid = String(userId ?? "").trim();
+  const fallback = {
+    autoApproval: normalizeAutoApprovalConfig(null),
+  };
+  if (!targetDb || typeof targetDb.prepare !== "function" || !cleanUid) {
+    return fallback;
+  }
+  try {
+    const row = targetDb.prepare("SELECT preferences_json FROM users WHERE id = ?").get(cleanUid);
+    if (!row || !row.preferences_json) return fallback;
+    const parsed = JSON.parse(String(row.preferences_json));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
+    return {
+      autoApproval: normalizeAutoApprovalConfig(parsed.autoApproval),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function updateUserPreferences(targetDb = db, userId = "", patch = {}) {
+  const cleanUid = String(userId ?? "").trim();
+  const current = getUserPreferences(targetDb, cleanUid);
+  const src = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+  const next = {
+    ...current,
+    ...(src.autoApproval !== undefined ? { autoApproval: normalizeAutoApprovalConfig(src.autoApproval) } : {}),
+  };
+  if (targetDb && typeof targetDb.prepare === "function" && cleanUid) {
+    try {
+      const uCols = new Set(targetDb.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
+      if (uCols.size > 0 && !uCols.has("preferences_json")) {
+        targetDb.exec("ALTER TABLE users ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}';");
+      }
+    } catch {}
+    targetDb
+      .prepare("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(next), new Date().toISOString(), cleanUid);
+  }
+  return next;
 }
 
 ensureBridgeAndMigrationSchema(db);

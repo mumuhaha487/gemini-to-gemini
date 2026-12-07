@@ -384,10 +384,12 @@ export function createBridgeRouter({
     void bridgeGateway.handleHostDownloadStreamPush(req.params.streamId, req.bridgeHostId, req, res);
   });
 
-  // Internal Master -> EXE file upload stream pull
-  sub.get("/internal/stream-upload/:streamId", requireHostSecret, (req, res) => {
+  // Internal Master -> EXE file upload stream pull (accept POST primarily to defeat CDN Range/prefetch + GET for v1.5.3 EXE compat)
+  const handleUploadStreamPull = (req, res) => {
     void bridgeGateway.handleHostUploadStreamPull(req.params.streamId, req.bridgeHostId, req, res);
-  });
+  };
+  sub.post("/internal/stream-upload/:streamId", requireHostSecret, handleUploadStreamPull);
+  sub.get("/internal/stream-upload/:streamId", requireHostSecret, handleUploadStreamPull);
 
   // Internal EXE -> Master upload completion acknowledgement
   sub.post(
@@ -431,6 +433,7 @@ export function createBridgeRouter({
         workspaceDir: activeWs,
         workspaceRoot: rootWs,
         inline,
+        hasRangeHeader: Boolean(req.headers.range),
         browserRes: res,
       });
     } catch (err) {

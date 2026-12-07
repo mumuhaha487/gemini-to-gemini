@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -404,28 +405,58 @@ fn clean_powershell_clixml(raw: &str) -> String {
     kept_lines.join("\n")
 }
 
-async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, max_capture: usize) -> (String, bool) {
-    let mut captured = Vec::with_capacity(max_capture.min(16384));
-    let mut overflow = false;
+const POST_EXIT_PIPE_DRAIN_MS: u64 = 500;
+
+async fn read_pipe_bounded_into<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    max_capture: usize,
+    shared: Arc<StdMutex<(Vec<u8>, bool)>>,
+) {
     let mut chunk = [0u8; 4096];
     loop {
         match pipe.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
-                if captured.len() < max_capture {
-                    let take = (max_capture - captured.len()).min(n);
-                    captured.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        overflow = true;
+                if let Ok(mut guard) = shared.lock() {
+                    let (ref mut captured, ref mut overflow) = *guard;
+                    if captured.len() < max_capture {
+                        let take = (max_capture - captured.len()).min(n);
+                        captured.extend_from_slice(&chunk[..take]);
+                        if take < n {
+                            *overflow = true;
+                        }
+                    } else {
+                        *overflow = true;
                     }
-                } else {
-                    overflow = true;
                 }
             }
             Err(_) => break,
         }
     }
-    (String::from_utf8_lossy(&captured).to_string(), overflow)
+}
+
+fn snapshot_pipe_buffer(shared: &Arc<StdMutex<(Vec<u8>, bool)>>) -> (String, bool) {
+    if let Ok(guard) = shared.lock() {
+        (String::from_utf8_lossy(&guard.0).to_string(), guard.1)
+    } else {
+        (String::new(), false)
+    }
+}
+
+async fn drain_pipe_after_exit(
+    mut handle: tokio::task::JoinHandle<()>,
+    shared: &Arc<StdMutex<(Vec<u8>, bool)>>,
+    grace_ms: u64,
+) -> (String, bool) {
+    if tokio::time::timeout(Duration::from_millis(grace_ms), &mut handle)
+        .await
+        .is_err()
+    {
+        // Main shell already exited, but a detached background grandchild still holds inherited stdout/stderr pipe handles.
+        // Abort the reader cleanly after grace_ms and return all output already flushed by the shell (never deadlock!).
+        handle.abort();
+    }
+    snapshot_pipe_buffer(shared)
 }
 
 #[cfg(windows)]
@@ -661,26 +692,28 @@ async fn execute_shell_command(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let pipe_cap = MAX_OUTPUT_BYTES + 4096;
+    let out_buf = Arc::new(StdMutex::new((Vec::with_capacity(pipe_cap.min(16384)), false)));
+    let err_buf = Arc::new(StdMutex::new((Vec::with_capacity(pipe_cap.min(16384)), false)));
 
+    let out_buf_clone = Arc::clone(&out_buf);
     let out_task = tokio::spawn(async move {
         if let Some(s) = stdout_pipe {
-            read_pipe_bounded(s, pipe_cap).await
-        } else {
-            (String::new(), false)
+            read_pipe_bounded_into(s, pipe_cap, out_buf_clone).await;
         }
     });
+    let err_buf_clone = Arc::clone(&err_buf);
     let err_task = tokio::spawn(async move {
         if let Some(s) = stderr_pipe {
-            read_pipe_bounded(s, pipe_cap).await
-        } else {
-            (String::new(), false)
+            read_pipe_bounded_into(s, pipe_cap, err_buf_clone).await;
         }
     });
 
     let exec_result = match tokio::time::timeout(Duration::from_secs(clamped_sec), child.wait()).await {
         Ok(Ok(status)) => {
-            let (raw_out, pipe_trunc_o) = out_task.await.unwrap_or_default();
-            let (raw_err, pipe_trunc_e) = err_task.await.unwrap_or_default();
+            let ((raw_out, pipe_trunc_o), (raw_err, pipe_trunc_e)) = tokio::join!(
+                drain_pipe_after_exit(out_task, &out_buf, POST_EXIT_PIPE_DRAIN_MS),
+                drain_pipe_after_exit(err_task, &err_buf, POST_EXIT_PIPE_DRAIN_MS),
+            );
             let clean_err = clean_powershell_clixml(&raw_err);
             let (out_t, trunc_o) = truncate_utf8_bytes(&raw_out, MAX_OUTPUT_BYTES);
             let (err_t, trunc_e) = truncate_utf8_bytes(&clean_err, MAX_OUTPUT_BYTES);
@@ -704,6 +737,8 @@ async fn execute_shell_command(
             if let Some(pid) = child_pid {
                 kill_process_tree(pid).await;
             }
+            out_task.abort();
+            err_task.abort();
             (
                 "error".to_string(),
                 None,
@@ -720,18 +755,13 @@ async fn execute_shell_command(
                 kill_process_tree(pid).await;
             }
             let _ = child.kill().await;
-            let (raw_out, pipe_trunc_o) = tokio::time::timeout(Duration::from_millis(400), out_task)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
-            let (raw_err, pipe_trunc_e) = tokio::time::timeout(Duration::from_millis(400), err_task)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
+            let ((raw_out, pipe_trunc_o), (raw_err, pipe_trunc_e)) = tokio::join!(
+                drain_pipe_after_exit(out_task, &out_buf, 400),
+                drain_pipe_after_exit(err_task, &err_buf, 400),
+            );
+            let clean_err = clean_powershell_clixml(&raw_err);
             let (out_t, trunc_o) = truncate_utf8_bytes(&raw_out, MAX_OUTPUT_BYTES);
-            let (err_t, trunc_e) = truncate_utf8_bytes(&raw_err, MAX_OUTPUT_BYTES);
+            let (err_t, trunc_e) = truncate_utf8_bytes(&clean_err, MAX_OUTPUT_BYTES);
             (
                 "timeout".to_string(),
                 None,
@@ -1968,5 +1998,42 @@ mod tests {
         // Clean up junctions before tempdir drops
         let _ = std::process::Command::new("cmd").args(["/C", "rmdir", &junc.to_string_lossy()]).status();
         let _ = std::process::Command::new("cmd").args(["/C", "rmdir", &dangling_junc.to_string_lossy()]).status();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_start_process_with_inherited_pipes_never_deadlocks_shell_exec() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().to_string_lossy().to_string();
+        let started = Instant::now();
+        // Spawns a 10s background child with -RedirectStandardOutput & -NoNewWindow (which inherits powershell's pipe handles on Windows).
+        // `execute_bridge_action` MUST return in <=3.5s after powershell.exe exits (never hang 10s+!) and preserve the child PID output.
+        let res = execute_bridge_action(
+            "bg_pipe_1",
+            "shell_exec",
+            &json!({
+                "command": "Start-Process ping -ArgumentList '-n','12','127.0.0.1' -RedirectStandardOutput 'bg.out' -RedirectStandardError 'bg.err' -NoNewWindow -PassThru | Select-Object -ExpandProperty Id",
+                "timeout_sec": 15
+            }),
+            &PermissionMode::WorkspaceStandard,
+            &ws,
+            "WIN-TEST",
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(res.status, "ok", "background launch failed: {:?}", res);
+        let pid_num = res.output.trim().parse::<u32>().ok();
+        assert!(
+            pid_num.is_some(),
+            "expected spawned child PID in output, got: {:?}",
+            res.output
+        );
+        if let Some(pid) = pid_num {
+            kill_process_tree(pid).await;
+        }
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "shell_exec hung waiting on inherited child pipe handles ({elapsed:?})"
+        );
     }
 }

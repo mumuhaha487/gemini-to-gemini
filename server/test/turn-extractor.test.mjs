@@ -1234,6 +1234,89 @@ EOF</code></pre>
     });
   });
 
+  it("extracts Neon Luminous <thinking-overlay> live reasoning headlines without leaking into markdown and clears cleanly on completion", async () => {
+    const html = `<!doctype html>
+<html>
+<head><style>
+  thinking-overlay { display: inline-flex; align-items: center; gap: 8px; }
+  thinking-dots-animation { display: inline-block; width: 18px; height: 18px; }
+  .hidden-overlay { display: none; }
+</style></head>
+<body>
+  <user-query><div class="query-text">我要部署Qwen4-35b-a3b，帮我算token速率</div></user-query>
+  <model-response id="neon-turn">
+    <response-container>
+      <div class="response-container-content has-thoughts">
+        <div class="response-content">
+          <thinking-overlay id="neon-overlay" class="enable-luminous-fast-follows ng-star-inserted">
+            <thinking-dots-animation class="ng-star-inserted">
+              <div lottie-animation="" class="thinking-dots-animation"><svg width="16" height="16"></svg></div>
+            </thinking-dots-animation>
+            <span id="overlay-status" class="ng-star-inserted">Evaluating hardware inference performance for large language models</span>
+          </thinking-overlay>
+        </div>
+      </div>
+    </response-container>
+  </model-response>
+</body>
+</html>`;
+
+    await page.setContent(html, { waitUntil: "domcontentloaded" });
+
+    const extractLastModel = async () => {
+      const rawTurns = await page.evaluate((scriptSrc) => {
+        const extractor = eval(scriptSrc);
+        return extractor.extractConversationDocument(document);
+      }, getBrowserTurnExtractorScript());
+      const turns = normalizeConversationTurns(rawTurns, {
+        userId: TEST_USER_ID,
+        slotId: TEST_SLOT_ID,
+        cid: "conv-neon-overlay",
+        secretHex: TEST_SECRET_HEX,
+      });
+      return turns.find((t) => t.role === "model");
+    };
+
+    // Phase 1: Active Neon thinking headline
+    const phase1 = await extractLastModel();
+    assert.ok(phase1, "Model turn must be extracted during Neon thinking-overlay");
+    assert.equal(phase1.thinking.isThinking, true, "Active <thinking-overlay> must set isThinking=true");
+    assert.equal(
+      phase1.thinking.title,
+      "Evaluating hardware inference performance for large language models",
+      "Must extract live <thinking-overlay> headline into thinking.title"
+    );
+    assert.equal(phase1.markdown, "", "<thinking-overlay> headline must NEVER leak into markdown");
+
+    // Phase 2: Live web-search status transition inside <thinking-overlay>
+    await page.evaluate(() => {
+      document.getElementById("overlay-status").textContent = "正在搜索网络";
+    });
+    const phase2 = await extractLastModel();
+    assert.equal(phase2.thinking.isThinking, true);
+    assert.equal(phase2.thinking.title, "正在搜索网络");
+    assert.equal(phase2.markdown, "");
+
+    // Phase 3: Empty placeholder <thinking-overlay><!----></thinking-overlay> must NOT trigger false positive
+    await page.evaluate(() => {
+      const ov = document.getElementById("neon-overlay");
+      ov.innerHTML = "<!---->";
+    });
+    const phase3 = await extractLastModel();
+    assert.equal(phase3.thinking.isThinking, false, "Empty <thinking-overlay> placeholder must not set isThinking=true");
+    assert.equal(phase3.thinking.title, "");
+
+    // Phase 4: Overlay removed and final <message-content> arrives
+    await page.evaluate(() => {
+      const rc = document.querySelector("#neon-turn .response-content");
+      rc.innerHTML = '<message-content class="markdown"><p>RTX 3070 Laptop 约 25-35 tok/s，L4 约 40-55 tok/s。</p></message-content>';
+    });
+    const phase4 = await extractLastModel();
+    assert.equal(phase4.thinking.isThinking, false);
+    assert.equal(phase4.thinking.title, "");
+    assert.ok(phase4.markdown.includes("RTX 3070 Laptop"), "Final markdown must extract cleanly after overlay disappears");
+  });
+
   it("does NOT falsely set waitingForUser when a Complete turn only contains nonBlocking <remy-scheduled-task-chip> and <follow-up>", () => {
     const turn = normalizeExtractedTurn(
       {

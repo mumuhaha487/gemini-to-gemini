@@ -2671,7 +2671,18 @@ async function readStudioTurnSnapshot(page, { beforeModelCount = 0 } = {}) {
         document.querySelectorAll(
           'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
         )
-      ).find((b) => !b.disabled && isVis(b));
+      ).find((b) => {
+        if (!b || b.disabled || !isVis(b)) return false;
+        if (
+          b.closest(
+            "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+          )
+        ) {
+          return false;
+        }
+        const aria = String(b.getAttribute("aria-label") || "").trim();
+        return aria.length <= 64 && !/^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria);
+      });
 
       const activeSpinners = targetEl
         ? Array.from(
@@ -2755,24 +2766,65 @@ async function clickStudioStopIfVisible(page, runtime = null) {
   if (!page || typeof page.evaluate !== "function") return;
   const stopSelector =
     'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button';
-  const nativeX11Display = String(runtime?.nativeX11Display || "").trim();
-  if (nativeX11Display && typeof x11ClickElementOnPage === "function") {
-    const clicked = await x11ClickElementOnPage(page, stopSelector, {
-      display: nativeX11Display,
-      withLock: typeof runtime?.withX11InputLock === "function" ? (fn, opts) => runtime.withX11InputLock(fn, opts) : null,
-    }).catch(() => ({ ok: false }));
-    if (clicked?.ok) return;
-  }
-  await page
+  const tagged = await page
     .evaluate((sel) => {
       const btn = Array.from(document.querySelectorAll(sel)).find((b) => {
-        if (b.disabled) return false;
+        if (!b || b.disabled) return false;
+        if (
+          b.closest(
+            "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+          )
+        ) {
+          return false;
+        }
+        const st = window.getComputedStyle(b);
+        if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
         const r = b.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
+        if (r.width <= 0 || r.height <= 0) return false;
+        const testId = String(b.getAttribute("data-test-id") || "").toLowerCase();
+        const cls = String(b.className || "").toLowerCase();
+        if (testId === "stop-button" || cls.includes("stop-button") || cls.includes("stop-task-button")) {
+          return true;
+        }
+        const aria = String(b.getAttribute("aria-label") || "").trim();
+        return aria.length <= 64 && !/^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria);
       });
-      if (btn) btn.click();
+      if (!btn) return false;
+      btn.setAttribute("data-gem-studio-stop-target", "1");
+      return true;
     }, stopSelector)
-    .catch(() => {});
+    .catch(() => false);
+  if (!tagged) return;
+
+  try {
+    const nativeX11Display = String(runtime?.nativeX11Display || "").trim();
+    if (nativeX11Display && typeof x11ClickElementOnPage === "function") {
+      const lockFn =
+        runtime?.pool?.withX11InputLock?.bind(runtime.pool) ||
+        (typeof runtime?.withX11InputLock === "function" ? (fn, opts) => runtime.withX11InputLock(fn, opts) : null);
+      const clicked = await x11ClickElementOnPage(page, {
+        display: nativeX11Display,
+        selector: '[data-gem-studio-stop-target="1"]',
+        withLock: lockFn,
+        verifyDelivery: true,
+      }).catch(() => false);
+      if (clicked) return;
+    }
+    await page
+      .evaluate(() => {
+        const btn = document.querySelector('[data-gem-studio-stop-target="1"]');
+        if (btn && !btn.disabled) btn.click();
+      })
+      .catch(() => {});
+  } finally {
+    await page
+      .evaluate(() => {
+        document.querySelectorAll('[data-gem-studio-stop-target="1"]').forEach((el) => {
+          el.removeAttribute("data-gem-studio-stop-target");
+        });
+      })
+      .catch(() => {});
+  }
 }
 
 export async function generateStudioImage(runtime, params = {}, emit = null, deps = {}) {

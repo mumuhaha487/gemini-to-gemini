@@ -1799,6 +1799,13 @@ export function createApiClient({
     requestJson("/api/auth/login", { method: "POST", body: { username, password }, context: "auth_login" });
   const logout = () => requestJson("/api/auth/logout", { method: "POST" });
   const getMe = () => requestJson("/api/auth/me");
+  const getUserPreferences = () => requestJson("/api/auth/preferences");
+  const updateUserPreferences = (patch = {}) =>
+    requestJson("/api/auth/preferences", {
+      method: "PUT",
+      body: patch && typeof patch === "object" ? patch : {},
+      context: "mutation",
+    });
   const getGeminiStatus = () => requestJson("/api/gemini/status");
   const getModels = () => requestJson("/api/gemini/models");
 
@@ -2473,6 +2480,8 @@ export function createApiClient({
     login,
     logout,
     getMe,
+    getUserPreferences,
+    updateUserPreferences,
     getGeminiStatus,
     getModels,
     listConversations,

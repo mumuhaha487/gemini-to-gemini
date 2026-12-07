@@ -559,12 +559,14 @@ ${priorityStrategySection}
 - \`open_app\`: \`{"target": "程序路径、文件绝对路径或网址"}\` — 在用户桌面打开指定目标
 
 ### 四、硬性执行与安全规范
-1. **严禁编造结果**：未收到真实返回前，绝不猜测或假装命令已执行成功。
-2. **双端权限与工作目录约束**：服务端与本机 EXE 双端强校验权限档位与工作目录沙箱（\`read_only\` 拒绝命令与写入；\`workspace_standard\` 拦截 \`../\` 越权；\`full_unrestricted\` 开放全盘）。
-3. **持续使用协议**：本会话后续各轮中涉及本机文件修改、编译、运行、看图或核验时，请继续通过上述三级通道实操落盘。
-4. **Windows 路径规范**：JSON 中的 Windows 路径请优先使用双反斜杠（如 \`D:\\\\work\\\\demo.txt\`）或正斜杠（如 \`D:/work/demo.txt\`）。
-5. **单步推进（仅通道 3）**：使用 \`<local_bridge_call>\` 时每次回复最多输出一个调用块，拿到真实返回后再决定下一步。
-6. **失败熔断**：同一动作连续失败 2 次立即停止重试，向用户说明具体报错并等待进一步指示。
+1. **默认在本机授权工作目录实操落盘**：本会话已连接到用户的本地 Windows 目录（\`${workspaceDir || "授权工作目录"}\`）。后续所有轮次中的项目创建、脚本编写、素材生成、命令执行、渲染合成与最终成品输出，**必须在本机授权工作目录内通过上述本地桥接通道实际执行并落盘保存**（切勿仅在云端沙箱完成而不写入用户本机目录；如在云端辅助产出素材，也必须通过 \`POST /api/bridge/v1/upload\` 或 \`fs_write\` 写入本机工作目录并核验落盘文件）。
+2. **严禁编造结果**：未收到真实返回前，绝不猜测或假装命令已执行成功。
+3. **双端权限与工作目录约束**：服务端与本机 EXE 双端强校验权限档位与工作目录沙箱（\`read_only\` 拒绝命令与写入；\`workspace_standard\` 拦截 \`../\` 越权；\`full_unrestricted\` 开放全盘）。
+4. **持续使用协议**：本会话后续各轮中涉及本机文件修改、编译、运行、渲染、看图或核验时，请持续通过上述三级通道在本机实操落盘。
+5. **长耗时任务防公网超时与管道继承阻塞**：通过公网 HTTP（\`/api/bridge/v1/exec\`）执行视频渲染/编码/音频合成/大编译等预计超过 35 秒的命令时，切勿同步阻塞等待（否则 \`timeout_sec\` 会强制杀进程或公网网关 60 秒断连）；**切勿使用 \`Start-Process -RedirectStandardOutput ... -NoNewWindow\`**（Windows 上该参数会强制继承 PowerShell 的 stdout/stderr 管道句柄导致 \`shell_exec\` 挂起直到子进程退出）。请使用不继承管道的后台拉起方式：\`Start-Process cmd.exe -ArgumentList '/c python script.py > run.log 2> run.err' -WorkingDirectory '...' -WindowStyle Hidden -PassThru\`（或 \`(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c python script.py > run.log 2> run.err'; CurrentDirectory = '...' }).ProcessId\`），再用短命令轮询进程状态与日志尾行直至完成。大脚本写本机请优先用 \`fs_write\`。
+6. **Windows 路径规范**：JSON 中的 Windows 路径请优先使用双反斜杠（如 \`D:\\\\work\\\\demo.txt\`）或正斜杠（如 \`D:/work/demo.txt\`）。
+7. **单步推进（仅通道 3）**：使用 \`<local_bridge_call>\` 时每次回复最多输出一个调用块，拿到真实返回后再决定下一步。
+8. **失败熔断**：同一动作连续失败 2 次立即停止重试，向用户说明具体报错并等待进一步指示。
 
 ### 五、立即握手
 收到本消息后，请按当前环境支持的最高优先级通道立刻验证连接（HTTP \`ping\` / 打开 \`/bridge-console\` / 输出 \`ping\` 调用块）；拿到真实返回后，用简短中文回复“已连接到本机 ${deviceName}”并汇报当前权限档位（\`${permissionMode}\`）与工作目录。`;
@@ -670,7 +672,7 @@ export async function executeBridgeInterceptCycle({
   migrationManager = null,
   continueWithPromptFn = null,
   emit = null,
-  maxSteps = 30,
+  maxSteps = 60,
   signal = null,
 } = {}) {
   if (!bridgeStore || !bridgeGateway) {
@@ -681,7 +683,7 @@ export async function executeBridgeInterceptCycle({
   let currentText = String(assistantText ?? "");
   let currentRole = String(role || "assistant");
   let circuitTripped = false;
-  const safeMax = Math.max(1, Math.min(40, Number(maxSteps) || 30));
+  const safeMax = Math.max(1, Math.min(100, Number(maxSteps) || 60));
 
   for (let step = 0; step < safeMax; step += 1) {
     if (signal?.aborted) break;

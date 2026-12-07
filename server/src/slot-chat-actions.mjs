@@ -33,6 +33,13 @@ import {
   extractLocalBridgeCallFromAssistantText,
   renderLocalBridgeResultMessage,
 } from "./bridge-protocol.mjs";
+import {
+  normalizeAutoApprovalConfig,
+  isAutoApprovalEnabled,
+  pickAutoApprovalAction,
+  formatAutoApprovalStatusMessage,
+  buildAutoApprovalAuditRecord,
+} from "./auto-approval.mjs";
 
 /**
  * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
@@ -84,6 +91,9 @@ export const CHAT_SSE_EVENTS = Object.freeze([
   "media",
   "canvas",
   "research_plan",
+  "action_confirmation",
+  "interactive_cards",
+  "auto_approved",
   "done",
   "error",
 ]);
@@ -563,12 +573,30 @@ function createTripletEmitter(rawEmit, { userId = "", cid = "", requestId = "" }
   };
 }
 
+function resolveQueueOuterTimeoutMs(innerTimeoutMs, { allowExtendedTimeout = false } = {}) {
+  const base = Number(innerTimeoutMs);
+  if (!Number.isFinite(base) || base <= 0) return innerTimeoutMs;
+  if (base >= DEFAULT_TASK_TIMEOUT_MS || (allowExtendedTimeout && base >= 60_000)) {
+    return Math.max(base, MAX_ACTIVE_TASK_EXTENDED_TIMEOUT_MS) + 30_000;
+  }
+  return base;
+}
+
 async function runInRuntimeQueue(runtime, taskFn, queueOpts = {}) {
+  const effectiveQueueOpts =
+    queueOpts && typeof queueOpts === "object" && queueOpts.timeoutMs !== undefined
+      ? {
+          ...queueOpts,
+          timeoutMs: resolveQueueOuterTimeoutMs(queueOpts.timeoutMs, {
+            allowExtendedTimeout: Boolean(queueOpts.allowExtendedTimeout),
+          }),
+        }
+      : queueOpts;
   if (typeof runtime?.runConcurrentPageTask === "function") {
-    return runtime.runConcurrentPageTask((scopedRuntime) => taskFn(scopedRuntime), queueOpts);
+    return runtime.runConcurrentPageTask((scopedRuntime) => taskFn(scopedRuntime), effectiveQueueOpts);
   }
   if (typeof runtime.enqueue === "function") {
-    return runtime.enqueue(() => taskFn(runtime), queueOpts);
+    return runtime.enqueue(() => taskFn(runtime), effectiveQueueOpts);
   }
   return taskFn(runtime);
 }
@@ -673,13 +701,28 @@ async function navigatePageIfNeeded(
       // Even when URL is still /app, an interrupted or unfinished previous chat leaves active turns or a Stop button on screen.
       const hasStaleChatDom = await awaitWithAbort(
         page
-          .evaluate(() =>
-            Boolean(
-              document.querySelector(
-                'user-query, model-response, response-container, button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
+          .evaluate(() => {
+            if (document.querySelector("user-query, model-response, response-container")) return true;
+            return Array.from(
+              document.querySelectorAll(
+                'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
               )
-            )
-          )
+            ).some((b) => {
+              if (!b || b.disabled) return false;
+              if (
+                b.closest(
+                  "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+                )
+              ) {
+                return false;
+              }
+              const r = b.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) return false;
+              const aria = String(b.getAttribute("aria-label") || "").trim();
+              if (aria.length > 64 || /^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria)) return false;
+              return true;
+            });
+          })
           .catch(() => false),
         signal
       );
@@ -712,8 +755,19 @@ async function navigatePageIfNeeded(
             };
             // Never SPA-click over an actively running upstream generation; let full goto cleanly detach it
             const activeStop = Array.from(
-              document.querySelectorAll('button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]')
-            ).find((b) => !b.disabled && isVis(b));
+              document.querySelectorAll('button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button')
+            ).find((b) => {
+              if (!b || b.disabled || !isVis(b)) return false;
+              if (
+                b.closest(
+                  "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+                )
+              ) {
+                return false;
+              }
+              const aria = String(b.getAttribute("aria-label") || "").trim();
+              return aria.length <= 64 && !/^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria);
+            });
             if (activeStop) return false;
 
             // Always select the inner clickable <a>/<button> BEFORE any outer <gem-nav-list-item> wrapper!
@@ -1082,7 +1136,23 @@ async function clickUpstreamStopButton(page, timeoutMs = 1500, runtime = null) {
           ".send-button-container button.stop",
           "input-area-v2 button.stop",
         ].join(", ");
-        let target = Array.from(document.querySelectorAll(directSelector)).find((b) => !b.disabled && isVis(b));
+        let target = Array.from(document.querySelectorAll(directSelector)).find((b) => {
+          if (!b || b.disabled || !isVis(b)) return false;
+          if (
+            b.closest(
+              "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+            )
+          ) {
+            return false;
+          }
+          const testId = String(b.getAttribute("data-test-id") || "").toLowerCase();
+          const cls = String(b.className || "").toLowerCase();
+          if (testId === "stop-button" || cls.includes("stop-button") || cls.includes("stop-task-button")) {
+            return true;
+          }
+          const aria = String(b.getAttribute("aria-label") || "").trim();
+          return aria.length <= 64 && !/^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria);
+        });
         if (!target) {
           // Icon-only stop button fallback (mat-icon fonticon="stop" / "stop_circle") inside composer or remy controls
           const areaBtns = Array.from(
@@ -1114,10 +1184,15 @@ async function clickUpstreamStopButton(page, timeoutMs = 1500, runtime = null) {
           .evaluate(() => Boolean(document.querySelector('[data-gem-stop-target="1"]')))
           .catch(() => false);
         if (stillThere) {
+          const lockFn =
+            runtime.pool?.withX11InputLock?.bind(runtime.pool) ||
+            runtime.withX11InputLock?.bind(runtime) ||
+            null;
           await x11ClickElementOnPage(page, {
             display: runtime.nativeX11Display,
             selector: '[data-gem-stop-target="1"]',
-            withLock: runtime.pool?.withX11InputLock?.bind(runtime.pool) || null,
+            withLock: lockFn,
+            verifyDelivery: true,
           }).catch(() => {});
         }
       }
@@ -1187,6 +1262,9 @@ function buildPartialTurnFromTracker(tracker, { turnIndex = 0, latestTurn = null
     interactiveCards: Array.isArray(base.interactiveCards) ? base.interactiveCards : [],
     waitingForUser: base.waitingForUser || null,
     goalStatus: base.goalStatus || null,
+    ...(Array.isArray(base.autoApprovals) && base.autoApprovals.length > 0
+      ? { autoApprovals: base.autoApprovals }
+      : {}),
     turnActions: base.turnActions || {
       canEdit: false,
       canRedo: true,
@@ -1228,6 +1306,7 @@ function fingerprintRawTurn(rawTurn) {
   const th = String(rawTurn.thinking?.text ?? "");
   const thTitle = String(rawTurn.thinking?.title ?? "");
   const thSteps = Array.isArray(rawTurn.thinking?.steps) ? rawTurn.thinking.steps.length : 0;
+  const thActive = rawTurn.thinking?.isThinking ? 1 : 0;
   const dAct = rawTurn.drafts?.activeIndex ?? 0;
   const dTot = rawTurn.drafts?.totalCount ?? 1;
   const rp = rawTurn.deepResearchPlan
@@ -1249,13 +1328,467 @@ function fingerprintRawTurn(rawTurn) {
   const cv = Array.isArray(rawTurn.canvases)
     ? rawTurn.canvases.map((c) => `${c.title || ""}:${String(c.content || "").length}`).join(",")
     : "";
-  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}|${dAct}/${dTot}|${rp}|${ac}|ic=${ic}|${wu}|m=${med}|c=${cv}`;
+  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}:${thActive}|${dAct}/${dTot}|${rp}|${ac}|ic=${ic}|${wu}|m=${med}|c=${cv}`;
+}
+
+const MAX_ACTIVE_TASK_EXTENDED_TIMEOUT_MS = 60 * 60_000;
+const AUTO_APPROVAL_MAX_PER_STREAM = 150;
+const AUTO_APPROVAL_MAX_SAME_CARD_RETRIES = 3;
+const AUTO_APPROVAL_COOLDOWN_MS = 3600;
+const AUTO_APPROVAL_MOUNT_GRACE_MS = 2500;
+const AUTO_APPROVAL_POST_CLICK_RESUME_GRACE_MS = 3500;
+
+export function createAutoApprovalLoopState() {
+  return {
+    totalCount: 0,
+    sigAttempts: new Map(),
+    mountGraceBySig: new Map(),
+    records: [],
+  };
+}
+
+function buildContentProgressSig(rawTurn) {
+  if (!rawTurn || typeof rawTurn !== "object") return "";
+  const md = String(rawTurn.markdown || "").trim();
+  const th = String(rawTurn.thinking?.text || "").trim();
+  const thTitle = String(rawTurn.thinking?.title || "").trim();
+  const thSteps = Array.isArray(rawTurn.thinking?.steps) ? rawTurn.thinking.steps.length : 0;
+  const med = Array.isArray(rawTurn.media) ? rawTurn.media.length : 0;
+  const gf = Array.isArray(rawTurn.generatedFiles) ? rawTurn.generatedFiles.length : 0;
+  const cv = Array.isArray(rawTurn.canvases) ? rawTurn.canvases.length : 0;
+  const rp = rawTurn.deepResearchPlan ? `${rawTurn.deepResearchPlan.status}:${rawTurn.deepResearchPlan.sourcesCount || 0}` : "";
+  const gs = rawTurn.goalStatus ? `${rawTurn.goalStatus.status || ""}:${rawTurn.goalStatus.label || ""}` : "";
+  return `${md.length}:${md.slice(-64)}|${th.length}:${thTitle}:${thSteps}|${med}|${gf}|${cv}|${rp}|${gs}`;
+}
+
+/**
+ * Inspects a raw model turn for pending Allow / Consent / Permission / Plan cards
+ * permitted by the user's AutoApprovalConfig and executes a real trusted upstream click
+ * (X11 -> Playwright locator -> DOM click) with strict loop-safety, mount-grace & cooldown guards.
+ */
+export async function tryAutoApprovePendingCardOnPage({
+  page,
+  runtime = null,
+  rawTurn = null,
+  turnIndex = -1,
+  autoApproval = null,
+  hasActiveLocalBridge = false,
+  state = null,
+  signal = null,
+  cooldownMs = AUTO_APPROVAL_COOLDOWN_MS,
+  mountGraceMs = AUTO_APPROVAL_MOUNT_GRACE_MS,
+  maxTotal = AUTO_APPROVAL_MAX_PER_STREAM,
+  maxSameCardRetries = AUTO_APPROVAL_MAX_SAME_CARD_RETRIES,
+  postClickSettleMs = 420,
+} = {}) {
+  if (!page || isPageClosed(page) || !rawTurn || signal?.aborted) {
+    return { acted: false };
+  }
+  const policy = autoApproval ? normalizeAutoApprovalConfig(autoApproval) : normalizeAutoApprovalConfig("off");
+  if (!isAutoApprovalEnabled(policy)) {
+    return { acted: false };
+  }
+
+  const picked = pickAutoApprovalAction(rawTurn, policy, { hasActiveLocalBridge });
+  const candidate = picked.candidate;
+  if (!candidate) {
+    return { acted: false, skippedCandidates: picked.skippedCandidates };
+  }
+
+  const trackerState = state || createAutoApprovalLoopState();
+  if (!trackerState.mountGraceBySig) {
+    trackerState.mountGraceBySig = new Map();
+  }
+  if (trackerState.totalCount >= maxTotal) {
+    return { acted: false, exhausted: true, reason: "max_total_reached", candidate };
+  }
+
+  const now = Date.now();
+  const prevAttempt = trackerState.sigAttempts.get(candidate.signature);
+  if (prevAttempt) {
+    if (now - prevAttempt.lastAt < cooldownMs) {
+      return { acted: false, cooldown: true, candidate };
+    }
+    if (prevAttempt.count >= maxSameCardRetries) {
+      return { acted: false, exhausted: true, reason: "max_card_retries_reached", candidate };
+    }
+  }
+
+  const clickTag = `gem-auto-allow-${crypto.randomBytes(6).toString("hex")}`;
+  const located = await page
+    .evaluate(
+      (opts) => {
+        const cleanTxt = (el) => {
+          if (!el) return "";
+          const clone = el.cloneNode(true);
+          clone
+            .querySelectorAll("mat-icon, gem-icon, .material-symbols-outlined, .google-symbols, svg, style")
+            .forEach((n) => n.remove());
+          return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+        };
+        const isVis = (el) => {
+          if (!el) return false;
+          try {
+            const st = window.getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          } catch {
+            return true;
+          }
+        };
+        const isEnabled = (b) =>
+          Boolean(b && !b.disabled && b.getAttribute("aria-disabled") !== "true" && !b.hasAttribute("disabled"));
+        const isExcluded = (el) =>
+          Boolean(
+            el.closest(
+              "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, code-block, pre, generated-file, generated-image, bard-sidenav, input-area-v2"
+            )
+          );
+        const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+        const NEG_BTN_RE =
+          /^(?:no\s*thanks?|not\s*now|cancel|deny|don'?t\s*allow|do\s*not\s*allow|decline|decline\s*all|skip|dismiss|reject|later|close|back|edit|modify|edit\s*plan|stop|abort|delete|remove|learn\s*more|review\s*risks|取消|不用了|拒绝|不允许|跳过|暂不|关闭|返回|修改|调整|停止|删除|了解详情|查看风险)$/i;
+        const NEG_PREFIX_RE = /^(?:don'?t\b|do\s+not\b|not\s+|no\s+|cancel\b|deny\b|decline\b|reject\b|不|拒绝|取消)/i;
+        const isNegativeBtn = (b) => {
+          const l = norm(cleanTxt(b));
+          const a = norm(b.getAttribute("aria-label"));
+          return (
+            NEG_BTN_RE.test(l) ||
+            NEG_PREFIX_RE.test(l) ||
+            (a && (NEG_BTN_RE.test(a) || NEG_PREFIX_RE.test(a)))
+          );
+        };
+
+        const allTurns = Array.from(
+          document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+        );
+        const searchOrder = [];
+        if (opts.turnIndex >= 0 && allTurns[opts.turnIndex]) {
+          searchOrder.push(opts.turnIndex);
+        }
+        for (let i = allTurns.length - 1; i >= 0; i -= 1) {
+          if (!searchOrder.includes(i)) searchOrder.push(i);
+        }
+
+        let targetBtn = null;
+
+        if (opts.targetType === "action_confirmation") {
+          const cardSel =
+            "remy-confirmation-card-v2, remy-confirmation-card, action-card remy-confirmation-card-v2, [data-test-id='action-confirmation-card']";
+          const HIGH_ALLOW_RE =
+            /^\s*(?:always\s*allow|allow\s*always|allow\s*for\s*this\s*(?:chat|conversation|session)|allow\s*all|confirm\s*all|approve\s*all|始终允许|总是允许|在此对话中允许|全部允许|确认全部)\s*$/i;
+          const STD_ALLOW_RE =
+            /^\s*(?:allow|allow\s*once|allow\s*this\s*time|allow\s*access|confirm|approve|continue|proceed|允许|本次允许|允许一次|允许访问|确认|同意|继续)\s*$/i;
+          const pickAllowBtn = (cardEl) => {
+            if (!cardEl) return null;
+            const allBtns = Array.from(cardEl.querySelectorAll(".button-group button, .button-row button, button")).filter(
+              (b) => isVis(b) && isEnabled(b) && !isNegativeBtn(b)
+            );
+            const preferred =
+              allBtns.find((b) => HIGH_ALLOW_RE.test(cleanTxt(b))) ||
+              allBtns.find((b) => STD_ALLOW_RE.test(cleanTxt(b)));
+            if (preferred) return preferred;
+            const primary = cardEl.querySelector(".primary-button button, button[data-action='allow']");
+            if (primary && isVis(primary) && isEnabled(primary) && !isNegativeBtn(primary)) {
+              return primary;
+            }
+            return null;
+          };
+          for (const idx of searchOrder) {
+            const turnEl = allTurns[idx];
+            if (!turnEl) continue;
+            const cards = Array.from(turnEl.querySelectorAll(cardSel)).reverse();
+            for (const c of cards) {
+              const b = pickAllowBtn(c);
+              if (b) {
+                targetBtn = b;
+                break;
+              }
+            }
+            if (targetBtn) break;
+          }
+        } else if (opts.targetType === "research_plan") {
+          const planSel =
+            "deep-research-plan, research-plan-card, agentic-plan-card, automation-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan";
+          const plans = Array.from(document.querySelectorAll(planSel)).filter(isVis).reverse();
+          for (const planEl of plans) {
+            const startBtn =
+              planEl.querySelector('button[data-action="start"]') ||
+              planEl.querySelector('button[data-test-id="research-start"]') ||
+              planEl.querySelector('button[data-test-id="confirm-button"]') ||
+              planEl.querySelector('button[aria-label*="Start research" i]') ||
+              planEl.querySelector('button[aria-label*="开始研究"]') ||
+              Array.from(planEl.querySelectorAll("button")).find(
+                (b) => !isNegativeBtn(b) && /start research|confirm plan|approve plan|开始研究|确认计划/i.test(cleanTxt(b))
+              );
+            if (startBtn && isVis(startBtn) && isEnabled(startBtn) && !isNegativeBtn(startBtn)) {
+              targetBtn = startBtn;
+              break;
+            }
+          }
+        } else {
+          // interactive_card (plugin / extension / MCP / webview / dialog / general confirmation)
+          const targetLbl = norm(opts.actionLabel);
+          const rawTargetTitle = norm(opts.cardTitle);
+          // Never treat extractor's synthesized fallback title "需要确认" as a required DOM substring!
+          const targetTitle = rawTargetTitle === "需要确认" ? "" : rawTargetTitle;
+          const targetSourceTag = norm(opts.sourceTag);
+
+          const collectPositiveBtns = (scope) => {
+            if (!scope) return [];
+            const raw = Array.from(scope.querySelectorAll('button, [role="button"], a[role="button"]')).filter((b) => {
+              if (!isVis(b) || !isEnabled(b) || isExcluded(b) || isNegativeBtn(b)) return false;
+              const l = cleanTxt(b);
+              return Boolean(l && l.length <= 80);
+            });
+            return raw.filter((b) => !raw.some((other) => other !== b && other.contains(b)));
+          };
+
+          const pickBest = (scope, { allowIndexFallback = true } = {}) => {
+            const btns = collectPositiveBtns(scope);
+            if (btns.length === 0) return null;
+            if (targetLbl) {
+              const exact = btns.find(
+                (b) => norm(cleanTxt(b)) === targetLbl || norm(b.getAttribute("aria-label")) === targetLbl
+              );
+              if (exact) return exact;
+              const safePartial = btns.find((b) => {
+                const l = norm(cleanTxt(b));
+                if (!l || isNegativeBtn(b)) return false;
+                return (
+                  l.startsWith(targetLbl + " ") ||
+                  targetLbl.startsWith(l + " ") ||
+                  (l.length >= 2 && targetLbl.length >= 2 && (l.includes(targetLbl) || targetLbl.includes(l)))
+                );
+              });
+              if (safePartial) return safePartial;
+            }
+            if (allowIndexFallback && opts.actionIndex >= 0) {
+              // Map against all visible enabled buttons in the card, verifying the target is NOT negative
+              const allScopeBtns = Array.from(scope.querySelectorAll('button, [role="button"], a[role="button"]')).filter(
+                (b) => isVis(b) && isEnabled(b) && !isExcluded(b) && Boolean(cleanTxt(b) && cleanTxt(b).length <= 80)
+              );
+              const dedupAll = allScopeBtns.filter((b) => !allScopeBtns.some((other) => other !== b && other.contains(b)));
+              const atIdx = dedupAll[opts.actionIndex];
+              if (atIdx && !isNegativeBtn(atIdx)) {
+                return atIdx;
+              }
+            }
+            return null;
+          };
+
+          // 1. Page-level consent dialogs first (prefer inner semantic dialog elements)
+          const rawDialogs = Array.from(
+            document.querySelectorAll(
+              'mat-dialog-container, [role="dialog"], [role="alertdialog"], remy-mandate-expired-dialog, tool-authorization-dialog, bard-mcp-tool-confirm-dialog, custom-mcp-app-consent-dialog, drive-share-confirmation-dialog'
+            )
+          ).filter((d) => isVis(d) && !d.closest("model-response"));
+          const dialogs = rawDialogs.filter((d) => !rawDialogs.some((other) => other !== d && d.contains(other)));
+          for (const dlg of dialogs) {
+            const txt = norm(dlg.textContent || "");
+            if (
+              /keyboard shortcuts|dark theme|help center|public link|share chat|send feedback|sign in to google|delete chat|rename chat|快捷键|深色主题|删除对话|重命名对话|分享链接/i.test(
+                txt
+              )
+            ) {
+              continue;
+            }
+            const tagMatches = Boolean(targetSourceTag && norm(dlg.tagName) === targetSourceTag);
+            if (targetTitle && !tagMatches && !txt.includes(targetTitle)) continue;
+            const b = pickBest(dlg, { allowIndexFallback: true });
+            if (b) {
+              targetBtn = b;
+              break;
+            }
+          }
+
+          // 2. Turn-level interactive cards (reverse order so latest pending card wins!)
+          if (!targetBtn) {
+            const customTagPart =
+              targetSourceTag && /^[a-z][a-z0-9-]*-[a-z0-9-]+$/.test(targetSourceTag)
+                ? `, ${targetSourceTag}`
+                : "";
+            const cardSel =
+              "action-card, gmail-v2, remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-confirmation-card, remy-webview-authorization-card, remy-closed-mandate-card, remy-task-card, actuation-consent-card, mcp-consent-card, inline-consent-card, workspace-inline-consent-card, photos-consent-card, vega-confirmation-card, automation-plan-card, agentic-confirmation-widget, dialog-card, extension-opt-in, workspace-extension-opt-in, tool-consent-card, opt-in-card, consent-card, permission-card, gem-banner, [class*='opt-in'], [class*='permission'], [class*='consent'], [class*='action-card']" +
+              customTagPart;
+            for (const idx of searchOrder) {
+              const turnEl = allTurns[idx];
+              if (!turnEl) continue;
+              const cards = Array.from(turnEl.querySelectorAll(cardSel)).filter(isVis).reverse();
+              for (const card of cards) {
+                const tagMatches = Boolean(targetSourceTag && norm(card.tagName) === targetSourceTag);
+                if (
+                  targetTitle &&
+                  !tagMatches &&
+                  !norm(card.textContent || "").includes(targetTitle) &&
+                  card.tagName.toLowerCase() !== "gmail-v2"
+                ) {
+                  continue;
+                }
+                const b = pickBest(card, { allowIndexFallback: true });
+                if (b) {
+                  targetBtn = b;
+                  break;
+                }
+              }
+              if (targetBtn) break;
+              // Turn-level fallback ONLY allows exact positive label match (NEVER blind actionIndex across whole turn!)
+              if (targetLbl) {
+                const turnBtns = collectPositiveBtns(turnEl);
+                const exactTurnBtn = turnBtns.find(
+                  (b) => norm(cleanTxt(b)) === targetLbl || norm(b.getAttribute("aria-label")) === targetLbl
+                );
+                if (exactTurnBtn) {
+                  targetBtn = exactTurnBtn;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if (!targetBtn) {
+          return { ok: false };
+        }
+        targetBtn.setAttribute("data-gem-auto-allow-target", opts.clickTag);
+        targetBtn.scrollIntoView?.({ block: "center", behavior: "instant" });
+        return {
+          ok: true,
+          clickedLabel: cleanTxt(targetBtn) || opts.actionLabel || "Allow",
+        };
+      },
+      {
+        targetType: candidate.targetType,
+        sourceTag: candidate.sourceTag || "",
+        turnIndex: Number.isInteger(turnIndex) ? turnIndex : -1,
+        cardTitle: candidate.cardTitle || candidate.title || "",
+        actionLabel: candidate.actionLabel || "",
+        actionIndex: Number.isInteger(candidate.actionIndex) ? candidate.actionIndex : -1,
+        clickTag,
+      }
+    )
+    .catch(() => ({ ok: false }));
+
+  if (!located?.ok) {
+    const firstSeenAt = trackerState.mountGraceBySig.get(candidate.signature) ?? now;
+    if (!trackerState.mountGraceBySig.has(candidate.signature)) {
+      trackerState.mountGraceBySig.set(candidate.signature, firstSeenAt);
+    }
+    if (now - firstSeenAt < mountGraceMs) {
+      return { acted: false, mounting: true, candidate };
+    }
+    return { acted: false, candidate };
+  }
+
+  trackerState.mountGraceBySig.delete(candidate.signature);
+  const nextAttemptCount = (prevAttempt?.count || 0) + 1;
+  trackerState.sigAttempts.set(candidate.signature, {
+    count: nextAttemptCount,
+    lastAt: Date.now(),
+  });
+
+  let clicked = false;
+  try {
+    if (!signal?.aborted && runtime?.nativeX11Display) {
+      const lockFn =
+        runtime.pool?.withX11InputLock?.bind(runtime.pool) ||
+        runtime.withX11InputLock?.bind(runtime) ||
+        null;
+      clicked = await x11ClickElementOnPage(page, {
+        display: runtime.nativeX11Display,
+        selector: `[data-gem-auto-allow-target="${clickTag}"]`,
+        withLock: lockFn,
+        signal,
+        verifyDelivery: true,
+      }).catch(() => false);
+    }
+    if (!clicked && !signal?.aborted && typeof page.locator === "function") {
+      clicked = await page
+        .locator(`[data-gem-auto-allow-target="${clickTag}"]`)
+        .first()
+        .click({ timeout: 4000 })
+        .then(() => true)
+        .catch(() => false);
+    }
+    if (!clicked && !signal?.aborted) {
+      clicked = await page
+        .evaluate((tag) => {
+          const el = document.querySelector(`[data-gem-auto-allow-target="${tag}"]`);
+          if (!el) return false;
+          el.click();
+          return true;
+        }, clickTag)
+        .catch(() => false);
+    }
+  } finally {
+    await page
+      .evaluate((tag) => {
+        document.querySelectorAll(`[data-gem-auto-allow-target="${tag}"]`).forEach((el) => {
+          el.removeAttribute("data-gem-auto-allow-target");
+        });
+      }, clickTag)
+      .catch(() => {});
+  }
+
+  if (signal?.aborted && !clicked) {
+    return { acted: false, aborted: true, candidate };
+  }
+
+  if (!clicked) {
+    trackerState.sigAttempts.set(candidate.signature, {
+      count: nextAttemptCount,
+      lastAt: Date.now(),
+    });
+    return { acted: false, candidate };
+  }
+
+  trackerState.totalCount += 1;
+  const record = buildAutoApprovalAuditRecord(
+    {
+      ...candidate,
+      actionLabel: located.clickedLabel || candidate.actionLabel,
+    },
+    trackerState.totalCount
+  );
+  trackerState.records.push(record);
+
+  if (postClickSettleMs > 0 && !signal?.aborted) {
+    await new Promise((resolve) => {
+      let t = null;
+      const onAbort = () => {
+        if (t) clearTimeout(t);
+        resolve();
+      };
+      const onDone = () => {
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve();
+      };
+      t = setTimeout(onDone, postClickSettleMs);
+      t.unref?.();
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+
+  // Stamp post-click+settle timestamp so slow X11 clicks + SOCKS5 RPC ACKs get the FULL cooldownMs window without double-clicking!
+  trackerState.sigAttempts.set(candidate.signature, {
+    count: nextAttemptCount,
+    lastAt: Date.now(),
+  });
+
+  return {
+    acted: true,
+    candidate,
+    record,
+    records: [...trackerState.records],
+  };
 }
 
 /**
  * Shared MutationObserver + 80ms fallback streaming loop backed by M02 TurnDeltaTracker.
  */
-async function runPageStreamingLoop({
+export async function runPageStreamingLoop({
   runtime,
   page,
   tripletEmitter,
@@ -1271,10 +1804,32 @@ async function runPageStreamingLoop({
   expectChange = false,
   stableTicksRequired = 2,
   onSnapshot = null,
+  autoApproval = null,
+  hasActiveLocalBridge = false,
 }) {
   const loopStartedAt = Date.now();
-  const deadline = loopStartedAt + Math.max(500, Number(timeoutMs) || DEFAULT_CHAT_TIMEOUT_MS);
+  const baseTimeoutMs = Math.max(500, Number(timeoutMs) || DEFAULT_CHAT_TIMEOUT_MS);
   const safePollMs = Math.max(15, Number(pollIntervalMs) || MUTATION_FALLBACK_POLL_MS);
+  const autoApprovalPolicy = autoApproval
+    ? normalizeAutoApprovalConfig(autoApproval)
+    : normalizeAutoApprovalConfig("off");
+  const autoApprovalActive = isAutoApprovalEnabled(autoApprovalPolicy);
+  const allowActivityDeadlineExtension =
+    baseTimeoutMs >= DEFAULT_TASK_TIMEOUT_MS ||
+    (baseTimeoutMs >= 60_000 && (Boolean(hasActiveLocalBridge) || autoApprovalActive));
+  const maxExtendedDeadline = loopStartedAt + Math.max(baseTimeoutMs, MAX_ACTIVE_TASK_EXTENDED_TIMEOUT_MS);
+  let deadline = loopStartedAt + baseTimeoutMs;
+  const autoApprovalState = createAutoApprovalLoopState();
+  let lastAutoApprovedAt = 0;
+  let postAutoApprovePreContentSig = "";
+
+  const bumpDeadlineOnProgress = () => {
+    if (!allowActivityDeadlineExtension) return;
+    const candidateDeadline = Date.now() + Math.min(baseTimeoutMs, 600_000);
+    if (candidateDeadline > deadline) {
+      deadline = Math.min(maxExtendedDeadline, candidateDeadline);
+    }
+  };
 
   let hasObservedActivity = !expectChange;
   let hasObservedOutput = false;
@@ -1339,6 +1894,7 @@ async function runPageStreamingLoop({
         String(snap.rawTurn.markdown || "").trim() ||
           String(snap.rawTurn.thinking?.text || "").trim() ||
           String(snap.rawTurn.thinking?.title || "").trim() ||
+          Boolean(snap.rawTurn.thinking?.isThinking) ||
           (Array.isArray(snap.rawTurn.thinking?.steps) && snap.rawTurn.thinking.steps.length > 0) ||
           (Array.isArray(snap.rawTurn.media) && snap.rawTurn.media.length > 0) ||
           (Array.isArray(snap.rawTurn.generatedFiles) && snap.rawTurn.generatedFiles.length > 0) ||
@@ -1371,7 +1927,17 @@ async function runPageStreamingLoop({
           activeRecord.turnIndex = lastTurnIndex;
         }
 
+        const hasPendingForAutoCheck =
+          autoApprovalActive &&
+          Boolean(
+            snap.awaitingConfirmation ||
+              snap.rawTurn.actionConfirmation?.status === "pending" ||
+              snap.rawTurn.deepResearchPlan?.status === "pending_approval" ||
+              (Array.isArray(snap.rawTurn.interactiveCards) &&
+                snap.rawTurn.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking))
+          );
         const canSkipNormalize =
+          !hasPendingForAutoCheck &&
           snap.isGenerating &&
           lastNormalizedFp !== null &&
           fp === lastNormalizedFp &&
@@ -1392,29 +1958,44 @@ async function runPageStreamingLoop({
           lastNormalizedWasGenerating = Boolean(snap.isGenerating);
         }
 
+        let tickHasChanges = false;
         if (normalized) {
+          if (autoApprovalState.records.length > 0) {
+            normalized.autoApprovals = [...autoApprovalState.records];
+          }
           const prevConfirmSig = activeRecord.latestTurn?.actionConfirmation
             ? JSON.stringify(activeRecord.latestTurn.actionConfirmation)
             : "";
           activeRecord.latestTurn = normalized;
           const diff = tracker.push(normalized);
+          tickHasChanges = Boolean(diff.hasChanges);
+          let emittedThinking = false;
           if (diff.hasChanges) {
+            bumpDeadlineOnProgress();
             const events = tracker.toSseEvents(diff, tripletEmitter.getTriplet());
             for (const ev of events) {
               if (ev.event === "thinking" && normalized.thinking) {
+                emittedThinking = true;
                 ev.data = {
                   ...ev.data,
                   title: normalized.thinking.title || "",
                   steps: Array.isArray(normalized.thinking.steps) ? normalized.thinking.steps : [],
                 };
+                lastThinkingTitle = normalized.thinking.title || "";
+                lastStepsCount = Array.isArray(normalized.thinking.steps)
+                  ? normalized.thinking.steps.length
+                  : lastStepsCount;
               }
               tripletEmitter.emitEvent(ev.event, ev.data);
             }
             stableTicks = 0;
-          } else if (
-            (Array.isArray(normalized.thinking?.steps) && normalized.thinking.steps.length > lastStepsCount) ||
-            (normalized.thinking?.title && normalized.thinking.title !== lastThinkingTitle)
+          }
+          if (
+            !emittedThinking &&
+            ((Array.isArray(normalized.thinking?.steps) && normalized.thinking.steps.length > lastStepsCount) ||
+              (normalized.thinking?.title && normalized.thinking.title !== lastThinkingTitle))
           ) {
+            bumpDeadlineOnProgress();
             lastStepsCount = Array.isArray(normalized.thinking?.steps) ? normalized.thinking.steps.length : lastStepsCount;
             lastThinkingTitle = normalized.thinking?.title || lastThinkingTitle;
             tripletEmitter.emitEvent("thinking", {
@@ -1428,40 +2009,130 @@ async function runPageStreamingLoop({
             });
             stableTicks = 0;
           }
-          const nextConfirmSig = normalized.actionConfirmation
-            ? JSON.stringify(normalized.actionConfirmation)
-            : "";
-          if (nextConfirmSig && nextConfirmSig !== prevConfirmSig) {
-            tripletEmitter.emitEvent("action_confirmation", {
-              actionConfirmation: normalized.actionConfirmation,
-              turnIndex: lastTurnIndex,
-            });
-          }
-          const nextInteractiveSig = JSON.stringify({
-            cards: normalized.interactiveCards || [],
-            waiting: normalized.waitingForUser || null,
-            goalStatus: normalized.goalStatus || null,
-          });
-          const hasActiveInteractive = Boolean(
-            (Array.isArray(normalized.interactiveCards) && normalized.interactiveCards.length > 0) ||
-              normalized.waitingForUser?.active ||
-              normalized.goalStatus
+
+          // Auto-Approval Engine: intercept eligible Allow / Consent / Plugin / Command / Plan cards
+          // BEFORE settling or emitting a stuck waiting state so multi-step runs proceed 100% hands-free!
+          let autoApprovalHandledTick = false;
+          let autoApprovalCoolingDown = false;
+          const hasAnyPendingCard = Boolean(
+            snap.awaitingConfirmation ||
+              snap.rawTurn.actionConfirmation?.status === "pending" ||
+              snap.rawTurn.deepResearchPlan?.status === "pending_approval" ||
+              (Array.isArray(snap.rawTurn.interactiveCards) &&
+                snap.rawTurn.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking))
           );
-          if (
-            nextInteractiveSig !== activeRecord._lastInteractiveSig &&
-            (hasActiveInteractive || Boolean(activeRecord._emittedInteractive))
-          ) {
-            activeRecord._lastInteractiveSig = nextInteractiveSig;
-            activeRecord._emittedInteractive = hasActiveInteractive;
-            tripletEmitter.emitEvent("interactive_cards", {
-              interactiveCards: normalized.interactiveCards || [],
-              waitingForUser: normalized.waitingForUser || null,
-              goalStatus: normalized.goalStatus || null,
+          if (autoApprovalActive && hasAnyPendingCard && !controller.signal.aborted) {
+            const autoRes = await tryAutoApprovePendingCardOnPage({
+              page,
+              runtime,
+              rawTurn: snap.rawTurn,
               turnIndex: lastTurnIndex,
+              autoApproval: autoApprovalPolicy,
+              hasActiveLocalBridge,
+              state: autoApprovalState,
+              signal: controller.signal,
             });
+            if (autoRes?.acted && autoRes.record) {
+              autoApprovalHandledTick = true;
+              lastAutoApprovedAt = Date.now();
+              postAutoApprovePreContentSig = buildContentProgressSig(snap.rawTurn);
+              bumpDeadlineOnProgress();
+              stableTicks = 0;
+              lastNormalizedFp = null;
+              lastNormalizedWasGenerating = null;
+              if (activeRecord.latestTurn) {
+                activeRecord.latestTurn.autoApprovals = [...autoApprovalState.records];
+                if (
+                  autoRes.record.targetType === "action_confirmation" &&
+                  activeRecord.latestTurn.actionConfirmation
+                ) {
+                  activeRecord.latestTurn.actionConfirmation = {
+                    ...activeRecord.latestTurn.actionConfirmation,
+                    status: "allowed",
+                  };
+                }
+              }
+              tripletEmitter.emitEvent("auto_approved", {
+                ...autoRes.record,
+                totalCount: autoApprovalState.records.length,
+                autoApprovals: [...autoApprovalState.records],
+                turnIndex: lastTurnIndex,
+              });
+              tripletEmitter.emitEvent("status", {
+                stage: "auto_approved",
+                message: formatAutoApprovalStatusMessage(autoRes.record, autoApprovalState.records.length),
+                autoApproval: autoRes.record,
+              });
+            } else if (autoRes?.cooldown || autoRes?.mounting) {
+              autoApprovalCoolingDown = true;
+              stableTicks = 0;
+            }
+          } else if (autoApprovalActive && !hasAnyPendingCard) {
+            // Once all pending cards have genuinely disappeared, clear per-card stuck-retry counters
+            // so future distinct steps running the same command (e.g. polling progress) NEVER trip stuck-card protection!
+            autoApprovalState.sigAttempts.clear();
+            autoApprovalState.mountGraceBySig?.clear?.();
+          }
+
+          if (!autoApprovalHandledTick && !autoApprovalCoolingDown) {
+            const nextConfirmSig = normalized.actionConfirmation
+              ? JSON.stringify(normalized.actionConfirmation)
+              : "";
+            if (nextConfirmSig && nextConfirmSig !== prevConfirmSig) {
+              tripletEmitter.emitEvent("action_confirmation", {
+                actionConfirmation: normalized.actionConfirmation,
+                turnIndex: lastTurnIndex,
+              });
+            }
+            const nextInteractiveSig = JSON.stringify({
+              cards: normalized.interactiveCards || [],
+              waiting: normalized.waitingForUser || null,
+              goalStatus: normalized.goalStatus || null,
+            });
+            const hasActiveInteractive = Boolean(
+              (Array.isArray(normalized.interactiveCards) && normalized.interactiveCards.length > 0) ||
+                normalized.waitingForUser?.active ||
+                normalized.goalStatus
+            );
+            if (
+              nextInteractiveSig !== activeRecord._lastInteractiveSig &&
+              (hasActiveInteractive || Boolean(activeRecord._emittedInteractive))
+            ) {
+              activeRecord._lastInteractiveSig = nextInteractiveSig;
+              activeRecord._emittedInteractive = hasActiveInteractive;
+              tripletEmitter.emitEvent("interactive_cards", {
+                interactiveCards: normalized.interactiveCards || [],
+                waitingForUser: normalized.waitingForUser || null,
+                goalStatus: normalized.goalStatus || null,
+                turnIndex: lastTurnIndex,
+              });
+            }
           }
           if (typeof onSnapshot === "function") {
             await onSnapshot({ snap, normalized, diff });
+          }
+          if (autoApprovalHandledTick || autoApprovalCoolingDown) {
+            if (controller.signal.aborted) break;
+            await wakeup.wait(safePollMs, controller.signal);
+            continue;
+          }
+        }
+
+        // Post-auto-approval resume grace: after clicking Allow/Connect/Confirm, Gemini may take
+        // 500–2500ms before its backend starts streaming the next reply (especially in Chat mode).
+        // Do NOT settle prematurely until generation resumes, substantive content changes, or the grace window expires.
+        let waitingPostAutoApproveResume = false;
+        if (lastAutoApprovedAt > 0) {
+          const curContentSig = buildContentProgressSig(snap.rawTurn);
+          if (
+            snap.isGenerating ||
+            curContentSig !== postAutoApprovePreContentSig ||
+            Date.now() - lastAutoApprovedAt >= AUTO_APPROVAL_POST_CLICK_RESUME_GRACE_MS
+          ) {
+            lastAutoApprovedAt = 0;
+            postAutoApprovePreContentSig = "";
+          } else {
+            waitingPostAutoApproveResume = true;
           }
         }
 
@@ -1469,7 +2140,8 @@ async function runPageStreamingLoop({
         // (waiting banner or pending interactive confirmation card). Once that waiting state stabilizes
         // with no further DOM mutations, finish the stream cleanly so the composer leaves Stop state!
         const isSettledTick =
-          !snap.isGenerating || (Boolean(snap.awaitingConfirmation) && !diff.hasChanges && hasObservedOutput);
+          !waitingPostAutoApproveResume &&
+          (!snap.isGenerating || (Boolean(snap.awaitingConfirmation) && !tickHasChanges && hasObservedOutput));
         if (isSettledTick) {
           stableTicks += 1;
           const needed = snap.awaitingConfirmation
@@ -1527,6 +2199,9 @@ async function runPageStreamingLoop({
           resolveFrames: false,
         }).catch(() => null);
         if (partialNorm) {
+          if (autoApprovalState.records.length > 0) {
+            partialNorm.autoApprovals = [...autoApprovalState.records];
+          }
           activeRecord.latestTurn = partialNorm;
           tracker.push(partialNorm);
         }
@@ -1536,11 +2211,15 @@ async function runPageStreamingLoop({
       turnIndex: lastTurnIndex,
       latestTurn: activeRecord.latestTurn,
     });
+    if (autoApprovalState.records.length > 0 && (!Array.isArray(stoppedTurn.autoApprovals) || stoppedTurn.autoApprovals.length === 0)) {
+      stoppedTurn.autoApprovals = [...autoApprovalState.records];
+    }
     return {
       stopped: true,
       turn: stoppedTurn,
       turnIndex: lastTurnIndex,
       cid: tripletEmitter.getCid(),
+      autoApprovals: [...autoApprovalState.records],
       mutationWakeups: wakeup.getMutationCount(),
     };
   }
@@ -1603,6 +2282,9 @@ async function runPageStreamingLoop({
         resolveFrames: true,
       });
       if (norm) {
+        if (autoApprovalState.records.length > 0) {
+          norm.autoApprovals = [...autoApprovalState.records];
+        }
         finalTurn = norm;
         activeRecord.latestTurn = norm;
         const finalDiff = tracker.push(norm);
@@ -1650,6 +2332,7 @@ async function runPageStreamingLoop({
     stopped: false,
     turn: {
       ...resolvedTurn,
+      ...(autoApprovalState.records.length > 0 ? { autoApprovals: [...autoApprovalState.records] } : {}),
       thinking: {
         ...(resolvedTurn.thinking || { text: "", durationSec: null }),
         isThinking: false,
@@ -1658,6 +2341,7 @@ async function runPageStreamingLoop({
     turnIndex: lastTurnIndex,
     cid: tripletEmitter.getCid(),
     hasComputer: observedHasComputer,
+    autoApprovals: [...autoApprovalState.records],
     mutationWakeups: wakeup.getMutationCount(),
   };
 }
@@ -1751,7 +2435,7 @@ async function readModelTurnSnapshotFromPage(
       const responseContainers = Array.from(document.querySelectorAll("response-container")).filter(
         (rc) =>
           !rc.closest("model-response, [data-role='model']") &&
-          Boolean(rc.querySelector("spark-thinking-steps, model-thoughts, message-content, .markdown"))
+          Boolean(rc.querySelector("spark-thinking-steps, model-thoughts, thinking-overlay, message-content, .markdown"))
       );
       const effectiveModelNodes =
         modelNodes.length > opts.beforeModelCount
@@ -1811,14 +2495,43 @@ async function readModelTurnSnapshotFromPage(
         document.querySelectorAll(
           'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
         )
-      ).find((b) => !b.disabled && isVis(b));
+      ).find((b) => {
+        if (!b || b.disabled || !isVis(b)) return false;
+        if (
+          b.closest(
+            "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+          )
+        ) {
+          return false;
+        }
+        const testId = String(b.getAttribute("data-test-id") || "").toLowerCase();
+        const cls = String(b.className || "").toLowerCase();
+        if (testId === "stop-button" || cls.includes("stop-button") || cls.includes("stop-task-button")) {
+          return true;
+        }
+        const aria = String(b.getAttribute("aria-label") || "").trim();
+        return aria.length <= 64 && !/^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria);
+      });
 
       const activeSpinners = targetEl
         ? Array.from(
             targetEl.querySelectorAll(
-              'mat-progress-spinner, mat-spinner, [role="progressbar"], .loading-indicator, .response-streaming, [aria-busy="true"]'
+              'mat-progress-spinner, mat-spinner, [role="progressbar"], .loading-indicator, .response-streaming, [aria-busy="true"], thinking-overlay, thinking-dots-animation'
             )
-          ).filter((el) => !el.closest("generated-image, single-image") && isVis(el))
+          ).filter((el) => {
+            if (el.closest("generated-image, single-image") || !isVis(el)) return false;
+            const tag = (el.tagName || "").toLowerCase();
+            if (tag === "thinking-overlay") {
+              const hasDots = Boolean(
+                el.querySelector(
+                  "thinking-dots-animation, [lottie-animation], mat-spinner, mat-progress-spinner, [role='progressbar']"
+                )
+              );
+              const hasText = Boolean(String(el.textContent || "").trim());
+              return hasDots || hasText;
+            }
+            return true;
+          })
         : [];
 
       const targetBusy = Boolean(
@@ -2007,7 +2720,8 @@ async function readModelTurnSnapshotFromPage(
               taskBadgeInProgress ||
               thinkingStillActive ||
               taskModeAwaitingFinish ||
-              chatModeAwaitingBody
+              chatModeAwaitingBody ||
+              rawTurn?.deepResearchPlan?.status === "running"
           );
 
       return {
@@ -2532,10 +3246,25 @@ async function submitPromptOnPage(page, promptText) {
             const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             const deadline = Date.now() + maxWaitMs;
             while (Date.now() < deadline) {
-              const stop = document.querySelector(
-                'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]'
-              );
-              if (stop && stop.getBoundingClientRect().width > 0) return true;
+              const stop = Array.from(
+                document.querySelectorAll(
+                  'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], button.stop-button'
+                )
+              ).find((b) => {
+                if (!b || b.disabled) return false;
+                if (
+                  b.closest(
+                    "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+                  )
+                ) {
+                  return false;
+                }
+                const r = b.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const aria = String(b.getAttribute("aria-label") || "").trim();
+                return aria.length <= 64 && !/^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria);
+              });
+              if (stop) return true;
               if (String(location.pathname || "") !== before.pathname) return true;
               if (document.querySelectorAll("user-query, [data-role='user']").length > before.userCount) return true;
               if (document.querySelectorAll("model-response, [data-role='model']").length > before.modelCount) return true;
@@ -2816,6 +3545,8 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     agent = undefined,
     signMediaToken = undefined,
     wizTokens = null,
+    autoApproval = null,
+    hasActiveLocalBridge = false,
   } = params || {};
 
   // Hard guard: legacy inlineFiles base64 transport is completely abolished
@@ -3215,6 +3946,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               await submitPromptOnPage(page, promptText);
             }
 
+            const isSlowReasoningModel = /^(?:neon|carbon|pro|thinking|deep)/i.test(
+              String(effectivePageModel || model || "").trim()
+            );
             try {
               loopRes = await runPageStreamingLoop({
                 runtime: activeRt,
@@ -3226,9 +3960,11 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 wakeup,
                 pollIntervalMs: nativeX11Display ? Math.min(Number(pollIntervalMs) || 120, 120) : pollIntervalMs,
                 timeoutMs: effectiveTimeoutMs,
-                stallTimeoutMs: isRealGeminiChat ? (hasImageGenTool ? 65_000 : 28_000) : 0,
+                stallTimeoutMs: isRealGeminiChat ? (hasImageGenTool ? 65_000 : isSlowReasoningModel ? 45_000 : 28_000) : 0,
                 expectChange: false,
                 stableTicksRequired: mode === "task" ? 4 : 2,
+                autoApproval,
+                hasActiveLocalBridge: Boolean(hasActiveLocalBridge || /\[LOCAL_BRIDGE_INIT\]|\/api\/bridge\/|\/bridge-console/i.test(promptText)),
                 readSnapshot: () =>
                   readModelTurnSnapshotFromPage(page, {
                     targetMode: "latest",
@@ -3328,6 +4064,12 @@ export async function streamChatMessage(runtime, params = {}, emit) {
         cid: initialCid,
         requestId,
         timeoutMs: effectiveTimeoutMs,
+        allowExtendedTimeout: Boolean(
+          effectiveTimeoutMs >= DEFAULT_TASK_TIMEOUT_MS ||
+            hasActiveLocalBridge ||
+            /\[LOCAL_BRIDGE_INIT\]|\/api\/bridge\/|\/bridge-console/i.test(promptText) ||
+            isAutoApprovalEnabled(autoApproval)
+        ),
         requiresPageNavigation: !useRpcUploadPath,
         onQueuePosition: createQueuePositionHandler(tripletEmitter),
       }
@@ -3574,6 +4316,8 @@ export async function editUserTurn(
     timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
     pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
     heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+    autoApproval = null,
+    hasActiveLocalBridge = false,
   } = {},
   emit
 ) {
@@ -3749,6 +4493,8 @@ export async function editUserTurn(
             timeoutMs,
             previousFingerprint,
             expectChange: true,
+            autoApproval,
+            hasActiveLocalBridge,
             readSnapshot: () =>
               readModelTurnSnapshotFromPage(page, {
                 targetMode: "afterUserTurn",
@@ -3788,6 +4534,7 @@ export async function editUserTurn(
         cid: cleanCid,
         requestId,
         timeoutMs,
+        allowExtendedTimeout: Boolean(hasActiveLocalBridge || isAutoApprovalEnabled(autoApproval)),
         onQueuePosition: createQueuePositionHandler(tripletEmitter),
       }
     );
@@ -3857,6 +4604,8 @@ export async function regenerateTurn(
     timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
     pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
     heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+    autoApproval = null,
+    hasActiveLocalBridge = false,
   } = {},
   emit
 ) {
@@ -3985,6 +4734,8 @@ export async function regenerateTurn(
             timeoutMs,
             previousFingerprint,
             expectChange: true,
+            autoApproval,
+            hasActiveLocalBridge,
             readSnapshot: () =>
               readModelTurnSnapshotFromPage(page, {
                 targetMode: "byTurnIndex",
@@ -4025,6 +4776,7 @@ export async function regenerateTurn(
         cid: cleanCid,
         requestId,
         timeoutMs,
+        allowExtendedTimeout: Boolean(hasActiveLocalBridge || isAutoApprovalEnabled(autoApproval)),
         onQueuePosition: createQueuePositionHandler(tripletEmitter),
       }
     );
@@ -4245,6 +4997,8 @@ export async function modifyResponse(
     timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
     pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
     heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+    autoApproval = null,
+    hasActiveLocalBridge = false,
   } = {},
   emit
 ) {
@@ -4390,6 +5144,8 @@ export async function modifyResponse(
             timeoutMs,
             previousFingerprint,
             expectChange: true,
+            autoApproval,
+            hasActiveLocalBridge,
             readSnapshot: () =>
               readModelTurnSnapshotFromPage(page, {
                 targetMode: "byTurnIndex",
@@ -4427,6 +5183,7 @@ export async function modifyResponse(
         cid: cleanCid,
         requestId,
         timeoutMs,
+        allowExtendedTimeout: Boolean(hasActiveLocalBridge || isAutoApprovalEnabled(autoApproval)),
         onQueuePosition: createQueuePositionHandler(tripletEmitter),
       }
     );
@@ -5750,6 +6507,8 @@ export async function approveDeepResearch(
     timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
     pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
     heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+    autoApproval = null,
+    hasActiveLocalBridge = false,
   } = {},
   emit
 ) {
@@ -6068,6 +6827,8 @@ export async function approveDeepResearch(
             timeoutMs,
             previousFingerprint,
             expectChange: true,
+            autoApproval,
+            hasActiveLocalBridge,
             readSnapshot: () =>
               readModelTurnSnapshotFromPage(page, {
                 targetMode: "byTurnIndex",
@@ -6184,6 +6945,8 @@ export async function confirmTurnAction(
     timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
     pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
     heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+    autoApproval = null,
+    hasActiveLocalBridge = false,
   } = {},
   emit
 ) {
@@ -6257,17 +7020,30 @@ export async function confirmTurnAction(
 
               const pickDecisionBtn = (cardEl) => {
                 if (!cardEl) return null;
-                const btn =
-                  opts.decision === "allow"
-                    ? cardEl.querySelector(".primary-button button, button[data-action='allow']") ||
-                      Array.from(cardEl.querySelectorAll(".button-group button, .button-row button")).find((b) =>
-                        /^\s*(?:allow|允许)\s*$/i.test(String(b.textContent || ""))
-                      )
-                    : cardEl.querySelector(".secondary-button button, button[data-action='deny']") ||
-                      Array.from(cardEl.querySelectorAll(".button-group button, .button-row button")).find((b) =>
-                        /don't allow|deny|拒绝|不允许/i.test(String(b.textContent || ""))
-                      );
-                if (!btn || btn.disabled || btn.getAttribute("aria-disabled") === "true") return null;
+                const cleanBtn = (b) => String(b?.textContent || "").replace(/\s+/g, " ").trim();
+                const isBtnLive = (b) => Boolean(b && !b.disabled && b.getAttribute("aria-disabled") !== "true");
+                const NEG_RE = /don'?t allow|do not allow|deny|decline|cancel|拒绝|不允许|取消/i;
+                const HIGH_ALLOW_RE =
+                  /^(?:always\s*allow|allow\s*always|allow\s*for\s*this\s*(?:chat|conversation|session)|allow\s*all|始终允许|总是允许|在此对话中允许|全部允许)$/i;
+                const STD_ALLOW_RE =
+                  /^(?:allow|allow\s*once|allow\s*this\s*time|confirm|approve|允许|本次允许|允许一次|确认|同意)$/i;
+                const allBtns = Array.from(cardEl.querySelectorAll(".button-group button, .button-row button, button")).filter(
+                  isBtnLive
+                );
+                let btn = null;
+                if (opts.decision === "allow") {
+                  const nonNeg = allBtns.filter((b) => !NEG_RE.test(cleanBtn(b)));
+                  btn =
+                    nonNeg.find((b) => HIGH_ALLOW_RE.test(cleanBtn(b))) ||
+                    nonNeg.find((b) => STD_ALLOW_RE.test(cleanBtn(b))) ||
+                    (() => {
+                      const p = cardEl.querySelector(".primary-button button, button[data-action='allow']");
+                      return p && isBtnLive(p) && !NEG_RE.test(cleanBtn(p)) ? p : null;
+                    })();
+                } else {
+                  const s = cardEl.querySelector(".secondary-button button, button[data-action='deny']");
+                  btn = (s && isBtnLive(s) ? s : null) || allBtns.find((b) => NEG_RE.test(cleanBtn(b))) || null;
+                }
                 return btn;
               };
 
@@ -6276,9 +7052,10 @@ export async function confirmTurnAction(
               let resolvedTurnIdx = -1;
 
               if (opts.turnIndex >= 0 && allTurns[opts.turnIndex]) {
-                const candidate = allTurns[opts.turnIndex].querySelector(cardSelector);
-                if (candidate && pickDecisionBtn(candidate)) {
-                  targetCard = candidate;
+                const candidates = Array.from(allTurns[opts.turnIndex].querySelectorAll(cardSelector)).reverse();
+                const hit = candidates.find((c) => pickDecisionBtn(c));
+                if (hit) {
+                  targetCard = hit;
                   targetTurnEl = allTurns[opts.turnIndex];
                   resolvedTurnIdx = opts.turnIndex;
                 }
@@ -6286,9 +7063,10 @@ export async function confirmTurnAction(
 
               if (!targetCard) {
                 for (let i = allTurns.length - 1; i >= 0; i -= 1) {
-                  const candidate = allTurns[i].querySelector(cardSelector);
-                  if (candidate && pickDecisionBtn(candidate)) {
-                    targetCard = candidate;
+                  const candidates = Array.from(allTurns[i].querySelectorAll(cardSelector)).reverse();
+                  const hit = candidates.find((c) => pickDecisionBtn(c));
+                  if (hit) {
+                    targetCard = hit;
                     targetTurnEl = allTurns[i];
                     resolvedTurnIdx = i;
                     break;
@@ -6348,6 +7126,8 @@ export async function confirmTurnAction(
             timeoutMs,
             previousFingerprint,
             expectChange: true,
+            autoApproval: validDecision === "allow" ? autoApproval : null,
+            hasActiveLocalBridge,
             readSnapshot: async () => {
               const elapsedMs = Date.now() - loopStartMs;
               const latestSnap = await readModelTurnSnapshotFromPage(page, {
@@ -6491,6 +7271,8 @@ export async function triggerInteractiveCardAction(
     timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
     pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
     heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+    autoApproval = null,
+    hasActiveLocalBridge = false,
   } = {},
   emit
 ) {
@@ -6703,15 +7485,20 @@ export async function triggerInteractiveCardAction(
 
             const performClickSelector = async (selector) => {
               let ok = false;
-              if (activeRt.nativeX11Display) {
+              if (!controller.signal.aborted && activeRt.nativeX11Display) {
+                const lockFn =
+                  activeRt.pool?.withX11InputLock?.bind(activeRt.pool) ||
+                  activeRt.withX11InputLock?.bind(activeRt) ||
+                  null;
                 ok = await x11ClickElementOnPage(page, {
                   display: activeRt.nativeX11Display,
                   selector,
-                  withLock: activeRt.pool?.withX11InputLock?.bind(activeRt.pool) || null,
+                  withLock: lockFn,
                   signal: controller.signal,
+                  verifyDelivery: true,
                 }).catch(() => false);
               }
-              if (!ok && typeof page.locator === "function") {
+              if (!ok && !controller.signal.aborted && typeof page.locator === "function") {
                 ok = await page
                   .locator(selector)
                   .first()
@@ -6719,7 +7506,7 @@ export async function triggerInteractiveCardAction(
                   .then(() => true)
                   .catch(() => false);
               }
-              if (!ok) {
+              if (!ok && !controller.signal.aborted) {
                 ok = await page
                   .evaluate((sel) => {
                     const el = document.querySelector(sel);
@@ -7133,6 +7920,8 @@ export async function triggerInteractiveCardAction(
               timeoutMs,
               previousFingerprint,
               expectChange: true,
+              autoApproval,
+              hasActiveLocalBridge,
               readSnapshot: async () => {
                 const elapsedMs = Date.now() - loopStartMs;
                 const latestSnap = await readModelTurnSnapshotFromPage(page, {
@@ -7438,15 +8227,20 @@ export async function triggerInteractiveCardAction(
             // Click using genuine OS X11 pointer gesture in Native Chrome mode (ensures Workspace/Drive OAuth consent clicks are 100% trusted!)
             let clicked = false;
             try {
-              if (activeRt.nativeX11Display) {
+              if (!controller.signal.aborted && activeRt.nativeX11Display) {
+                const lockFn =
+                  activeRt.pool?.withX11InputLock?.bind(activeRt.pool) ||
+                  activeRt.withX11InputLock?.bind(activeRt) ||
+                  null;
                 clicked = await x11ClickElementOnPage(page, {
                   display: activeRt.nativeX11Display,
                   selector: `[data-gem-iact-target="${clickTag}"]`,
-                  withLock: activeRt.pool?.withX11InputLock?.bind(activeRt.pool) || null,
+                  withLock: lockFn,
                   signal: controller.signal,
+                  verifyDelivery: true,
                 }).catch(() => false);
               }
-              if (!clicked && typeof page.locator === "function") {
+              if (!clicked && !controller.signal.aborted && typeof page.locator === "function") {
                 clicked = await page
                   .locator(`[data-gem-iact-target="${clickTag}"]`)
                   .first()
@@ -7454,7 +8248,7 @@ export async function triggerInteractiveCardAction(
                   .then(() => true)
                   .catch(() => false);
               }
-              if (!clicked) {
+              if (!clicked && !controller.signal.aborted) {
                 clicked = await page
                   .evaluate((tag) => {
                     const el = document.querySelector(`[data-gem-iact-target="${tag}"]`);
@@ -7476,10 +8270,25 @@ export async function triggerInteractiveCardAction(
                         ({ prevUsers, prevModels, tag }) => {
                           if (document.querySelectorAll("user-query, [data-role='user']").length > prevUsers) return true;
                           if (document.querySelectorAll("model-response, [data-role='model']").length > prevModels) return true;
-                          const stop = document.querySelector(
-                            'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]'
-                          );
-                          if (stop && stop.getBoundingClientRect().width > 0) return true;
+                          const stop = Array.from(
+                            document.querySelectorAll(
+                              'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], button.stop-button'
+                            )
+                          ).find((b) => {
+                            if (!b || b.disabled) return false;
+                            if (
+                              b.closest(
+                                "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+                              )
+                            ) {
+                              return false;
+                            }
+                            const r = b.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return false;
+                            const aria = String(b.getAttribute("aria-label") || "").trim();
+                            return aria.length <= 64 && !/^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria);
+                          });
+                          if (stop) return true;
                           const el = document.querySelector(`[data-gem-iact-target="${tag}"]`);
                           if (!el || el.getBoundingClientRect().width < 1) return true;
                           return false;
@@ -7556,6 +8365,8 @@ export async function triggerInteractiveCardAction(
             timeoutMs,
             previousFingerprint,
             expectChange: !isFollowUpClick,
+            autoApproval: isDismissAction ? null : autoApproval,
+            hasActiveLocalBridge,
             readSnapshot: async () => {
               const elapsedMs = Date.now() - loopStartMs;
               const latestSnap = await readModelTurnSnapshotFromPage(page, {

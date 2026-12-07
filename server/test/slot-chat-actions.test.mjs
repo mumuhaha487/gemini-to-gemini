@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
 import { signMediaToken, verifyMediaToken } from "../src/relay-provider.mjs";
+import { TurnDeltaTracker } from "../src/stream-rpc-parser.mjs";
 import {
   SSE_HEARTBEAT_INTERVAL_MS,
   MUTATION_FALLBACK_POLL_MS,
@@ -31,6 +32,7 @@ import {
   validateCanvasExportFormat,
   validateResearchAction,
   startSseHeartbeat,
+  runPageStreamingLoop,
   streamChatMessage,
   stopGeneration,
   editUserTurn,
@@ -2201,4 +2203,149 @@ test("M04.11 enforces multi-slot concurrency isolation, login/task lock guards &
     await ctx1.close();
     await ctx2.close();
   }
+});
+
+test("runPageStreamingLoop streams live Neon <thinking-overlay> headlines past stallTimeoutMs without false UPSTREAM_STREAM_STALL", async () => {
+  const mkWakeup = () => ({
+    wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+    getMutationCount: () => 0,
+  });
+  const mkEmitter = () => {
+    const emitted = [];
+    let cid = "cid-neon-live";
+    return {
+      emitted,
+      getCid: () => cid,
+      setCid: (v) => {
+        cid = v;
+      },
+      getTriplet: () => ({ userId: "u-neon", cid, requestId: "req-neon" }),
+      emitEvent: (event, data) => emitted.push({ event, data }),
+    };
+  };
+  const fakePage = { isClosed: () => false };
+  const fakeRuntime = { slotId: "slot-neon", bindCidPage: () => {} };
+
+  // Case 1: Neon thinks for >220ms (> stallTimeoutMs=110ms) with live title transitions before emitting final answer
+  const startedAt = Date.now();
+  const emitter = mkEmitter();
+  const controller = new AbortController();
+  const activeRecord = { turnIndex: 1, latestTurn: null };
+  const res = await runPageStreamingLoop({
+    runtime: fakeRuntime,
+    page: fakePage,
+    tripletEmitter: emitter,
+    controller,
+    tracker: new TurnDeltaTracker(),
+    activeRecord,
+    wakeup: mkWakeup(),
+    pollIntervalMs: 20,
+    timeoutMs: 5000,
+    stallTimeoutMs: 110,
+    stableTicksRequired: 2,
+    readSnapshot: async () => {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 70) {
+        return {
+          found: true,
+          turnIndex: 1,
+          cid: "cid-neon-live",
+          isGenerating: true,
+          rawTurn: {
+            role: "model",
+            markdown: "",
+            thinking: { title: "Calculating GPU token speeds", text: "", steps: [], isThinking: true },
+          },
+        };
+      }
+      if (elapsed < 160) {
+        return {
+          found: true,
+          turnIndex: 1,
+          cid: "cid-neon-live",
+          isGenerating: true,
+          rawTurn: {
+            role: "model",
+            markdown: "",
+            thinking: { title: "正在搜索网络", text: "", steps: [], isThinking: true },
+          },
+        };
+      }
+      if (elapsed < 230) {
+        return {
+          found: true,
+          turnIndex: 1,
+          cid: "cid-neon-live",
+          isGenerating: true,
+          rawTurn: {
+            role: "model",
+            markdown: "",
+            thinking: { title: "Synthesizing current engineering specifications", text: "", steps: [], isThinking: true },
+          },
+        };
+      }
+      return {
+        found: true,
+        turnIndex: 1,
+        cid: "cid-neon-live",
+        isGenerating: false,
+        hasActionBar: true,
+        rawTurn: {
+          role: "model",
+          markdown: "RTX 3070 Laptop / T4 / L4 速率对比已完成。",
+          thinking: { title: "", text: "", steps: [], isThinking: false },
+        },
+      };
+    },
+  });
+
+  assert.equal(res.stopped, false);
+  assert.ok(res.turn.markdown.includes("RTX 3070 Laptop"));
+  assert.equal(res.turn.thinking.isThinking, false);
+  assert.equal(res.turn.thinking.title, "");
+
+  const thinkingEvents = emitter.emitted.filter((e) => e.event === "thinking");
+  const titles = thinkingEvents.map((e) => e.data.title);
+  assert.ok(titles.includes("Calculating GPU token speeds"), `Expected first Neon headline in ${JSON.stringify(titles)}`);
+  assert.ok(titles.includes("正在搜索网络"), `Expected web search headline in ${JSON.stringify(titles)}`);
+  assert.ok(
+    titles.includes("Synthesizing current engineering specifications"),
+    `Expected third Neon headline in ${JSON.stringify(titles)}`
+  );
+  assert.equal(
+    thinkingEvents[thinkingEvents.length - 1].data.isThinking,
+    false,
+    "Final thinking event when overlay clears must set isThinking=false"
+  );
+
+  // Case 2: Truly silent dead upstream (no thinking-overlay, no content) STILL fires UPSTREAM_STREAM_STALL
+  const deadEmitter = mkEmitter();
+  await assert.rejects(
+    () =>
+      runPageStreamingLoop({
+        runtime: fakeRuntime,
+        page: fakePage,
+        tripletEmitter: deadEmitter,
+        controller: new AbortController(),
+        tracker: new TurnDeltaTracker(),
+        activeRecord: { turnIndex: 1, latestTurn: null },
+        wakeup: mkWakeup(),
+        pollIntervalMs: 20,
+        timeoutMs: 5000,
+        stallTimeoutMs: 80,
+        stableTicksRequired: 2,
+        readSnapshot: async () => ({
+          found: true,
+          turnIndex: 1,
+          cid: "cid-neon-live",
+          isGenerating: true,
+          rawTurn: {
+            role: "model",
+            markdown: "",
+            thinking: { title: "", text: "", steps: [], isThinking: false },
+          },
+        }),
+      }),
+    (err) => err?.code === "UPSTREAM_STREAM_STALL"
+  );
 });

@@ -10,11 +10,11 @@ use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -96,6 +96,7 @@ pub struct BridgeWorkerState {
     pub last_error: String,
     pub executed_count: u64,
     pub cache: CallIdempotencyCache,
+    pub in_flight: HashSet<String>,
     pub logs: VecDeque<WorkerLogEntry>,
 }
 
@@ -108,6 +109,7 @@ impl Default for BridgeWorkerState {
             last_error: String::new(),
             executed_count: 0,
             cache: CallIdempotencyCache::new(IDEMPOTENCY_CACHE_CAPACITY),
+            in_flight: HashSet::new(),
             logs: VecDeque::new(),
         }
     }
@@ -539,10 +541,13 @@ pub async fn handle_file_upload_stream(
         server_url.trim_end_matches('/'),
         stream_id
     );
+    // Use POST (non-idempotent) so CDNs like Tencent EdgeOne NEVER inject `Range: bytes=0-1048575`
+    // or issue a duplicate origin pull that hits 404 on single-use rendezvous streams!
     let mut resp = match stream_client
-        .get(&pull_url)
+        .post(&pull_url)
         .header("X-Bridge-Host-Id", host_id)
         .header("X-Bridge-Host-Secret", host_secret)
+        .header("Content-Length", "0")
         .send()
         .await
     {
@@ -978,6 +983,7 @@ pub fn spawn_bridge_worker(
     tauri::async_runtime::spawn(async move {
         let client = build_http_client();
         let stream_client = build_stream_http_client();
+        let exec_semaphore = Arc::new(Semaphore::new(6));
         let mut backoff_ms: u64 = 1000;
 
         loop {
@@ -1401,88 +1407,130 @@ pub fn spawn_bridge_worker(
                                     continue;
                                 }
 
-                                // 3. Check local pause switch (transient denial — NEVER cached in idempotency cache)
-                                let (result, cacheable) = if live_cfg.paused {
-                                    (
-                                        BridgeExecutionResult {
-                                            call_id: call.call_id.clone(),
-                                            status: "denied".to_string(),
-                                            exit_code: None,
-                                            duration_ms: 0,
-                                            truncated: false,
-                                            output: String::new(),
-                                            stderr: "本机已开启一键暂停接入".to_string(),
-                                            reason: "host_paused".to_string(),
-                                            cwd: None,
-                                        },
-                                        false,
-                                    )
-                                } else {
-                                    let incoming_perm = if !call.permission_mode.is_empty() {
-                                        PermissionMode::from_wire(&call.permission_mode)
-                                    } else {
-                                        live_cfg.permission_mode.clone()
-                                    };
-                                    let eff_perm = clamp_strictest_permission(&live_cfg.permission_mode, &incoming_perm);
-                                    let eff_ws = if !call.workspace_dir.trim().is_empty() {
-                                        call.workspace_dir.clone()
-                                    } else {
-                                        live_cfg.workspace_dir.clone()
-                                    };
-                                    let sandbox_root = if !call.workspace_root.trim().is_empty() {
-                                        call.workspace_root.clone()
-                                    } else if !live_cfg.workspace_dir.trim().is_empty() {
-                                        live_cfg.workspace_dir.clone()
-                                    } else {
-                                        eff_ws.clone()
-                                    };
-                                    (
-                                        execute_bridge_action_scoped(
-                                            &call.call_id,
-                                            &call.action,
-                                            &call.args,
-                                            &eff_perm,
-                                            &eff_ws,
-                                            &sandbox_root,
-                                            &live_cfg.device_name,
-                                        )
-                                        .await,
-                                        true,
-                                    )
-                                };
-
+                                // 3. Dispatch command execution concurrently (bounded by semaphore) so a long foreground `shell_exec`
+                                // NEVER freezes the HTTP poll loop or starves concurrent `ping` / `fs_read` / file streams!
                                 {
                                     let mut w = worker_arc.lock().await;
-                                    w.executed_count += 1;
-                                    if cacheable {
-                                        w.cache.insert(idem_key, result.clone());
+                                    if !w.in_flight.insert(idem_key.clone()) {
+                                        continue;
                                     }
-                                    let summary = if result.status == "ok" {
-                                        format!("{} 成功", call.action)
-                                    } else {
-                                        format!("{} {}", call.action, result.reason)
+                                }
+                                let incoming_perm = if !call.permission_mode.is_empty() {
+                                    PermissionMode::from_wire(&call.permission_mode)
+                                } else {
+                                    live_cfg.permission_mode.clone()
+                                };
+                                let eff_perm = clamp_strictest_permission(&live_cfg.permission_mode, &incoming_perm);
+                                let eff_ws = if !call.workspace_dir.trim().is_empty() {
+                                    call.workspace_dir.clone()
+                                } else {
+                                    live_cfg.workspace_dir.clone()
+                                };
+                                let sandbox_root = if !call.workspace_root.trim().is_empty() {
+                                    call.workspace_root.clone()
+                                } else if !live_cfg.workspace_dir.trim().is_empty() {
+                                    live_cfg.workspace_dir.clone()
+                                } else {
+                                    eff_ws.clone()
+                                };
+                                let exec_client = client.clone();
+                                let exec_sem = Arc::clone(&exec_semaphore);
+                                let exec_config_arc = Arc::clone(&config_arc);
+                                let exec_worker_arc = Arc::clone(&worker_arc);
+                                let exec_on_ch = Arc::clone(&on_status_change);
+                                let exec_server_url = live_cfg.server_url.clone();
+                                let exec_host_id = live_cfg.host_id.trim().to_string();
+                                let exec_device_name = live_cfg.device_name.clone();
+                                let exec_host_secret = host_secret.trim().to_string();
+                                let exec_mac_key = mac_key.clone();
+                                tokio::spawn(async move {
+                                    let _permit = match exec_sem.acquire_owned().await {
+                                        Ok(p) => p,
+                                        Err(_) => {
+                                            let mut w = exec_worker_arc.lock().await;
+                                            w.in_flight.remove(&idem_key);
+                                            return;
+                                        }
                                     };
-                                    w.push_log(&call.call_id, &call.action, &result.status, &summary, result.duration_ms);
-                                }
-                                on_status_change();
+                                    // Re-check live pause / host-binding AFTER waiting for semaphore permit so
+                                    // hitting Pause or switching host blocks queued commands immediately!
+                                    let (live_paused, host_changed) = {
+                                        let cur = exec_config_arc.lock().await;
+                                        (
+                                            cur.paused,
+                                            cur.host_id.trim() != exec_host_id || cur.server_url != exec_server_url,
+                                        )
+                                    };
+                                    if host_changed {
+                                        let mut w = exec_worker_arc.lock().await;
+                                        w.in_flight.remove(&idem_key);
+                                        return;
+                                    }
+                                    let (result, cacheable) = if live_paused {
+                                        (
+                                            BridgeExecutionResult {
+                                                call_id: call.call_id.clone(),
+                                                status: "denied".to_string(),
+                                                exit_code: None,
+                                                duration_ms: 0,
+                                                truncated: false,
+                                                output: String::new(),
+                                                stderr: "本机桥接当前处于暂停状态，已拒绝执行远端指令".to_string(),
+                                                reason: "host_paused_locally".to_string(),
+                                                cwd: None,
+                                            },
+                                            false,
+                                        )
+                                    } else {
+                                        (
+                                            execute_bridge_action_scoped(
+                                                &call.call_id,
+                                                &call.action,
+                                                &call.args,
+                                                &eff_perm,
+                                                &eff_ws,
+                                                &sandbox_root,
+                                                &exec_device_name,
+                                            )
+                                            .await,
+                                            true,
+                                        )
+                                    };
 
-                                if let Err(err) = post_result_to_master(
-                                    &client,
-                                    &live_cfg.server_url,
-                                    live_cfg.host_id.trim(),
-                                    host_secret.trim(),
-                                    &mac_key,
-                                    &call.dispatch_id,
-                                    &result,
-                                )
-                                .await
-                                {
-                                    let mut w = worker_arc.lock().await;
-                                    w.last_error = err.clone();
-                                    w.push_log(&call.call_id, &call.action, "error", &err, 0);
-                                    drop(w);
-                                    on_status_change();
-                                }
+                                    {
+                                        let mut w = exec_worker_arc.lock().await;
+                                        w.in_flight.remove(&idem_key);
+                                        w.executed_count += 1;
+                                        if cacheable {
+                                            w.cache.insert(idem_key, result.clone());
+                                        }
+                                        let summary = if result.status == "ok" {
+                                            format!("{} 成功", call.action)
+                                        } else {
+                                            format!("{} {}", call.action, result.reason)
+                                        };
+                                        w.push_log(&call.call_id, &call.action, &result.status, &summary, result.duration_ms);
+                                    }
+                                    exec_on_ch();
+
+                                    if let Err(err) = post_result_to_master(
+                                        &exec_client,
+                                        &exec_server_url,
+                                        &exec_host_id,
+                                        &exec_host_secret,
+                                        &exec_mac_key,
+                                        &call.dispatch_id,
+                                        &result,
+                                    )
+                                    .await
+                                    {
+                                        let mut w = exec_worker_arc.lock().await;
+                                        w.last_error = err.clone();
+                                        w.push_log(&call.call_id, &call.action, "error", &err, 0);
+                                        drop(w);
+                                        exec_on_ch();
+                                    }
+                                });
                             }
                         }
                         Ok(_) => {}
@@ -1672,7 +1720,9 @@ mod tests {
                     }
                     body.truncate(content_len);
 
-                    let is_pull = first_line.starts_with("GET /api/bridge/internal/stream-upload/");
+                    let is_pull = (first_line.starts_with("POST /api/bridge/internal/stream-upload/")
+                        || first_line.starts_with("GET /api/bridge/internal/stream-upload/"))
+                        && !first_line.contains("/complete");
                     cap.lock().await.push((first_line, hdr_str, body));
 
                     if is_pull {
@@ -1933,7 +1983,9 @@ mod tests {
         srv_task.abort();
         let reqs = captured.lock().await;
         assert!(
-            !reqs.iter().any(|(line, _, _)| line.starts_with("GET /api/bridge/internal/stream-upload/st_ul_dir")),
+            !reqs.iter().any(|(line, _, _)| (line.starts_with("POST /api/bridge/internal/stream-upload/st_ul_dir")
+                || line.starts_with("GET /api/bridge/internal/stream-upload/st_ul_dir"))
+                && !line.contains("/complete")),
             "Must NOT pull upload stream when target is already a directory"
         );
         let dl_empty = reqs

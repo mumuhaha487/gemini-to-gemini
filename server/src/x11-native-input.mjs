@@ -387,10 +387,17 @@ export async function x11AttachFilesOnPage(
   return { ok: true, count: filePayloads.length };
 }
 
-async function queryScreenPoint(page, selector, { textFilter = "", index = 0 } = {}) {
+async function queryScreenPoint(
+  page,
+  selector,
+  { textFilter = "", index = 0, scrollIntoView = false, checkHitTarget = false, preferCenter = false } = {}
+) {
   return await page
     .evaluate(
-      ({ sel, tf, idx }) => {
+      ({ sel, tf, idx, shouldScroll, checkHit, useCenter }) => {
+        if (checkHit && typeof document.visibilityState === "string" && document.visibilityState !== "visible") {
+          return null;
+        }
         const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
         const isVis = (el) => {
           if (!el) return false;
@@ -412,14 +419,43 @@ async function queryScreenPoint(page, selector, { textFilter = "", index = 0 } =
           el = nodes[idx] || nodes[0] || null;
         }
         if (!el) return null;
+        if (shouldScroll) {
+          try {
+            el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+          } catch {}
+        }
         const r = el.getBoundingClientRect();
+        if (!r || r.width < 2 || r.height < 2) return null;
+        const vx = useCenter ? r.left + r.width / 2 : r.left + Math.min(r.width / 2, 80);
+        const vy = r.top + r.height / 2;
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+        const inViewport = vx >= 2 && vx <= vw - 2 && vy >= 2 && vy <= vh - 2;
+        let hitMatches = true;
+        if (checkHit) {
+          const topEl = inViewport && typeof document.elementFromPoint === "function"
+            ? document.elementFromPoint(vx, vy)
+            : null;
+          hitMatches = Boolean(topEl && (topEl === el || el.contains(topEl)));
+        }
         return {
-          x: Math.round((window.screenX || 0) + r.left + Math.min(r.width / 2, 80)),
-          y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
+          x: Math.round((window.screenX || 0) + vx),
+          y: Math.round((window.screenY || 0) + chromeTop + vy),
+          vx: Math.round(vx),
+          vy: Math.round(vy),
+          inViewport,
+          hitMatches,
           text: String(el.innerText || el.textContent || "").trim(),
         };
       },
-      { sel: selector, tf: String(textFilter || ""), idx: Number(index) || 0 }
+      {
+        sel: selector,
+        tf: String(textFilter || ""),
+        idx: Number(index) || 0,
+        shouldScroll: Boolean(scrollIntoView),
+        checkHit: Boolean(checkHitTarget),
+        useCenter: Boolean(preferCenter),
+      }
     )
     .catch(() => null);
 }
@@ -683,20 +719,164 @@ export async function x11SelectModelOnPage(page, { display, model = "", cursor =
  */
 export async function x11ClickElementOnPage(
   page,
-  { display, selector, textFilter = "", index = 0, withLock = null, signal = null } = {}
+  { display, selector, textFilter = "", index = 0, withLock = null, signal = null, verifyDelivery = false } = {}
 ) {
   if (!display || !selector) return false;
   const run = async () => {
     await page.bringToFront().catch(() => {});
     await sleep(220, signal);
-    const pt = await queryScreenPoint(page, selector, { textFilter, index });
+    let pt = await queryScreenPoint(page, selector, {
+      textFilter,
+      index,
+      scrollIntoView: true,
+      checkHitTarget: true,
+      preferCenter: true,
+    });
     if (!pt) return false;
+    if (!pt.inViewport || !pt.hitMatches) {
+      await sleep(140, signal);
+      pt = await queryScreenPoint(page, selector, {
+        textFilter,
+        index,
+        scrollIntoView: true,
+        checkHitTarget: true,
+        preferCenter: true,
+      });
+      if (!pt || !pt.inViewport || !pt.hitMatches) return false;
+    }
+
+    // Brief layout-stability check so freshly-animating confirmation cards finish expanding before mouse travel
+    await sleep(80, signal);
+    const ptStable = await queryScreenPoint(page, selector, {
+      textFilter,
+      index,
+      checkHitTarget: true,
+      preferCenter: true,
+    });
+    if (!ptStable || !ptStable.inViewport || !ptStable.hitMatches) return false;
+    if (Math.abs(ptStable.x - pt.x) > 2 || Math.abs(ptStable.y - pt.y) > 2) {
+      await sleep(120, signal);
+      const ptSettled = await queryScreenPoint(page, selector, {
+        textFilter,
+        index,
+        scrollIntoView: true,
+        checkHitTarget: true,
+        preferCenter: true,
+      });
+      if (!ptSettled || !ptSettled.inViewport || !ptSettled.hitMatches) return false;
+      pt = ptSettled;
+    } else {
+      pt = ptStable;
+    }
+
     await xdo(display, ["mousemove", "--sync", "240", "260"], signal);
     await sleep(100, signal);
     await smoothMouseMove(display, 240, 260, pt.x, pt.y, { steps: 6, signal });
     await sleep(100, signal);
-    await xdo(display, ["click", "1"], signal);
-    return true;
+
+    // Re-verify coordinates immediately before clicking so mid-travel scroll/layout shifts never miss the target
+    const ptFinal = await queryScreenPoint(page, selector, {
+      textFilter,
+      index,
+      checkHitTarget: true,
+      preferCenter: true,
+    });
+    if (!ptFinal || !ptFinal.inViewport || !ptFinal.hitMatches) return false;
+    if (Math.abs(ptFinal.x - pt.x) > 2 || Math.abs(ptFinal.y - pt.y) > 2) {
+      await xdo(display, ["mousemove", "--sync", String(ptFinal.x), String(ptFinal.y)], signal);
+      await sleep(60, signal);
+    }
+
+    if (!verifyDelivery) {
+      await xdo(display, ["click", "1"], signal);
+      return true;
+    }
+
+    const probeKey = `__gem_x11_click_${crypto.randomBytes(4).toString("hex")}`;
+    const armed = await page
+      .evaluate(
+        ({ sel, tf, idx, key }) => {
+          const isVis = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+            const r = el.getBoundingClientRect();
+            return r && r.width >= 2 && r.height >= 2;
+          };
+          const nodes = Array.from(document.querySelectorAll(sel)).filter(isVis);
+          let el = null;
+          if (tf) {
+            const low = tf.toLowerCase();
+            el =
+              nodes.find((n) => String(n.getAttribute("data-mode-id") || "").toLowerCase() === low) ||
+              nodes.find((n) => String(n.innerText || n.textContent || "").trim().toLowerCase() === low) ||
+              nodes.find((n) => String(n.textContent || "").toLowerCase().includes(low)) ||
+              null;
+          } else {
+            el = nodes[idx] || nodes[0] || null;
+          }
+          if (!el) return false;
+          const state = { fired: false, trusted: false, el };
+          const onClick = (ev) => {
+            state.fired = true;
+            state.trusted = Boolean(ev && ev.isTrusted);
+          };
+          el.addEventListener("click", onClick, { capture: true, once: true });
+          state.cleanup = () => {
+            try {
+              el.removeEventListener("click", onClick, true);
+            } catch {}
+          };
+          window[key] = state;
+          return true;
+        },
+        { sel: selector, tf: String(textFilter || ""), idx: Number(index) || 0, key: probeKey }
+      )
+      .catch(() => false);
+    if (!armed) return false;
+
+    try {
+      await xdo(display, ["click", "1"], signal);
+      await sleep(120, signal);
+      const delivered = await page
+        .evaluate((key) => {
+          const state = window[key];
+          try {
+            state?.cleanup?.();
+          } catch {}
+          try {
+            delete window[key];
+          } catch {}
+          if (!state) return false;
+          if (state.fired) return true;
+          const el = state.el;
+          if (!el || !el.isConnected) return true;
+          if (el.disabled || el.getAttribute("aria-disabled") === "true" || el.hasAttribute("disabled")) {
+            return true;
+          }
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return true;
+          const r = el.getBoundingClientRect();
+          if (!r || r.width < 2 || r.height < 2) return true;
+          return false;
+        }, probeKey)
+        .catch(() => false);
+      return Boolean(delivered);
+    } finally {
+      await page
+        .evaluate((key) => {
+          const state = window[key];
+          if (state) {
+            try {
+              state.cleanup?.();
+            } catch {}
+            try {
+              delete window[key];
+            } catch {}
+          }
+        }, probeKey)
+        .catch(() => {});
+    }
   };
   return typeof withLock === "function" ? await withLock(run, { signal }) : await run();
 }
@@ -859,10 +1039,25 @@ export async function x11SubmitPromptOnPage(
       const st = await page
         .evaluate(
           ({ beforeCount, beforeUrl, sel }) => {
-            const stop = document.querySelector(
-              'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]'
-            );
-            const stopVis = Boolean(stop && stop.getBoundingClientRect().width > 0);
+            const stop = Array.from(
+              document.querySelectorAll(
+                'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], button.stop-button'
+              )
+            ).find((b) => {
+              if (!b || b.disabled) return false;
+              if (
+                b.closest(
+                  "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, .conversations-container, .conversation-items-container, model-response, user-query"
+                )
+              ) {
+                return false;
+              }
+              const r = b.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) return false;
+              const aria = String(b.getAttribute("aria-label") || "").trim();
+              return aria.length <= 64 && !/^(?:more\s+options|open\s+menu|更多选项|菜单)/i.test(aria);
+            });
+            const stopVis = Boolean(stop);
             const mCount = document.querySelectorAll("model-response, [data-role='model']").length;
             const ed = document.querySelector(sel);
             const edVal = ed ? String(ed.value !== undefined ? ed.value : ed.innerText || ed.textContent || "").trim() : "";

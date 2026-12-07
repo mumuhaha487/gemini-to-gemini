@@ -46,7 +46,15 @@ import {
   validateResearchAction,
   validateActionDecision,
   executeBridgeInterceptCycle,
+  createAutoApprovalLoopState,
+  tryAutoApprovePendingCardOnPage,
 } from "./slot-chat-actions.mjs";
+import { getUserPreferences } from "./db.mjs";
+import {
+  normalizeAutoApprovalConfig,
+  isAutoApprovalEnabled,
+  formatAutoApprovalStatusMessage,
+} from "./auto-approval.mjs";
 import {
   getLibrary,
   getImagesStudio,
@@ -447,6 +455,23 @@ export function createWorkspaceRouter({
   }
 
   const dbHandle = resolveDbHandle(db) || resolveDbHandle(slotPool.db);
+  const resolveUserAutoApproval = (req, bodyOverride = null) => {
+    if (bodyOverride !== null && bodyOverride !== undefined && bodyOverride !== "") {
+      return normalizeAutoApprovalConfig(bodyOverride);
+    }
+    if (req?.user?.fromCluster) {
+      const headerRaw = String(req?.headers?.["x-user-auto-approval"] || "").trim();
+      if (headerRaw) {
+        try {
+          return normalizeAutoApprovalConfig(JSON.parse(headerRaw));
+        } catch {}
+      }
+    }
+    if (dbHandle && req?.user?.id) {
+      return getUserPreferences(dbHandle, req.user.id).autoApproval;
+    }
+    return normalizeAutoApprovalConfig(null);
+  };
   const useProdListSwr = !conversationsMod;
   const slotListSwrCache = new Map(); // slotId -> { ts, data, inFlight }
   const LIST_SWR_TTL_MS = 25_000;
@@ -478,6 +503,7 @@ export function createWorkspaceRouter({
         generatedFiles: null,
         actionConfirmation: null,
         interactiveCards: null,
+        autoApprovals: null,
         statusFrame: null,
       };
     }
@@ -507,6 +533,8 @@ export function createWorkspaceRouter({
       snap.actionConfirmation = data;
     } else if (eventName === "interactive_cards") {
       snap.interactiveCards = data;
+    } else if (eventName === "auto_approved") {
+      snap.autoApprovals = data;
     } else if (eventName === "status") {
       snap.statusFrame = data;
     } else if (eventName === "done" && data.turn && typeof data.turn === "object") {
@@ -666,6 +694,9 @@ export function createWorkspaceRouter({
       }
       if (job.snapshot.interactiveCards) {
         catchUpFrames.push({ seq: baseMeta.seq, event: "interactive_cards", data: { ...job.snapshot.interactiveCards, ...baseMeta } });
+      }
+      if (job.snapshot.autoApprovals) {
+        catchUpFrames.push({ seq: baseMeta.seq, event: "auto_approved", data: { ...job.snapshot.autoApprovals, ...baseMeta } });
       }
       for (const cf of catchUpFrames) {
         if (!subscriber.send(cf)) return subscriber;
@@ -2242,6 +2273,21 @@ export function createWorkspaceRouter({
 
       let deferredDonePayload = null;
       let activeClientCid = normalizeCid(ctx.cid);
+      const accumulatedAutoApprovals = [];
+      const seenAutoApprovalIds = new Set();
+      const mergeAutoApprovalList = (records) => {
+        if (!Array.isArray(records)) return;
+        for (const rec of records) {
+          if (!rec || typeof rec !== "object") continue;
+          const recId = String(rec.id || "").trim();
+          if (recId && seenAutoApprovalIds.has(recId)) continue;
+          if (recId) seenAutoApprovalIds.add(recId);
+          accumulatedAutoApprovals.push({
+            ...rec,
+            index: accumulatedAutoApprovals.length + 1,
+          });
+        }
+      };
       const createStreamEmitter = (pinnedLocalCid = "") => {
         const fn = (eventName, data = {}) => {
           const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
@@ -2251,9 +2297,30 @@ export function createWorkspaceRouter({
           const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
           const clientCid = pinnedLocalCid || activeClientCid || normalizeCid(payloadObj.cid);
           if (clientCid && !activeClientCid) activeClientCid = clientCid;
+          if (safeEvent === "auto_approved") {
+            if (Array.isArray(payloadObj.autoApprovals) && payloadObj.autoApprovals.length > 0) {
+              mergeAutoApprovalList(payloadObj.autoApprovals);
+            } else if (payloadObj.id || payloadObj.title) {
+              mergeAutoApprovalList([payloadObj]);
+            }
+            if (accumulatedAutoApprovals.length > 0) {
+              const latestRec = accumulatedAutoApprovals[accumulatedAutoApprovals.length - 1];
+              payloadObj.index = latestRec.index;
+              payloadObj.totalCount = accumulatedAutoApprovals.length;
+              payloadObj.autoApprovals = [...accumulatedAutoApprovals];
+            }
+          }
           if (safeEvent === "done" && (bridgeStore || migrationManager)) {
+            if (Array.isArray(payloadObj.turn?.autoApprovals) && payloadObj.turn.autoApprovals.length > 0) {
+              mergeAutoApprovalList(payloadObj.turn.autoApprovals);
+            }
+            const mergedTurn =
+              payloadObj.turn && typeof payloadObj.turn === "object" && accumulatedAutoApprovals.length > 0
+                ? { ...payloadObj.turn, autoApprovals: [...accumulatedAutoApprovals] }
+                : payloadObj.turn;
             deferredDonePayload = {
               ...payloadObj,
+              ...(mergedTurn ? { turn: mergedTurn } : {}),
               ...(clientCid ? { cid: clientCid } : {}),
             };
             return true;
@@ -2271,6 +2338,11 @@ export function createWorkspaceRouter({
       };
 
       const logicalConv = !isTemporary ? ctx.logicalConv || null : null;
+      const userAutoApproval = resolveUserAutoApproval(req, body.autoApproval);
+      const hasActiveLocalBridge = Boolean(
+        logicalConv?.activeBridgeHostId ||
+          /\[LOCAL_BRIDGE_INIT\]|\/api\/bridge\/|\/bridge-console/i.test(String(body.prompt || ""))
+      );
       const needsLazyMigration = Boolean(
         !isTemporary &&
           migrationManager &&
@@ -2330,6 +2402,8 @@ export function createWorkspaceRouter({
                 temporary: false,
                 imageAspectRatio: body.imageAspectRatio,
                 imageFormat: body.imageFormat,
+                autoApproval: userAutoApproval,
+                hasActiveLocalBridge,
                 signal: jobController.signal,
                 heartbeatIntervalMs: sseHeartbeatIntervalMs,
               },
@@ -2378,6 +2452,8 @@ export function createWorkspaceRouter({
               temporary: isTemporary,
               imageAspectRatio: body.imageAspectRatio,
               imageFormat: body.imageFormat,
+              autoApproval: userAutoApproval,
+              hasActiveLocalBridge,
               signal: jobController.signal,
               heartbeatIntervalMs: sseHeartbeatIntervalMs,
             },
@@ -2462,13 +2538,27 @@ export function createWorkspaceRouter({
                 thinkingLevel: body.thinkingLevel,
                 tools: body.tools,
                 temporary: isTemporary,
+                autoApproval: userAutoApproval,
+                hasActiveLocalBridge: true,
                 signal: jobController.signal,
                 heartbeatIntervalMs: sseHeartbeatIntervalMs,
               },
               createStreamEmitter(resolvedLocalCid)
             );
             if (followUp?.turn) {
-              result = followUp;
+              if (Array.isArray(followUp.turn.autoApprovals) && followUp.turn.autoApprovals.length > 0) {
+                mergeAutoApprovalList(followUp.turn.autoApprovals);
+              }
+              result =
+                accumulatedAutoApprovals.length > 0
+                  ? {
+                      ...followUp,
+                      turn: {
+                        ...followUp.turn,
+                        autoApprovals: [...accumulatedAutoApprovals],
+                      },
+                    }
+                  : followUp;
               if (!isTemporary && migrationManager && resolvedLocalCid) {
                 try {
                   migrationManager.appendCleanTurn(resolvedLocalCid, {
@@ -2779,6 +2869,8 @@ export function createWorkspaceRouter({
           requestId,
           turnIndex: upstreamTurnIndex,
           prompt: body.prompt,
+          autoApproval: resolveUserAutoApproval(req, body.autoApproval),
+          hasActiveLocalBridge: Boolean(ctx.logicalConv?.activeBridgeHostId),
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -2859,6 +2951,8 @@ export function createWorkspaceRouter({
           cid: upstreamCid,
           requestId,
           turnIndex: upstreamTurnIndex,
+          autoApproval: resolveUserAutoApproval(req, body.autoApproval),
+          hasActiveLocalBridge: Boolean(ctx.logicalConv?.activeBridgeHostId),
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -2967,6 +3061,8 @@ export function createWorkspaceRouter({
           requestId,
           turnIndex: upstreamTurnIndex,
           style: validStyle,
+          autoApproval: resolveUserAutoApproval(req, body.autoApproval),
+          hasActiveLocalBridge: Boolean(ctx.logicalConv?.activeBridgeHostId),
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -3143,6 +3239,8 @@ export function createWorkspaceRouter({
           requestId,
           action,
           editedPlan: body.editedPlan,
+          autoApproval: resolveUserAutoApproval(req, body.autoApproval),
+          hasActiveLocalBridge: Boolean(ctx.logicalConv?.activeBridgeHostId),
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -3206,6 +3304,8 @@ export function createWorkspaceRouter({
           requestId,
           turnIndex,
           decision,
+          autoApproval: resolveUserAutoApproval(req, body.autoApproval),
+          hasActiveLocalBridge: Boolean(ctx.logicalConv?.activeBridgeHostId),
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -3359,6 +3459,8 @@ export function createWorkspaceRouter({
           elicitationAction,
           elicitationAnswers,
           inputValues: body.inputValues && typeof body.inputValues === "object" ? body.inputValues : null,
+          autoApproval: resolveUserAutoApproval(req, body.autoApproval),
+          hasActiveLocalBridge: Boolean(ctx.logicalConv?.activeBridgeHostId),
           signal: jobController.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -4571,7 +4673,10 @@ export function createWorkspaceRouter({
     return snap;
   }
 
-  function startResumedTaskWatchJob(ctx, { initialSurface = null, maxIdleMs = 20_000, maxTotalMs = 5 * 60_000 } = {}) {
+  function startResumedTaskWatchJob(
+    ctx,
+    { initialSurface = null, maxIdleMs = 20_000, maxTotalMs = 60 * 60_000, autoApproval = null } = {}
+  ) {
     const cleanCid = normalizeCid(ctx?.cid);
     if (!cleanCid || !ctx?.userId || !ctx?.runtime) return "";
 
@@ -4620,6 +4725,7 @@ export function createWorkspaceRouter({
         generatedFiles: null,
         actionConfirmation: null,
         interactiveCards: null,
+        autoApprovals: null,
       },
     };
     pruneStreamJobs();
@@ -4672,6 +4778,9 @@ export function createWorkspaceRouter({
       let sawActivity = Boolean(initialSurface?.isUpstreamGenerating);
       let idleAfterActivityChecks = 0;
       let lastSnap = null;
+      const watchPolicy = autoApproval ? normalizeAutoApprovalConfig(autoApproval) : normalizeAutoApprovalConfig("off");
+      const watchAutoEnabled = isAutoApprovalEnabled(watchPolicy);
+      const watchAutoState = createAutoApprovalLoopState();
       const deadline = startedAt + maxTotalMs;
       const idleStartDeadline = startedAt + maxIdleMs;
 
@@ -4698,16 +4807,85 @@ export function createWorkspaceRouter({
             idleAfterActivityChecks += 1;
           }
 
-          if (changed || (sawActivity && !lastSnap)) {
+          const attachWatchAutoApprovals = (targetSnap) => {
+            if (!targetSnap || !Array.isArray(targetSnap.turns) || watchAutoState.records.length === 0) {
+              return targetSnap;
+            }
+            for (let i = targetSnap.turns.length - 1; i >= 0; i -= 1) {
+              if (targetSnap.turns[i]?.role === "model") {
+                targetSnap.turns[i] = {
+                  ...targetSnap.turns[i],
+                  autoApprovals: [...watchAutoState.records],
+                };
+                break;
+              }
+            }
+            return targetSnap;
+          };
+
+          if (changed || (sawActivity && !lastSnap) || (watchAutoEnabled && !lastSnap)) {
             lastSig = surface.activitySig;
-            const snap = await syncLiveConversationSnapshot(ctx.runtime, page, {
+            let snap = await syncLiveConversationSnapshot(ctx.runtime, page, {
               slotId: ctx.slotId,
               userId: ctx.userId,
               cid: cleanCid,
             });
             if (snap) {
               lastSnap = snap;
-              emitWatchEvent("conversation_sync", snap);
+              if (watchAutoEnabled && Array.isArray(snap.turns) && snap.turns.length > 0) {
+                const lastModelIdx = (() => {
+                  for (let i = snap.turns.length - 1; i >= 0; i -= 1) {
+                    if (snap.turns[i]?.role === "model") return i;
+                  }
+                  return -1;
+                })();
+                const lastModelTurn = lastModelIdx >= 0 ? snap.turns[lastModelIdx] : null;
+                if (lastModelTurn) {
+                  const autoRes = await tryAutoApprovePendingCardOnPage({
+                    page,
+                    runtime: ctx.runtime,
+                    rawTurn: lastModelTurn,
+                    turnIndex: lastModelIdx,
+                    autoApproval: watchPolicy,
+                    hasActiveLocalBridge: Boolean(ctx.logicalConv?.activeBridgeHostId),
+                    state: watchAutoState,
+                    signal: jobController.signal,
+                  }).catch(() => ({ acted: false }));
+                  if (autoRes?.acted && autoRes.record) {
+                    sawActivity = true;
+                    idleAfterActivityChecks = 0;
+                    lastSig = "";
+                    emitWatchEvent("auto_approved", {
+                      ...autoRes.record,
+                      totalCount: watchAutoState.records.length,
+                      autoApprovals: [...watchAutoState.records],
+                      turnIndex: lastModelIdx,
+                    });
+                    emitWatchEvent("status", {
+                      stage: "auto_approved",
+                      message: formatAutoApprovalStatusMessage(autoRes.record, watchAutoState.records.length),
+                      autoApproval: autoRes.record,
+                    });
+                    const refreshedSnap = await syncLiveConversationSnapshot(ctx.runtime, page, {
+                      slotId: ctx.slotId,
+                      userId: ctx.userId,
+                      cid: cleanCid,
+                    }).catch(() => null);
+                    if (refreshedSnap) {
+                      snap = refreshedSnap;
+                      lastSnap = refreshedSnap;
+                    }
+                  } else if (autoRes?.cooldown || autoRes?.mounting) {
+                    sawActivity = true;
+                    idleAfterActivityChecks = 0;
+                    lastSig = "";
+                  } else if (!autoRes?.candidate && !autoRes?.exhausted) {
+                    watchAutoState.sigAttempts.clear();
+                    watchAutoState.mountGraceBySig?.clear?.();
+                  }
+                }
+              }
+              emitWatchEvent("conversation_sync", attachWatchAutoApprovals(snap));
             }
           }
 
@@ -4723,7 +4901,7 @@ export function createWorkspaceRouter({
             });
             if (finalSnap) {
               lastSnap = finalSnap;
-              emitWatchEvent("conversation_sync", finalSnap);
+              emitWatchEvent("conversation_sync", attachWatchAutoApprovals(finalSnap));
             }
             break;
           }
@@ -4775,7 +4953,10 @@ export function createWorkspaceRouter({
         res.json({ ok: true, cid: ctx.cid, watchRequestId: "", isUpstreamGenerating: false });
         return;
       }
-      const watchRequestId = startResumedTaskWatchJob({ ...ctx, cid: upstreamCid }, { initialSurface: surface });
+      const watchRequestId = startResumedTaskWatchJob(
+        { ...ctx, cid: upstreamCid },
+        { initialSurface: surface, autoApproval: resolveUserAutoApproval(req) }
+      );
       res.json({
         ok: true,
         cid: ctx.cid,
@@ -4854,7 +5035,7 @@ export function createWorkspaceRouter({
           isUpstreamGenerating = Boolean(surface.isUpstreamGenerating || result?.relinquishedNative);
           watchRequestId = startResumedTaskWatchJob(
             { ...ctx, cid: targetCid },
-            { initialSurface: surface }
+            { initialSurface: surface, autoApproval: resolveUserAutoApproval(req) }
           );
         }
       }

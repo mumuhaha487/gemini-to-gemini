@@ -1010,6 +1010,7 @@ export function createBridgeGateway({
     workspaceDir = "",
     workspaceRoot = "",
     inline = false,
+    hasRangeHeader = false,
     browserRes,
     connectTimeoutMs = 30_000,
   } = {}) {
@@ -1071,6 +1072,7 @@ export function createBridgeGateway({
       callerUserId: String(callerUserId || ""),
       localConvId: String(localConvId || ""),
       inline: Boolean(inline),
+      hasRangeHeader: Boolean(hasRangeHeader),
       browserRes,
       hostReq: null,
       startedAt,
@@ -1205,15 +1207,19 @@ export function createBridgeGateway({
     browserRes.status(200);
     browserRes.setHeader("Content-Type", mimeType);
     browserRes.setHeader("Content-Disposition", buildContentDisposition(fileName, entry.inline));
+    browserRes.setHeader("Accept-Ranges", "none");
     browserRes.setHeader("X-Content-Type-Options", "nosniff");
-    browserRes.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+    browserRes.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate, no-transform");
     browserRes.setHeader("Pragma", "no-cache");
     browserRes.setHeader("X-Accel-Buffering", "no");
     browserRes.setHeader(
       "Content-Security-Policy",
       "sandbox; default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'"
     );
-    if (Number.isInteger(sizeNum) && sizeNum >= 0) {
+    // When CDN (e.g., Tencent EdgeOne Range Origin Pull) injects `Range: bytes=0-1048575` onto GET /v1/file,
+    // sending Content-Length on a non-seekable 200 OK stream causes EdgeOne to abort attempt #1 (ERR_STREAM_PREMATURE_CLOSE)
+    // and retry without Range; omitting Content-Length lets EdgeOne pass the chunked 200 OK stream cleanly on attempt #1.
+    if (!entry.hasRangeHeader && Number.isInteger(sizeNum) && sizeNum >= 0) {
       browserRes.setHeader("Content-Length", String(sizeNum));
     }
 
@@ -1521,11 +1527,12 @@ export function createBridgeGateway({
 
     hostRes.status(200);
     hostRes.setHeader("Content-Type", "application/octet-stream");
-    hostRes.setHeader("Cache-Control", "private, no-store");
+    hostRes.setHeader("Accept-Ranges", "none");
+    hostRes.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate, no-transform");
+    hostRes.setHeader("Pragma", "no-cache");
     hostRes.setHeader("X-Accel-Buffering", "no");
-    if (entry.contentLength !== null) {
-      hostRes.setHeader("Content-Length", String(entry.contentLength));
-    }
+    // Always stream chunked (omit Content-Length) so CDNs like Tencent EdgeOne that inject `Range: bytes=0-1048575`
+    // on legacy EXE GET pulls NEVER discard the single-use stream and retry GET #2 into a 404!
 
     try {
       await pipeline(entry.sourceStream, hostRes);

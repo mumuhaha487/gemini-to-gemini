@@ -71,9 +71,11 @@ function startSimulatedExeWorker({
   hostSecret,
   localPermissionCeiling = "full_unrestricted",
   onDispatch = null,
+  onUploadPullHeaders = null,
 }) {
   let stopped = false;
   let ceiling = localPermissionCeiling;
+  let uploadPullMethod = "GET";
   const rank = (m) => (m === "read_only" ? 0 : m === "workspace_standard" ? 1 : 2);
   const clampPerm = (incoming) => (rank(ceiling) <= rank(incoming) ? ceiling : incoming);
 
@@ -183,10 +185,17 @@ function startSimulatedExeWorker({
           const finalTarget = path.join(dirRes.target, nameCheck.filename);
           try {
             const pullResp = await fetch(`${baseUrl}/api/bridge/internal/stream-upload/${sid}`, {
+              method: uploadPullMethod,
               headers: {
                 "X-Bridge-Host-Id": hostId,
                 "X-Bridge-Host-Secret": hostSecret,
               },
+            });
+            onUploadPullHeaders?.({
+              method: uploadPullMethod,
+              status: pullResp.status,
+              acceptRanges: pullResp.headers.get("accept-ranges"),
+              contentLength: pullResp.headers.get("content-length"),
             });
             if (!pullResp.ok) {
               await postComplete({ status: "error", reason: "stream_pull_failed", error: `HTTP ${pullResp.status}` });
@@ -297,6 +306,9 @@ function startSimulatedExeWorker({
   return {
     setLocalCeiling(next) {
       ceiling = next;
+    },
+    setUploadPullMethod(method) {
+      uploadPullMethod = method;
     },
     async stop() {
       stopped = true;
@@ -503,11 +515,13 @@ test("bridge v1 APIs enforce dual-end permissions, persistent cwd, sandbox trave
   const srv = await listenApp(app);
 
   const dispatchedToExe = [];
+  const uploadPullRecords = [];
   const worker = startSimulatedExeWorker({
     baseUrl: srv.baseUrl,
     hostId: bound.host.hostId,
     hostSecret: bound.hostSecret,
     onDispatch: (c) => dispatchedToExe.push(c),
+    onUploadPullHeaders: (rec) => uploadPullRecords.push(rec),
   });
   store.touchHostHeartbeat(bound.host.hostId);
 
@@ -579,8 +593,21 @@ test("bridge v1 APIs enforce dual-end permissions, persistent cwd, sandbox trave
       `${srv.baseUrl}/api/bridge/v1/file?token=${encodeURIComponent(tok.plaintextToken)}&path=${encodeURIComponent("测试图片.png")}`
     );
     assert.equal(dlRes.status, 200);
+    assert.equal(dlRes.headers.get("accept-ranges"), "none");
+    assert.equal(dlRes.headers.get("content-length"), String(VALID_1X1_PNG.length));
     assert.ok(String(dlRes.headers.get("content-disposition")).startsWith("attachment;"));
     assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), VALID_1X1_PNG);
+
+    // 4b. CDN Range Origin Pull guard (e.g., Tencent EdgeOne `Range: bytes=0-1048575`):
+    // MUST return 200 + `Accept-Ranges: none` and omit Content-Length (chunked) so CDN never aborts attempt #1!
+    const rangeDlRes = await fetch(
+      `${srv.baseUrl}/api/bridge/v1/file?token=${encodeURIComponent(tok.plaintextToken)}&path=${encodeURIComponent("测试图片.png")}`,
+      { headers: { Range: "bytes=0-1048575" } }
+    );
+    assert.equal(rangeDlRes.status, 200);
+    assert.equal(rangeDlRes.headers.get("accept-ranges"), "none");
+    assert.equal(rangeDlRes.headers.get("content-length"), null);
+    assert.deepEqual(Buffer.from(await rangeDlRes.arrayBuffer()), VALID_1X1_PNG);
 
     const emptyRes = await fetch(
       `${srv.baseUrl}/api/bridge/v1/file?token=${encodeURIComponent(tok.plaintextToken)}&path=empty.txt`
@@ -612,7 +639,12 @@ test("bridge v1 APIs enforce dual-end permissions, persistent cwd, sandbox trave
     assert.equal(rawUpJson.ok, true);
     assert.equal(rawUpJson.bytes, bigBin.length);
     assert.deepEqual(fs.readFileSync(path.join(subDir, "上传二进制.bin")), bigBin);
+    assert.equal(uploadPullRecords[0]?.method, "GET");
+    assert.equal(uploadPullRecords[0]?.acceptRanges, "none");
+    assert.equal(uploadPullRecords[0]?.contentLength, null, "Upload pull MUST stream chunked (no Content-Length) for EdgeOne CDN safety");
 
+    // Verify non-idempotent POST /api/bridge/internal/stream-upload/:streamId pull also works cleanly
+    worker.setUploadPullMethod("POST");
     const pasteUp = await fetch(`${srv.baseUrl}/api/bridge/v1/upload`, {
       method: "POST",
       headers: {
@@ -623,6 +655,10 @@ test("bridge v1 APIs enforce dual-end permissions, persistent cwd, sandbox trave
     });
     assert.equal(pasteUp.status, 200);
     assert.equal(fs.readFileSync(path.join(subDir, "pasted.txt"), "utf8"), "直接粘贴中文内容OK");
+    assert.equal(uploadPullRecords[uploadPullRecords.length - 1]?.method, "POST");
+    assert.equal(uploadPullRecords[uploadPullRecords.length - 1]?.acceptRanges, "none");
+    assert.equal(uploadPullRecords[uploadPullRecords.length - 1]?.contentLength, null);
+    worker.setUploadPullMethod("GET");
 
     const boundary = "----G2GTestBoundary999";
     const mpPayload = Buffer.concat([

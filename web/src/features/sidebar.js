@@ -8,11 +8,13 @@
 
 import { Icons, geminiSparkleSvg } from "../icons.js";
 import { isRunningInsideNativeClient, openClientDownloadModal } from "./client-download-modal.js";
+import { openAutoApprovalModal } from "./auto-approval-modal.js";
 import { UI_COPY } from "../core/ui-copy.js";
 import {
   THEME_MODES,
   WORKSPACE_VIEWS,
   appStore as defaultAppStore,
+  formatAutoApprovalModeBadge,
 } from "../core/app-store.js";
 import {
   draftStore as defaultDraftStore,
@@ -1542,6 +1544,12 @@ export function createSidebar(options = {}) {
       const currentTheme = currentState.themeMode;
 
       const quickNavSpecs = [
+        {
+          key: "auto-approval",
+          label: "自动同意设置",
+          badge: formatAutoApprovalModeBadge(currentState.autoApproval),
+          icon: Icons.bolt,
+        },
         ...(isDesktopAppBridgeAvailable(win)
           ? [{ key: "bridge", label: "本地桥接与令牌", icon: Icons.monitor }]
           : []),
@@ -1557,6 +1565,9 @@ export function createSidebar(options = {}) {
         navBtn.type = "button";
         navBtn.className = "gem-ws-popover-item";
         navBtn.setAttribute("role", "menuitem");
+        if (qItem.key === "auto-approval") {
+          navBtn.setAttribute("data-sidebar-action", "auto-approval-settings");
+        }
         const navIco = doc.createElement("span");
         navIco.className = "gem-ws-icon";
         setIconHtml(navIco, qItem.icon);
@@ -1564,9 +1575,19 @@ export function createSidebar(options = {}) {
         navTxt.textContent = qItem.label;
         navBtn.appendChild(navIco);
         navBtn.appendChild(navTxt);
+        if (qItem.badge) {
+          const badgeSpan = doc.createElement("span");
+          badgeSpan.className = "gem-ws-popover-badge";
+          badgeSpan.textContent = qItem.badge;
+          navBtn.appendChild(badgeSpan);
+        }
         navBtn.addEventListener("click", (ev) => {
           ev.stopPropagation?.();
           closeSettingsMenu();
+          if (qItem.key === "auto-approval") {
+            openAutoApprovalModal({ store, api, overlays, doc });
+            return;
+          }
           if (qItem.key === "get-app") {
             openClientDownloadModal({ overlays, doc });
             return;

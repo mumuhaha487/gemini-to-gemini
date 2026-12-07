@@ -913,6 +913,9 @@ function createAppController() {
         }
         syncDraftOwnerUser(me.user);
         appStore.setUser(me.user);
+        if (me.preferences?.autoApproval) {
+          appStore.setAutoApproval(me.preferences.autoApproval);
+        }
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
         }
@@ -2675,6 +2678,36 @@ function createAppController() {
           );
           return;
         }
+        if (ev === "auto_approved") {
+          const curTurns = turnRenderer?.getTurns?.() || [];
+          const targetIdx =
+            Number.isInteger(data?.turnIndex) && data.turnIndex >= 0
+              ? data.turnIndex
+              : (() => {
+                  for (let i = curTurns.length - 1; i >= 0; i -= 1) {
+                    if (curTurns[i]?.role === "model") return curTurns[i].turnIndex;
+                  }
+                  return -1;
+                })();
+          if (targetIdx >= 0) {
+            turnRenderer.applyStreamEvent(targetIdx, "auto_approved", data);
+          }
+          if (activeConvTaskMeta?.pendingConfirmation) {
+            activeConvTaskMeta = {
+              ...activeConvTaskMeta,
+              pendingConfirmation: false,
+            };
+          }
+          syncChatEmptyState();
+          syncViewVisibility(appStore.getState());
+          return;
+        }
+        if (ev === "status") {
+          if (data?.message) {
+            appStore.updateStreamPhase("streaming", String(data.message));
+          }
+          return;
+        }
         if (ev === "conversation_sync") {
           applyLiveConversationSync({ ...data, cid: cleanCid, requestId: reqId });
           return;
@@ -2878,6 +2911,16 @@ function createAppController() {
           return;
         }
         turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
+        if (ev === "auto_approved") {
+          if (activeConvTaskMeta?.pendingConfirmation) {
+            activeConvTaskMeta = {
+              ...activeConvTaskMeta,
+              pendingConfirmation: false,
+            };
+          }
+          syncChatEmptyState();
+          syncViewVisibility(appStore.getState());
+        }
         if (ev === "action_confirmation" || ev === "interactive_cards") {
           const hasWaiting =
             Boolean(data?.waitingForUser?.active) ||
@@ -3228,6 +3271,16 @@ function createAppController() {
           }
 
           turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
+          if (ev === "auto_approved") {
+            if (activeConvTaskMeta?.pendingConfirmation) {
+              activeConvTaskMeta = {
+                ...activeConvTaskMeta,
+                pendingConfirmation: false,
+              };
+            }
+            syncChatEmptyState();
+            syncViewVisibility(appStore.getState());
+          }
           if (ev === "action_confirmation" || ev === "interactive_cards") {
             const hasWaiting =
               Boolean(data?.waitingForUser?.active) ||
@@ -4295,6 +4348,9 @@ function createAppController() {
       if (me?.user) {
         syncDraftOwnerUser(me.user);
         appStore.setUser(me.user);
+        if (me.preferences?.autoApproval) {
+          appStore.setAutoApproval(me.preferences.autoApproval);
+        }
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
         }
